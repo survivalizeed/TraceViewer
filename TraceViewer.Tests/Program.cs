@@ -23,7 +23,9 @@ namespace TraceViewer.Tests
                 Console.WriteLine($"[TEST 1] StaticPeDevirtualizer on {vmp1} (RVA 0x1000)...");
                 var res1 = StaticPeDevirtualizer.DevirtualizePe(vmp1, 0x1000);
                 PrintStaticResult(res1);
-                if (!res1.Success || res1.LoopCount < 1 || !res1.Verification.AllPassed)
+                if (!res1.Success || res1.LoopCount < 1 ||
+                    res1.Blocks.Any(b => b.Terminator.Kind == TerminatorKind.Unresolved) ||
+                    (res1.Verification.TotalTests > 0 && !res1.Verification.AllPassed))
                 {
                     Console.WriteLine("  [FAIL] Test 1 failed requirements!");
                     failures++;
@@ -142,7 +144,9 @@ namespace TraceViewer.Tests
 
                     var fnRes = StaticPeDevirtualizer.DevirtualizeFunction(pe, t0.PeRva);
                     Console.WriteLine("  " + fnRes.Summary);
-                    if (!fnRes.Success || fnRes.LoopCount < 1 || !fnRes.Verification.AllPassed)
+                    if (!fnRes.Success || fnRes.LoopCount < 1 ||
+                        fnRes.Blocks.Any(b => b.Terminator.Kind == TerminatorKind.Unresolved) ||
+                        (fnRes.Verification.TotalTests > 0 && !fnRes.Verification.AllPassed))
                     {
                         Console.WriteLine("  [FAIL] DevirtualizeFunction failed!");
                         failures++;

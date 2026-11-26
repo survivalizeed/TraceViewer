@@ -631,6 +631,17 @@ namespace TraceViewer.Core.Analysis.Devirtualizer.Static
                     return;
                 }
 
+                if (_image.TryResolveImportAddress(st.Rip, out string? importName) && importName != null)
+                {
+                    if (HandleExternalImportCall(blk, st, st.Rip, importName))
+                    {
+                        if (blk.Terminator.Kind != TerminatorKind.Exit)
+                            FinalizeBlockOutputs(blk, st);
+                        return;
+                    }
+                    continue;
+                }
+
                 if (!_image.TryReadBytes(st.Rip, insnBuf))
                 {
                     blk.Terminator = new StaticBlockTerminator
@@ -1783,7 +1794,9 @@ namespace TraceViewer.Core.Analysis.Devirtualizer.Static
                             st.Rip = regTarget.ConcreteValue;
                             return false;
                         }
-                        if (regTarget.Op == IrOp.Load && regTarget.A != null && regTarget.A.IsConst)
+                        if (regTarget.IsConst && _image.TryResolveImportAddress(regTarget.ConcreteValue, out _))
+                            targetVa = regTarget.ConcreteValue;
+                        else if (regTarget.Op == IrOp.Load && regTarget.A != null && regTarget.A.IsConst)
                             targetVa = regTarget.A.ConcreteValue;
                     }
                     else if (!immTarget.HasValue && ops.Length > 0 && ops[0].Type == X86OperandType.Memory)
@@ -1885,6 +1898,86 @@ namespace TraceViewer.Core.Analysis.Devirtualizer.Static
                     return true;
                 }
             }
+        }
+
+        private bool HandleExternalImportCall(StaticBasicBlock blk, ExecState st, ulong importVa, string importName)
+        {
+            var callStmt = new StaticBlockStatement
+            {
+                Kind = StaticStatementKind.Call,
+                OriginVa = importVa,
+                TargetVa = importVa,
+                TargetName = importName,
+                IsSyscall = false
+            };
+            foreach (int argReg in new[] { 1, 2, 8, 9 })
+            {
+                callStmt.CallArgs.Add((X86InstructionCache.Gpr64Names[argReg],
+                    SimplifyFast(st.Gprs[argReg])));
+            }
+            blk.Statements.Add(callStmt);
+
+            if (!st.Gprs[4].IsConst)
+            {
+                blk.Terminator = new StaticBlockTerminator
+                {
+                    Kind = TerminatorKind.Unresolved,
+                    UnresolvedReason = $"Non-constant RSP on import call {importName}",
+                    AtVa = importVa
+                };
+                return true;
+            }
+
+            ulong rspVal = st.Gprs[4].ConcreteValue;
+            IrExpr retExpr = IsVmFrameAddr(rspVal)
+                ? ReadVmBytes(st, rspVal, 8)
+                : ReadExternalBytes(st, rspVal, 8, null);
+            st.Gprs[4] = _arena.Add(st.Gprs[4], _arena.Const(8, 64));
+
+            int bangIdx = importName.IndexOf('!');
+            string shortName = bangIdx >= 0 && bangIdx + 1 < importName.Length
+                ? importName[(bangIdx + 1)..]
+                : importName;
+            int callSeq = blk.Statements.Count;
+
+            foreach (int vReg in new[] { 0, 1, 2, 8, 9, 10, 11 })
+            {
+                string symName = vReg == 0
+                    ? $"ret_{shortName}_{callSeq}"
+                    : $"call_{shortName}_{X86InstructionCache.Gpr64Names[vReg]}_{callSeq}";
+                st.Gprs[vReg] = _arena.SymInput(symName, 64);
+                st.GprDeps[vReg] = 0;
+            }
+            st.ExtBytes.Clear();
+            WriteExternalBytes(st, SyntheticRsp0, _arena.Const(SyntheticRetAddr, 64), 8);
+            st.InHandler = false;
+            st.HandlerEntryRip = 0;
+
+            var simpRet = SimplifyFast(retExpr);
+            if (!simpRet.IsConst)
+            {
+                blk.Terminator = new StaticBlockTerminator
+                {
+                    Kind = TerminatorKind.Unresolved,
+                    UnresolvedReason = $"Symbolic return address after import {importName}: {simpRet}",
+                    AtVa = importVa
+                };
+                return true;
+            }
+
+            ulong retVa = simpRet.ConcreteValue;
+            if (st.CallStack.Count > 0 && st.CallStack.Peek() == retVa)
+                st.CallStack.Pop();
+
+            if (retVa == SyntheticRetAddr)
+            {
+                st.Rip = SyntheticRetAddr;
+                FinalizeExitBlock(blk, st);
+                return true;
+            }
+
+            st.Rip = retVa;
+            return false;
         }
 
         private void CaptureHandlerEntrySnapshot(ExecState st, ulong rip)

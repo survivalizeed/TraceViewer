@@ -31,7 +31,9 @@ namespace TraceViewer.Core.Analysis.Devirtualizer.Static
                 ulong t = arm.ConcreteValue;
                 if (t == syntheticRetAddr)
                     continue;
-                if (!image.IsImmutableReadOnlyAddress(t) && !image.IsExecutableAddress(t))
+                if (!image.IsImmutableReadOnlyAddress(t) &&
+                    !image.IsExecutableAddress(t) &&
+                    !image.TryResolveImportAddress(t, out _))
                     return false;
             }
             return arms.Count > 0;

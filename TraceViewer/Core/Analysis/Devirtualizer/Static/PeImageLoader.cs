@@ -54,6 +54,7 @@ namespace TraceViewer.Core.Analysis.Devirtualizer.Static
         bool IsImmutableReadOnlyAddress(ulong va);
         bool IsWritableGlobalAddress(ulong va);
         bool IsExecutableAddress(ulong va);
+        bool TryResolveImportAddress(ulong va, out string? importName);
         string? DescribeAddress(ulong va);
         IReadOnlyList<CandidateFunction> FindCandidateVirtualizedFunctions();
     }
@@ -65,11 +66,18 @@ namespace TraceViewer.Core.Analysis.Devirtualizer.Static
     /// </summary>
     public sealed class PeImage : IStaticMemoryImage
     {
+        public const ulong SyntheticImportBase = 0x00007FFE_0000_0000UL;
+        private const ulong SyntheticImportStep = 0x10UL;
+
         private readonly byte[] _rawBytes;
         private readonly List<PeSectionInfo> _sections = [];
         private readonly Dictionary<ulong, string> _iatNames = new();
+        private readonly Dictionary<ulong, string> _syntheticImportNames = new();
+        private readonly Dictionary<ulong, byte> _iatOverlayBytes = new();
         private readonly List<(uint BeginRva, uint EndRva)> _pdataEntries = [];
         private readonly HashSet<ulong> _knownWrittenAddresses = [];
+        private ulong _minIatSlotVa = ulong.MaxValue;
+        private ulong _maxIatSlotEnd;
 
         public string ModuleName { get; }
         public string FilePath { get; }
@@ -240,6 +248,16 @@ namespace TraceViewer.Core.Analysis.Devirtualizer.Static
             _rawBytes.AsSpan(rawOffset, avail).CopyTo(buffer);
             if (avail < buffer.Length)
                 buffer[avail..].Clear();
+
+            if (_iatOverlayBytes.Count > 0 && va < _maxIatSlotEnd && va + (ulong)buffer.Length > _minIatSlotVa)
+            {
+                for (int i = 0; i < buffer.Length; i++)
+                {
+                    if (_iatOverlayBytes.TryGetValue(va + (ulong)i, out byte patched))
+                        buffer[i] = patched;
+                }
+            }
+
             return avail > 0;
         }
 
@@ -303,8 +321,15 @@ namespace TraceViewer.Core.Analysis.Devirtualizer.Static
             return sec != null && sec.IsExecutable;
         }
 
+        public bool TryResolveImportAddress(ulong va, out string? importName)
+        {
+            return _syntheticImportNames.TryGetValue(va, out importName);
+        }
+
         public string? DescribeAddress(ulong va)
         {
+            if (_syntheticImportNames.TryGetValue(va, out string? synth))
+                return synth;
             if (_iatNames.TryGetValue(va, out string? iat))
                 return iat;
             var sec = FindSectionForVa(va);
@@ -434,16 +459,31 @@ namespace TraceViewer.Core.Analysis.Devirtualizer.Static
                     ulong iatSlotVa = ImageBase + ftRva + (ulong)(j * 8);
                     if ((thunk & 0x80000000_00000000UL) != 0)
                     {
-                        _iatNames[iatSlotVa] = $"{dll}!#{thunk & 0xFFFF}";
+                        RegisterImportSlot(iatSlotVa, $"{dll}!#{thunk & 0xFFFF}");
                     }
                     else
                     {
                         string fn = ReadCString(ImageBase + (thunk & 0x7FFFFFFFUL) + 2);
                         if (!string.IsNullOrEmpty(fn))
-                            _iatNames[iatSlotVa] = $"{dll}!{fn}";
+                            RegisterImportSlot(iatSlotVa, $"{dll}!{fn}");
                     }
                 }
             }
+        }
+
+        private void RegisterImportSlot(ulong iatSlotVa, string fullName)
+        {
+            _iatNames[iatSlotVa] = fullName;
+            ulong synthVa = SyntheticImportBase + (ulong)_syntheticImportNames.Count * SyntheticImportStep;
+            _syntheticImportNames[synthVa] = fullName;
+
+            for (int b = 0; b < 8; b++)
+                _iatOverlayBytes[iatSlotVa + (ulong)b] = (byte)((synthVa >> (b * 8)) & 0xFF);
+
+            if (iatSlotVa < _minIatSlotVa)
+                _minIatSlotVa = iatSlotVa;
+            if (iatSlotVa + 8 > _maxIatSlotEnd)
+                _maxIatSlotEnd = iatSlotVa + 8;
         }
 
         private string ReadCString(ulong va, int maxLen = 128)
@@ -580,6 +620,12 @@ namespace TraceViewer.Core.Analysis.Devirtualizer.Static
         public bool IsWritableGlobalAddress(ulong va) => _writtenAddrs.Contains(va);
 
         public bool IsExecutableAddress(ulong va) => _codeAndReadOnlyBytes.ContainsKey(va);
+
+        public bool TryResolveImportAddress(ulong va, out string? importName)
+        {
+            importName = null;
+            return false;
+        }
 
         public string? DescribeAddress(ulong va) => $"0x{va:X}";
 
