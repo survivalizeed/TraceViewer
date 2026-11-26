@@ -24,6 +24,7 @@ namespace TraceViewer
                     {
                         Unload();
                         TraceHandler.OpenAndLoad(filePath);
+                        DevirtualizerViewControl?.SyncWithLoadedTrace();
                     }
                     else if (fileExtension == ".tvproj")
                     {
@@ -58,6 +59,8 @@ namespace TraceViewer
             RegisterViewItems.Clear();
             BookmarkViewItems.Clear();
             DumpulatorViewControl?.ResetState();
+            DevirtualizerViewControl?.ResetState();
+            DiffViewControl?.ResetState();
             NotesContent.Text = "";
             StackView.Document.Blocks.Clear();
             HeapView.Document.Blocks.Clear();
@@ -105,6 +108,7 @@ namespace TraceViewer
                 SetTitle("  -  UNSAVED WORK", true); // Set title to indicate unsaved work
                 TraceHandler.OpenAndLoad(openFileDialog.FileName); // Load selected trace file
                 DumpulatorViewControl?.TryAutoDetectDumpFile();
+                DevirtualizerViewControl?.SyncWithLoadedTrace();
             }
         }
 
@@ -175,6 +179,7 @@ namespace TraceViewer
 
             // Restore Dumpulator state (script + imported minidump)
             DumpulatorViewControl?.LoadProjectState(project.DumpulatorScript, project.DumpFilePath, project.DumpFileName);
+            DevirtualizerViewControl?.SyncWithLoadedTrace();
         }
 
         private void SaveProject_Click(object sender, RoutedEventArgs e)

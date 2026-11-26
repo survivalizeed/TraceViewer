@@ -40,6 +40,7 @@ namespace TraceViewer
             this.Closing += MainWindow_Closing;
 
             DumpulatorViewControl.SetMainWindow(this);
+            DevirtualizerViewControl.SetMainWindow(this);
 
             DisasmViewButton_MouseDown(null, null);
 

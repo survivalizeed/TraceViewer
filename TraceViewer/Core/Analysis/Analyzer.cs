@@ -38,6 +38,9 @@ namespace TraceViewer.Core.Analysis
             ConstantFolder.RemoveFoldedConstants(TraceHandler.Trace);
             DeObfus.deObHiddenRows.Clear();
 
+            foreach (var r in TraceHandler.Trace.Trace)
+                r.IsDead = false;
+
             foreach (var id in BlockIDs)
             {
                 var row = TraceHandler.Trace.Trace[id];

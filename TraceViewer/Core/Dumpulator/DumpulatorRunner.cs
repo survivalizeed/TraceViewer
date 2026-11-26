@@ -112,6 +112,63 @@ namespace TraceViewer.Core.Dumpulator
                 fullScript.AppendLine($"    '{kv.Key.ToLowerInvariant()}': {kv.Value},  # 0x{kv.Value:X}");
             }
             fullScript.AppendLine("}");
+            fullScript.AppendLine(@"
+# Global Dumpulator WinAPI / Syscall Fallback (prevents crashes on unimplemented syscalls)
+def stub_api(dp_inst, dll_name, func_name, ret_val=0, on_call=None):
+    try:
+        mod = dp_inst.modules[dll_name]
+        addr = mod.find_export(func_name)
+        if not addr:
+            return False
+    except Exception:
+        return False
+
+    def _hook(dp_inner):
+        if on_call is not None:
+            res = on_call(dp_inner)
+            dp_inner.regs.rax = ret_val if res is None else res
+        else:
+            dp_inner.regs.rax = ret_val
+        ret_addr = int.from_bytes(dp_inner.read(dp_inner.regs.rsp, 8), ""little"")
+        dp_inner.regs.rsp += 8
+        dp_inner.regs.rip = ret_addr
+
+    dp_inst.hook(addr, _hook)
+    return True
+
+try:
+    import dumpulator as _tv_dump_mod
+    from unicorn.x86_const import UC_X86_INS_SYSCALL as _TV_UC_SYSCALL, UC_X86_REG_RAX as _TV_RAX, UC_X86_REG_RIP as _TV_RIP
+    from unicorn import UC_HOOK_INSN as _TV_HOOK_INSN
+
+    _tv_orig_init = _tv_dump_mod.Dumpulator.__init__
+
+    def _tv_patched_init(self, *args, **kwargs):
+        _tv_orig_init(self, *args, **kwargs)
+        uc = getattr(self, ""_uc"", None)
+        if uc is not None:
+            def _tv_global_syscall_hook(uc_inst, user_data):
+                rax = uc_inst.reg_read(_TV_RAX)
+                rip = uc_inst.reg_read(_TV_RIP)
+                print(f""[Auto-Syscall] Intercepted unimplemented syscall 0x{rax:X} at 0x{rip:X} -> STATUS_SUCCESS (0)"")
+                uc_inst.reg_write(_TV_RAX, 0)
+            uc.hook_add(_TV_HOOK_INSN, _tv_global_syscall_hook, None, 1, 0, _TV_UC_SYSCALL)
+
+        # Default success stubs for common WinAPIs whose return values are checked by callers
+        for _dll in (""kernel32.dll"", ""kernelbase.dll""):
+            stub_api(self, _dll, ""CreateFileA"", ret_val=0x1337)
+            stub_api(self, _dll, ""CreateFileW"", ret_val=0x1337)
+            stub_api(self, _dll, ""CloseHandle"", ret_val=1)
+            stub_api(self, _dll, ""IsDebuggerPresent"", ret_val=0)
+            stub_api(self, _dll, ""GetLastError"", ret_val=0)
+            stub_api(self, _dll, ""GetTickCount"", ret_val=0x100000)
+            stub_api(self, _dll, ""GetTickCount64"", ret_val=0x100000)
+            stub_api(self, _dll, ""VirtualAlloc"", on_call=lambda d: d.allocate(max(0x1000, d.regs.rdx)))
+
+    _tv_dump_mod.Dumpulator.__init__ = _tv_patched_init
+except Exception as _tv_ex:
+    print(f""[TraceViewer] Global syscall hook not attached: {_tv_ex}"")
+");
             fullScript.AppendLine("# ====================================================================");
             fullScript.AppendLine();
             fullScript.AppendLine(userScript);

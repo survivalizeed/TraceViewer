@@ -19,6 +19,7 @@
             <MenuItem Name="AddOrRemoveBookmark" Header="Add/Remove Bookmark" Click="AddOrRemoveBookmark_Click"/>
             <MenuItem Name="BackwardSlice" Header="Backward Slice (Isolate Dependencies)" Click="BackwardSlice_Click"/>
             <MenuItem Name="ClearSliceFilter" Header="Clear Slice Filter" Click="ClearSliceFilter_Click" Visibility="Collapsed"/>
+            <MenuItem Name="DevirtualizeFunction" Header="Devirtualize Function..." Click="DevirtualizeFunction_Click"/>
         </ContextMenu>
     </UserControl.Resources>
     <Grid Margin="0,0,0,0" ContextMenu="{StaticResource ContextMenu}">

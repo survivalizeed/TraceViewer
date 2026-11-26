@@ -14,12 +14,8 @@ namespace TraceViewer.UserControls
 {
     public partial class DiffControl : UserControl
     {
-        private static readonly SolidColorBrush BrushBranchA = new(Color.FromArgb(0x45, 0x61, 0xAF, 0xEF));
-        private static readonly SolidColorBrush BrushBranchB = new(Color.FromArgb(0x45, 0xE5, 0xC0, 0x7B));
+        private static readonly SolidColorBrush BrushBranchHighlight = new(Color.FromRgb(0x2A, 0x2A, 0x2A));
         private static readonly SolidColorBrush BrushDimText = new(Color.FromRgb(0x88, 0x88, 0x88));
-        private static readonly SolidColorBrush BrushScoreHigh = new(Color.FromRgb(0x98, 0xC3, 0x79));
-        private static readonly SolidColorBrush BrushScoreMid = new(Color.FromRgb(0xE5, 0xC0, 0x7B));
-        private static readonly SolidColorBrush BrushScoreLow = new(Color.FromRgb(0xE0, 0x6C, 0x75));
 
         private TraceData? _traceA;
         private TraceData? _traceB;
@@ -28,12 +24,8 @@ namespace TraceViewer.UserControls
 
         static DiffControl()
         {
-            BrushBranchA.Freeze();
-            BrushBranchB.Freeze();
+            BrushBranchHighlight.Freeze();
             BrushDimText.Freeze();
-            BrushScoreHigh.Freeze();
-            BrushScoreMid.Freeze();
-            BrushScoreLow.Freeze();
         }
 
         public DiffControl()
@@ -72,14 +64,7 @@ namespace TraceViewer.UserControls
 
             _report = BranchDivergenceAnalyzer.Analyze(traceA, traceB);
 
-            Txt_ScorePercent.Text = $"{_report.PathSimilarityScore:0.#}%";
-            Txt_DivergentBranchCount.Text = _report.DivergentBranches.Count.ToString();
-
-            Txt_ScorePercent.Foreground = _report.PathSimilarityScore >= 80.0
-                ? BrushScoreHigh
-                : _report.PathSimilarityScore >= 50.0
-                    ? BrushScoreMid
-                    : BrushScoreLow;
+            Txt_Summary.Text = $"{_report.DivergentBranches.Count} divergences  |  {_report.PathSimilarityScore:0.#}% match";
 
             List_Branches.ItemsSource = _report.DivergentBranches;
 
@@ -107,8 +92,8 @@ namespace TraceViewer.UserControls
         {
             Txt_DetailBranchTitle.Text = $"#{branch.Index}  {branch.Disasm}  @ 0x{branch.AddressA:X}  (A #{branch.RowIdA} | B #{branch.RowIdB})";
 
-            Items_ContextA.ItemsSource = BuildContextItems(branch.ContextA, BrushBranchA);
-            Items_ContextB.ItemsSource = BuildContextItems(branch.ContextB, BrushBranchB);
+            Items_ContextA.ItemsSource = BuildContextItems(branch.ContextA, BrushBranchHighlight);
+            Items_ContextB.ItemsSource = BuildContextItems(branch.ContextB, BrushBranchHighlight);
 
             var sb = new StringBuilder();
 
@@ -160,6 +145,29 @@ namespace TraceViewer.UserControls
             Items_ContextA.ItemsSource = null;
             Items_ContextB.ItemsSource = null;
             Txt_DifferingRegsDetail.Text = "All conditional branches took the same path.";
+        }
+
+        public void ResetState()
+        {
+            _traceA = null;
+            _traceB = null;
+            _report = null;
+            _selectedBranch = null;
+
+            Txt_TraceA_Name.Text = "(None)";
+            Txt_TraceA_Stats.Text = "";
+            Txt_TraceB_Name.Text = "(None)";
+            Txt_TraceB_Stats.Text = "";
+            Txt_Summary.Text = "";
+
+            List_Branches.ItemsSource = null;
+            Placeholder_Empty.Visibility = Visibility.Visible;
+            Placeholder_Identical.Visibility = Visibility.Collapsed;
+
+            Txt_DetailBranchTitle.Text = "Select a divergent branch from the list.";
+            Items_ContextA.ItemsSource = null;
+            Items_ContextB.ItemsSource = null;
+            Txt_DifferingRegsDetail.Text = "Select a branch to inspect register and flag differences.";
         }
 
         private void List_Branches_MouseDoubleClick(object sender, MouseButtonEventArgs e)

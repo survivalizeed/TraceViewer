@@ -16,7 +16,8 @@ namespace TraceViewer
         BookmarksView,
         GraphView,
         DumpulatorView,
-        DiffView
+        DiffView,
+        DevirtualizerView
     }
     public partial class MainWindow : Window
     {
@@ -29,6 +30,7 @@ namespace TraceViewer
             SetViewButtonInactive(GraphViewButtonBorder);
             SetViewButtonInactive(DumpulatorViewButtonBorder);
             SetViewButtonInactive(DiffViewButtonBorder);
+            SetViewButtonInactive(DevirtualizerViewButtonBorder);
         }
 
         public void DisasmViewButton_MouseDown(object? sender = null, System.Windows.Input.MouseButtonEventArgs? e = null)
@@ -99,6 +101,21 @@ namespace TraceViewer
             }
         }
 
+        public void DevirtualizerViewButton_MouseDown(object? sender = null, System.Windows.Input.MouseButtonEventArgs? e = null)
+        {
+            if (e != null && e.LeftButton != MouseButtonState.Pressed) return;
+            DeactivateAllViewButtons();
+            SetViewButtonActive(DevirtualizerViewButtonBorder);
+            DevirtualizerViewControl?.SyncWithLoadedTrace();
+            SetCurrentUIState(UIState.DevirtualizerView);
+        }
+
+        public void DevirtualizeFromTraceRow(int rowId)
+        {
+            DevirtualizerViewButton_MouseDown(null, null);
+            DevirtualizerViewControl?.DevirtualizeTraceRow(rowId);
+        }
+
         private void SetViewButtonActive(Border buttonBorder)
         {
             buttonBorder.Background = new SolidColorBrush(Color.FromArgb(255, 40, 40, 40));
@@ -121,6 +138,7 @@ namespace TraceViewer
             GraphView.Visibility = uiState == UIState.GraphView ? Visibility.Visible : Visibility.Collapsed;
             DumpulatorView.Visibility = uiState == UIState.DumpulatorView ? Visibility.Visible : Visibility.Collapsed;
             DiffView.Visibility = uiState == UIState.DiffView ? Visibility.Visible : Visibility.Collapsed;
+            DevirtualizerView.Visibility = uiState == UIState.DevirtualizerView ? Visibility.Visible : Visibility.Collapsed;
         }
     }
 }

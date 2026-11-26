@@ -190,6 +190,7 @@ namespace TraceViewer.Core
     public class TraceData
     {
         public string Filename { get; set; } = "";
+        public string TargetModulePath { get; set; } = "";
         public string Arch { get; set; } = "";
         public string IpReg { get; set; } = "";
         public IReadOnlyDictionary<string, int> Regs { get; set; } = new Dictionary<string, int>();
@@ -211,6 +212,7 @@ namespace TraceViewer.Core
         public bool alreadySwapped = false;
         public bool isBlockStart = false;
         public string block = "";
+        public bool IsDead { get; set; }
     }
 
     public class MemoryAccess
@@ -248,6 +250,8 @@ namespace TraceViewer.Core
             {
                 using var jsonDoc = JsonDocument.Parse(jsonBlob);
                 arch = jsonDoc.RootElement.GetProperty("arch").GetString() ?? "unknown";
+                if (jsonDoc.RootElement.TryGetProperty("path", out var pathProp) && pathProp.ValueKind == JsonValueKind.String)
+                    traceData.TargetModulePath = pathProp.GetString() ?? "";
             }
             catch (JsonException jsonEx)
             {

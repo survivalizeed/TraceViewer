@@ -9,6 +9,7 @@ using System.Windows.Input;
 using System.Windows.Media;
 using TraceViewer.Core;
 using TraceViewer.Core.Analysis;
+using TraceViewer.Core.Analysis.Devirtualizer.Static;
 using TraceViewer.UserControls;
 using TraceViewer.UserWindows;
 
@@ -123,7 +124,7 @@ namespace TraceViewer
             {
                 disasm_border.ClearValue(Border.BorderBrushProperty);
                 disasm_border.ClearValue(Border.BorderThicknessProperty);
-                if (hiddenRows.Contains(traceRow.Id) || DeObfus.deObHiddenRows.Contains(traceRow.Id) || ConstantFolder.FoldedHiddenRows.Contains(traceRow.Id))
+                if (traceRow.IsDead || hiddenRows.Contains(traceRow.Id) || DeObfus.deObHiddenRows.Contains(traceRow.Id) || ConstantFolder.FoldedHiddenRows.Contains(traceRow.Id))
                 {
                     parent_panel.Opacity = hiddenOpacity;
                     hidden = true;
@@ -982,6 +983,7 @@ namespace TraceViewer
                 var bookmarkItem = cm.Items.OfType<MenuItem>().FirstOrDefault(x => x.Name == "AddOrRemoveBookmark");
                 var sliceItem = cm.Items.OfType<MenuItem>().FirstOrDefault(x => x.Name == "BackwardSlice");
                 var clearSliceItem = cm.Items.OfType<MenuItem>().FirstOrDefault(x => x.Name == "ClearSliceFilter");
+                var devirtItem = cm.Items.OfType<MenuItem>().FirstOrDefault(x => x.Name == "DevirtualizeFunction");
 
                 if (markItem != null)
                 {
@@ -1009,7 +1011,20 @@ namespace TraceViewer
                         clearSliceItem.Header = $"Clear Slice Filter ({BackwardSlicer.IncludedRows.Count} rows active)";
                     }
                 }
+                if (devirtItem != null)
+                {
+                    if (TraceHandler.Trace != null && TraceAddressResolver.TryExtractCallTarget(TraceHandler.Trace, traceRow.Id, out ulong callTarget))
+                        devirtItem.Header = $"Devirtualize Call Target (0x{callTarget:X})";
+                    else
+                        devirtItem.Header = $"Devirtualize Function at 0x{traceRow.Ip:X}";
+                }
             }
+        }
+
+        private void DevirtualizeFunction_Click(object sender, RoutedEventArgs e)
+        {
+            if (traceRow == null || TraceHandler.Trace == null) return;
+            window.DevirtualizeFromTraceRow(traceRow.Id);
         }
 
         private void BackwardSlice_Click(object sender, RoutedEventArgs e)
