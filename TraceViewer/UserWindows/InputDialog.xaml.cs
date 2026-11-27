@@ -64,12 +64,14 @@ namespace TraceViewer.UserControls
         {
             if (e.Key == Key.Enter)
             {
+                e.Handled = true;
                 result = Input.Text;
                 IsSuccess = true;
                 this.Close();
             }
-            if (e.Key == Key.Escape)
+            else if (e.Key == Key.Escape)
             {
+                e.Handled = true;
                 IsSuccess = false;
                 this.Close();
             }

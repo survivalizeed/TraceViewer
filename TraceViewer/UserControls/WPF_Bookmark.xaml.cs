@@ -103,7 +103,9 @@ namespace TraceViewer
         {
             if (System.Windows.Application.Current.MainWindow is MainWindow mainWindow)
             {
-                mainWindow.BookmarkViewItems.Remove(this);
+                var existing = mainWindow.BookmarkViewItems.FirstOrDefault(x => x.RowId == RowId);
+                if (existing != null)
+                    mainWindow.RemoveBookmarkItem(existing);
             }
         }
     }

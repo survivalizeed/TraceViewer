@@ -33,7 +33,7 @@ namespace TraceViewer
         private const string HexPrefix = "0x";
         private const string ZeroHexValue = "00";
 
-        private List<byte[]>? registers_x64;
+        private IReadOnlyList<byte[]>? registers_x64;
         private List<MemoryAccess>? memoryAccesses;
         private TraceRow? traceRow;
         public TraceRow? CurrentTraceRow => traceRow;
@@ -184,7 +184,7 @@ namespace TraceViewer
             }
         }
 
-        private void UpdateChanges(List<string>? regChanges)
+        private void UpdateChanges(IReadOnlyList<string>? regChanges)
         {
             changes.Inlines.Clear();
             if (regChanges == null || regChanges.Count == 0) return;
@@ -289,7 +289,7 @@ namespace TraceViewer
                     updated_rsp = BitConverter.ToUInt64(regs[4], 0);
             }
 
-            if (traceRow == null || MemoryHandler.stacks.Count == 0 || traceRow.Id - 1 < 0)
+            if (traceRow == null || !MemoryHandler.HasMemory(true) || traceRow.Id - 1 < 0)
             {
                 var emptyDoc = new FlowDocument();
                 if (updated_rsp != 0)
@@ -472,7 +472,7 @@ namespace TraceViewer
 
         void UpdateHeap()
         {
-            if (traceRow == null || MemoryHandler.heaps.Count == 0 || traceRow.Id - 1 < 0)
+            if (traceRow == null || !MemoryHandler.HasMemory(false) || traceRow.Id - 1 < 0)
             {
                 window.HeapView.Document = new FlowDocument();
                 return;
@@ -630,16 +630,15 @@ namespace TraceViewer
 
             if (!hidden)
             {
-                var index = GraphHandler.uniqueIPAccesses?.FindIndex(x => x.Key == traceRow.Ip);
-                if (index != null && index >= 0)
+                var ids = GraphHandler.GetRowIdsForIp(traceRow.Ip);
+                if (ids != null)
                 {
-                    var ids = GraphHandler.uniqueIPAccesses![(int)index].Value;
                     foreach (var id in ids)
                     {
                         hiddenRows.Add(id);
                         foreach (var instruction in window.InstructionViewItems)
                         {
-                            if (instruction.id.Text == id.ToString())
+                            if (instruction.CurrentTraceRow?.Id == id)
                             {
                                 instruction.parent_panel.Opacity = hiddenOpacity;
                             }
@@ -649,17 +648,16 @@ namespace TraceViewer
             }
             else
             {
-                var index = GraphHandler.uniqueIPAccesses?.FindIndex(x => x.Key == traceRow.Ip);
-                if (index != null && index >= 0)
+                var ids = GraphHandler.GetRowIdsForIp(traceRow.Ip);
+                if (ids != null)
                 {
-                    var ids = GraphHandler.uniqueIPAccesses![(int)index].Value;
                     foreach (var id in ids)
                     {
                         hiddenRows.Remove(id);
                         DeObfus.deObHiddenRows.Remove(id);
                         foreach (var instruction in window.InstructionViewItems)
                         {
-                            if (instruction.id.Text == id.ToString())
+                            if (instruction.CurrentTraceRow?.Id == id)
                             {
                                 instruction.parent_panel.Opacity = 1.0;
                             }
@@ -758,20 +756,24 @@ namespace TraceViewer
         {
             if (traceRow == null) return;
             traceRow.comments = comments.Text;
+            if (isFocused)
+                window.SyncBookmarkComment(traceRow.Id, comments.Text);
+
             if (window.addressBasedCommenting && isFocused)
             {
-                var index = GraphHandler.uniqueIPAccesses?.FindIndex(x => x.Key == traceRow.Ip);
-                if (index != null && index >= 0 && TraceHandler.Trace != null)
+                var ids = GraphHandler.GetRowIdsForIp(traceRow.Ip);
+                if (ids != null && TraceHandler.Trace != null)
                 {
-                    var ids = GraphHandler.uniqueIPAccesses![(int)index].Value;
                     foreach (var id in ids)
                     {
                         if (id >= 0 && id < TraceHandler.Trace.Trace.Count)
                             TraceHandler.Trace.Trace[id].comments = comments.Text;
 
+                        window.SyncBookmarkComment(id, comments.Text);
+
                         foreach (var instruction in window.InstructionViewItems)
                         {
-                            if (instruction.id.Text == id.ToString())
+                            if (instruction.CurrentTraceRow?.Id == id)
                             {
                                 instruction.comments.Text = comments.Text;
                             }
@@ -902,6 +904,7 @@ namespace TraceViewer
                 traceRow.block = "";
                 block_panel.Visibility = Visibility.Collapsed;
                 block.Text = "";
+                if (window.ActiveTrace != null) window.ActiveTrace.BlocksDirty = true;
             }
             else
             {
@@ -918,6 +921,7 @@ namespace TraceViewer
                     traceRow.block = chosen;
                     block.Text = chosen;
                     block_panel.Visibility = Visibility.Visible;
+                    if (window.ActiveTrace != null) window.ActiveTrace.BlocksDirty = true;
 
                     Dispatcher.BeginInvoke(System.Windows.Threading.DispatcherPriority.Input, () =>
                     {
@@ -945,6 +949,7 @@ namespace TraceViewer
                     string chosen = input.GetResult();
                     traceRow.block = chosen;
                     block.Text = chosen;
+                    if (window.ActiveTrace != null) window.ActiveTrace.BlocksDirty = true;
                 }
             }
             else
@@ -956,16 +961,7 @@ namespace TraceViewer
         private void AddOrRemoveBookmark_Click(object sender, RoutedEventArgs e)
         {
             if (traceRow == null) return;
-            int targetId = traceRow.Id;
-            var existing = window.BookmarkViewItems.FirstOrDefault(x => x.RowId == targetId);
-            if (existing != null)
-            {
-                window.BookmarkViewItems.Remove(existing);
-            }
-            else
-            {
-                window.BookmarkViewItems.Add(new WPF_Bookmark(targetId.ToString(), traceRow.Ip.ToString(), traceRow.Disasm ?? "", traceRow.comments ?? ""));
-            }
+            window.AddOrRemoveBookmark(traceRow);
         }
 
         private void ShowOrRemove_Click(object sender, RoutedEventArgs e)
@@ -995,7 +991,7 @@ namespace TraceViewer
                 }
                 if (bookmarkItem != null)
                 {
-                    bool isBookmarked = window.BookmarkViewItems.Any(x => x.RowId == traceRow.Id);
+                    bool isBookmarked = window.IsBookmarked(traceRow.Id);
                     bookmarkItem.Header = isBookmarked ? "Remove Bookmark" : "Add Bookmark";
                 }
                 if (sliceItem != null)
@@ -1093,8 +1089,11 @@ namespace TraceViewer
 
         private void block_TextChanged(object sender, TextChangedEventArgs e)
         {
-            if (traceRow != null && traceRow.isBlockStart)
+            if (traceRow != null && traceRow.isBlockStart && traceRow.block != block.Text)
+            {
                 traceRow.block = block.Text;
+                if (window.ActiveTrace != null) window.ActiveTrace.BlocksDirty = true;
+            }
         }
     }
 }

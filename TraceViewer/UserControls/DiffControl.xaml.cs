@@ -14,13 +14,31 @@ namespace TraceViewer.UserControls
 {
     public partial class DiffControl : UserControl
     {
+        public sealed class DiffTraceChoice
+        {
+            public string DisplayName { get; }
+            public TraceData Trace { get; }
+            public TraceDocument? Document { get; }
+            public bool IsExternal { get; }
+
+            public DiffTraceChoice(string displayName, TraceData trace, TraceDocument? document = null, bool isExternal = false)
+            {
+                DisplayName = displayName;
+                Trace = trace;
+                Document = document;
+                IsExternal = isExternal;
+            }
+        }
+
         private static readonly SolidColorBrush BrushBranchHighlight = new(Color.FromRgb(0x2A, 0x2A, 0x2A));
         private static readonly SolidColorBrush BrushDimText = new(Color.FromRgb(0x88, 0x88, 0x88));
 
         private TraceData? _traceA;
         private TraceData? _traceB;
+        private DiffTraceChoice? _externalTraceB;
         private BranchDiffReport? _report;
         private BranchDivergence? _selectedBranch;
+        private bool _isUpdatingCombos;
 
         static DiffControl()
         {
@@ -33,15 +51,69 @@ namespace TraceViewer.UserControls
             InitializeComponent();
         }
 
+        public void SyncLoadedTraces(IReadOnlyList<TraceDocument> openTraces, TraceDocument? activeTrace)
+        {
+            _isUpdatingCombos = true;
+            try
+            {
+                var choicesA = new List<DiffTraceChoice>(openTraces.Count);
+                foreach (var doc in openTraces)
+                {
+                    choicesA.Add(new DiffTraceChoice(doc.DisplayName, doc.TraceData, doc));
+                }
+
+                var choicesB = new List<DiffTraceChoice>(choicesA);
+                if (_externalTraceB != null && choicesB.All(c => !ReferenceEquals(c.Trace, _externalTraceB.Trace)))
+                {
+                    choicesB.Add(_externalTraceB);
+                }
+
+                Cmb_TraceA.ItemsSource = choicesA;
+                Cmb_TraceB.ItemsSource = choicesB;
+
+                DiffTraceChoice? selectedA = choicesA.FirstOrDefault(c => ReferenceEquals(c.Trace, _traceA))
+                    ?? (activeTrace != null ? choicesA.FirstOrDefault(c => ReferenceEquals(c.Document, activeTrace)) : null)
+                    ?? choicesA.FirstOrDefault();
+
+                Cmb_TraceA.SelectedItem = selectedA;
+                _traceA = selectedA?.Trace;
+                Txt_TraceA_Stats.Text = _traceA != null ? $"({_traceA.Trace.Count:N0} rows)" : "";
+
+                DiffTraceChoice? selectedB = choicesB.FirstOrDefault(c => ReferenceEquals(c.Trace, _traceB));
+                if (selectedB == null && choicesB.Count > 1)
+                {
+                    selectedB = choicesB.FirstOrDefault(c => !ReferenceEquals(c.Trace, _traceA));
+                }
+
+                Cmb_TraceB.SelectedItem = selectedB;
+                _traceB = selectedB?.Trace;
+                Txt_TraceB_Stats.Text = _traceB != null ? $"({_traceB.Trace.Count:N0} rows)" : "";
+            }
+            finally
+            {
+                _isUpdatingCombos = false;
+            }
+
+            if (_traceA != null && _traceB != null && !ReferenceEquals(_traceA, _traceB))
+            {
+                if (_report == null || !ReferenceEquals(_report.TraceA, _traceA) || !ReferenceEquals(_report.TraceB, _traceB))
+                {
+                    LoadAndDiff(_traceA, _traceB);
+                }
+            }
+        }
+
         public void EnsurePrimaryTrace(TraceData trace)
         {
+            if (Application.Current?.MainWindow is MainWindow mw)
+            {
+                SyncLoadedTraces(mw.OpenTraces, mw.ActiveTrace);
+                return;
+            }
+
             if (_traceA != trace)
             {
                 _traceA = trace;
-                string filename = string.IsNullOrEmpty(trace.Filename)
-                    ? "Current Trace"
-                    : System.IO.Path.GetFileName(trace.Filename);
-                Txt_TraceA_Name.Text = filename;
                 Txt_TraceA_Stats.Text = $"({trace.Trace.Count:N0} rows)";
             }
         }
@@ -51,13 +123,38 @@ namespace TraceViewer.UserControls
             _traceA = traceA;
             _traceB = traceB;
 
-            Txt_TraceA_Name.Text = string.IsNullOrEmpty(traceA.Filename)
-                ? "Current Trace"
-                : System.IO.Path.GetFileName(traceA.Filename);
-            Txt_TraceA_Stats.Text = $"({traceA.Trace.Count:N0} rows)";
+            if (Application.Current?.MainWindow is MainWindow mw)
+            {
+                bool bInTabs = mw.OpenTraces.Any(t => ReferenceEquals(t.TraceData, traceB));
+                if (!bInTabs)
+                {
+                    string bName = string.IsNullOrEmpty(traceB.Filename)
+                        ? "External Trace"
+                        : $"{System.IO.Path.GetFileName(traceB.Filename)} (File)";
+                    _externalTraceB = new DiffTraceChoice(bName, traceB, null, isExternal: true);
+                }
+                else
+                {
+                    _externalTraceB = null;
+                }
 
-            Txt_TraceB_Name.Text = System.IO.Path.GetFileName(traceB.Filename);
+                SyncCombosSelectionOnly(mw.OpenTraces, traceA, traceB);
+            }
+
+            Txt_TraceA_Stats.Text = $"({traceA.Trace.Count:N0} rows)";
             Txt_TraceB_Stats.Text = $"({traceB.Trace.Count:N0} rows)";
+
+            if (ReferenceEquals(traceA, traceB))
+            {
+                _report = null;
+                _selectedBranch = null;
+                List_Branches.ItemsSource = null;
+                Placeholder_Empty.Visibility = Visibility.Visible;
+                Placeholder_Identical.Visibility = Visibility.Collapsed;
+                Txt_Summary.Text = "Select two different traces to compare";
+                ClearContextView();
+                return;
+            }
 
             Placeholder_Empty.Visibility = Visibility.Collapsed;
             Placeholder_Identical.Visibility = Visibility.Collapsed;
@@ -76,6 +173,55 @@ namespace TraceViewer.UserControls
             else
             {
                 List_Branches.SelectedIndex = 0;
+            }
+        }
+
+        private void SyncCombosSelectionOnly(IReadOnlyList<TraceDocument> openTraces, TraceData traceA, TraceData traceB)
+        {
+            _isUpdatingCombos = true;
+            try
+            {
+                var choicesA = openTraces.Select(doc => new DiffTraceChoice(doc.DisplayName, doc.TraceData, doc)).ToList();
+                var choicesB = new List<DiffTraceChoice>(choicesA);
+                if (_externalTraceB != null && choicesB.All(c => !ReferenceEquals(c.Trace, _externalTraceB.Trace)))
+                    choicesB.Add(_externalTraceB);
+
+                Cmb_TraceA.ItemsSource = choicesA;
+                Cmb_TraceB.ItemsSource = choicesB;
+                Cmb_TraceA.SelectedItem = choicesA.FirstOrDefault(c => ReferenceEquals(c.Trace, traceA));
+                Cmb_TraceB.SelectedItem = choicesB.FirstOrDefault(c => ReferenceEquals(c.Trace, traceB));
+            }
+            finally
+            {
+                _isUpdatingCombos = false;
+            }
+        }
+
+        private void Cmb_TraceA_SelectionChanged(object sender, SelectionChangedEventArgs e)
+        {
+            if (_isUpdatingCombos) return;
+            if (Cmb_TraceA.SelectedItem is DiffTraceChoice choiceA)
+            {
+                _traceA = choiceA.Trace;
+                Txt_TraceA_Stats.Text = $"({_traceA.Trace.Count:N0} rows)";
+                if (_traceB != null)
+                {
+                    LoadAndDiff(_traceA, _traceB);
+                }
+            }
+        }
+
+        private void Cmb_TraceB_SelectionChanged(object sender, SelectionChangedEventArgs e)
+        {
+            if (_isUpdatingCombos) return;
+            if (Cmb_TraceB.SelectedItem is DiffTraceChoice choiceB)
+            {
+                _traceB = choiceB.Trace;
+                Txt_TraceB_Stats.Text = $"({_traceB.Trace.Count:N0} rows)";
+                if (_traceA != null)
+                {
+                    LoadAndDiff(_traceA, _traceB);
+                }
             }
         }
 
@@ -151,12 +297,22 @@ namespace TraceViewer.UserControls
         {
             _traceA = null;
             _traceB = null;
+            _externalTraceB = null;
             _report = null;
             _selectedBranch = null;
 
-            Txt_TraceA_Name.Text = "(None)";
+            _isUpdatingCombos = true;
+            try
+            {
+                Cmb_TraceA.ItemsSource = null;
+                Cmb_TraceB.ItemsSource = null;
+            }
+            finally
+            {
+                _isUpdatingCombos = false;
+            }
+
             Txt_TraceA_Stats.Text = "";
-            Txt_TraceB_Name.Text = "(None)";
             Txt_TraceB_Stats.Text = "";
             Txt_Summary.Text = "";
 
@@ -186,6 +342,12 @@ namespace TraceViewer.UserControls
 
             if (Application.Current.MainWindow is MainWindow window)
             {
+                if (_traceA != null && !ReferenceEquals(window.ActiveTrace?.TraceData, _traceA))
+                {
+                    var matchingTab = window.OpenTraces.FirstOrDefault(t => ReferenceEquals(t.TraceData, _traceA));
+                    if (matchingTab != null)
+                        window.SwitchToTrace(matchingTab);
+                }
                 window.DisasmViewButton_MouseDown(null, null);
                 window.ScrollTo(_selectedBranch.RowIdA);
             }

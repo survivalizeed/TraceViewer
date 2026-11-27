@@ -38,7 +38,7 @@ namespace TraceViewer
     public partial class MainWindow : Window
     {
         // MainWindow
-        private bool _toggleFpu = true;
+        public bool _toggleFpu = true;
 
         public bool _toggleMnemonic = true;
         public bool _toggleStack = true;
@@ -53,7 +53,13 @@ namespace TraceViewer
         public ObservableCollection<WPF_RegisterRow> RegisterViewItems = new();
 
         // BookmarksView
-        public ObservableCollection<WPF_Bookmark> BookmarkViewItems = new();
+        public ObservableCollection<BookmarkItem> BookmarkViewItems = new();
+
+        // Multi-trace tabs (ImHex-style)
+        public ObservableCollection<TraceDocument> OpenTraces { get; } = new();
+        public TraceDocument? ActiveTrace { get; private set; }
+        private readonly object _saveLock = new();
+        private bool _isLoadingTraceOrProject;
 
         // InstructionsView
         public int index = TraceHandler.load_count; // Maintained for backwards compatibility

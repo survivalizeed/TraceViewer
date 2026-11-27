@@ -2,7 +2,6 @@ using System;
 using System.Collections.Frozen;
 using System.Collections.Generic;
 using System.IO;
-using System.Linq;
 using System.Text.Json;
 using System.Windows;
 using TraceViewer.Core.Analysis;
@@ -18,84 +17,76 @@ namespace TraceViewer.Core
     class TraceHandler
     {
         public static TraceData? Trace { get; set; }
-        public static MainWindow window { get; set; }
+        public static MainWindow window { get; set; } = null!;
 
-        // Mnemonic data — loaded once on first use (lazy), then cached via FrozenDictionary for O(1) lookup
         private static FrozenDictionary<string, string>? _briefLookup;
         private static FrozenDictionary<string, string>? _fullLookup;
-        private static bool _mnemonicsLoaded;
+        private static volatile bool _mnemonicsLoaded;
+        private static readonly object _mnemonicLock = new();
 
         public static FrozenDictionary<string, string>? BriefLookup => _briefLookup;
         public static FrozenDictionary<string, string>? FullLookup => _fullLookup;
 
         public static int load_count = 40;
 
-        /// <summary>
-        /// Loads the mnemonic database once from the embedded resource.
-        /// Subsequent calls are no-ops. Uses System.Text.Json instead of Newtonsoft.
-        /// </summary>
-        private static void EnsureMnemonicsLoaded()
+        public static void EnsureMnemonicsLoaded()
         {
             if (_mnemonicsLoaded) return;
 
-            var uri = new Uri("pack://application:,,,/mnemdb.json");
-            var stream = Application.GetResourceStream(uri)?.Stream
-                ?? throw new InvalidOperationException("mnemdb.json resource stream not found");
-
-            using var reader = new StreamReader(stream);
-            string json = reader.ReadToEnd();
-
-            using var doc = JsonDocument.Parse(json);
-            var root = doc.RootElement;
-
-            // Build brief lookup
-            var briefDict = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
-            if (root.TryGetProperty("x86-64-brief", out var briefArray))
+            lock (_mnemonicLock)
             {
-                foreach (var item in briefArray.EnumerateArray())
+                if (_mnemonicsLoaded) return;
+
+                var uri = new Uri("pack://application:,,,/mnemdb.json");
+                var stream = Application.GetResourceStream(uri)?.Stream
+                    ?? throw new InvalidOperationException("mnemdb.json resource stream not found");
+
+                using var reader = new StreamReader(stream);
+                string json = reader.ReadToEnd();
+
+                using var doc = JsonDocument.Parse(json);
+                var root = doc.RootElement;
+
+                var briefDict = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+                if (root.TryGetProperty("x86-64-brief", out var briefArray))
                 {
-                    string mnem = GetJsonString(item, "mnem", "Mnem");
-                    string desc = GetJsonString(item, "description", "Description");
-                    if (!string.IsNullOrEmpty(mnem))
+                    foreach (var item in briefArray.EnumerateArray())
                     {
-                        briefDict.TryAdd(mnem, desc);
+                        string mnem = GetJsonString(item, "mnem", "Mnem");
+                        string desc = GetJsonString(item, "description", "Description");
+                        if (!string.IsNullOrEmpty(mnem))
+                            briefDict.TryAdd(mnem, desc);
                     }
                 }
-            }
-            _briefLookup = briefDict.ToFrozenDictionary(StringComparer.OrdinalIgnoreCase);
+                _briefLookup = briefDict.ToFrozenDictionary(StringComparer.OrdinalIgnoreCase);
 
-            // Build full lookup with redirect resolution
-            var rawDict = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
-            if (root.TryGetProperty("x86-64", out var fullArray))
-            {
-                foreach (var item in fullArray.EnumerateArray())
+                var rawDict = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+                if (root.TryGetProperty("x86-64", out var fullArray))
                 {
-                    string mnem = GetJsonString(item, "mnem", "Mnem");
-                    string desc = GetJsonString(item, "description", "Description");
-                    if (!string.IsNullOrEmpty(mnem))
+                    foreach (var item in fullArray.EnumerateArray())
                     {
-                        rawDict.TryAdd(mnem, desc);
+                        string mnem = GetJsonString(item, "mnem", "Mnem");
+                        string desc = GetJsonString(item, "description", "Description");
+                        if (!string.IsNullOrEmpty(mnem))
+                            rawDict.TryAdd(mnem, desc);
                     }
                 }
-            }
 
-            // Resolve -R: redirects into a flat dictionary
-            var resolvedDict = new Dictionary<string, string>(rawDict.Count, StringComparer.OrdinalIgnoreCase);
-            foreach (var kvp in rawDict)
-            {
-                resolvedDict[kvp.Key] = ResolveRedirect(rawDict, kvp.Key, kvp.Value, maxDepth: 10);
-            }
-            _fullLookup = resolvedDict.ToFrozenDictionary(StringComparer.OrdinalIgnoreCase);
+                var resolvedDict = new Dictionary<string, string>(rawDict.Count, StringComparer.OrdinalIgnoreCase);
+                foreach (var kvp in rawDict)
+                {
+                    resolvedDict[kvp.Key] = ResolveRedirect(rawDict, kvp.Key, kvp.Value, maxDepth: 10);
+                }
+                _fullLookup = resolvedDict.ToFrozenDictionary(StringComparer.OrdinalIgnoreCase);
 
-            _mnemonicsLoaded = true;
+                _mnemonicsLoaded = true;
+            }
         }
 
         private static string GetJsonString(JsonElement elem, string propLower, string propUpper)
         {
             if (elem.TryGetProperty(propLower, out var p) || elem.TryGetProperty(propUpper, out p))
-            {
                 return p.GetString() ?? "";
-            }
             return "";
         }
 
@@ -122,30 +113,25 @@ namespace TraceViewer.Core
             EnsureMnemonicsLoaded();
 
             var loadedTrace = TraceLoader.OpenX64dbgTrace(path);
-
             if (loadedTrace.Trace.Count == 0)
                 throw new InvalidOperationException("Trace was empty");
 
             InitializeLoadedTrace(loadedTrace, window);
         }
 
-        public static void InitializeLoadedTrace(TraceData trace, MainWindow window)
+        public static void InitializeRegisterRows(MainWindow window)
         {
-            EnsureMnemonicsLoaded();
             TraceHandler.window = window;
-            Trace = trace;
-            load_count = trace.Trace.Count < 40 ? trace.Trace.Count : 40;
+            if (window.RegisterViewItems.Count > 0)
+                return;
 
             var x64Regs = REGDUMP.X64_REGS;
-            window.RegisterViewItems.Clear();
-
             for (int i = 0; i < x64Regs.Length; i++)
             {
                 var regName = x64Regs[i].Name;
                 if (string.IsNullOrEmpty(regName))
                     continue;
 
-                // Handle register reordering (rbx↔rcx↔rdx display order)
                 string displayName = i switch
                 {
                     1 => x64Regs[3].Name.ToUpper(),
@@ -155,8 +141,21 @@ namespace TraceViewer.Core
                 };
 
                 var wpfRow = new WPF_RegisterRow(displayName, "0", GetRegisterType(i));
+                if (!window._toggleFpu && wpfRow.registerType == RegisterType.FPU)
+                    wpfRow.Visibility = Visibility.Collapsed;
                 window.RegisterViewItems.Add(wpfRow);
             }
+        }
+
+        public static void InitializeLoadedTrace(TraceData trace, MainWindow window)
+        {
+            EnsureMnemonicsLoaded();
+            TraceHandler.window = window;
+            Trace = trace;
+            load_count = trace.Trace.Count < 40 ? trace.Trace.Count : 40;
+
+            window.RegisterViewItems.Clear();
+            InitializeRegisterRows(window);
 
             MemoryHandler.ComposeMemory(trace);
             GraphHandler.GenerateGraph();
@@ -186,16 +185,12 @@ namespace TraceViewer.Core
 
         public static void Clear()
         {
-            if (Trace is null) return;
-            Trace.Trace.Clear();
             Trace = null;
         }
     }
 
-    /// <summary>Extension methods for span-based string operations.</summary>
     internal static class SpanStringExtensions
     {
-        /// <summary>Extracts the substring before the first space. Returns the full string if no space found.</summary>
         public static string SliceToFirstSpace(this ReadOnlySpan<char> span)
         {
             int idx = span.IndexOf(' ');

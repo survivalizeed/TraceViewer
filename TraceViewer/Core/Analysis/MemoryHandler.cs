@@ -4,196 +4,244 @@ using System.Linq;
 
 namespace TraceViewer.Core.Analysis
 {
-    public class MemoryHandler
+    public readonly record struct MemWrite(int StepIndex, ulong Address, ulong Value, byte Size);
+
+    /// <summary>
+    /// Compact per-trace memory state storing only rows with actual stack/heap writes,
+    /// with lazy write-index snapshots for fast O(1)/O(log N) lookups.
+    /// </summary>
+    public class TraceMemoryState
     {
-        public static readonly ulong region_size = 0x1000;
+        private const int SnapshotWriteInterval = 4096;
 
-        // Delta-based storage: one dictionary per trace row
-        public static List<Dictionary<ulong, byte>> stacks = [];
-        public static List<Dictionary<ulong, byte>> heaps = [];
+        public List<MemWrite> StackWrites { get; } = [];
+        public List<MemWrite> HeapWrites { get; } = [];
+        public Dictionary<ulong, byte> InitialStack { get; } = [];
+        public Dictionary<ulong, byte> InitialHeap { get; } = [];
+        public int TotalSteps { get; private set; }
 
-        public static Dictionary<ulong, byte> initialStack = [];
-        public static Dictionary<ulong, byte> initialHeap = [];
+        private readonly Dictionary<int, Dictionary<ulong, byte>> _stackSnapshots = [];
+        private readonly Dictionary<int, Dictionary<ulong, byte>> _heapSnapshots = [];
 
-        // Snapshot cache: every N steps we cache the full state for O(N) max replay instead of O(total)
-        private const int SnapshotInterval = 256;
-        private static Dictionary<int, Dictionary<ulong, byte>> _stackSnapshots = [];
-        private static Dictionary<int, Dictionary<ulong, byte>> _heapSnapshots = [];
+        public bool HasMemory(bool stack) => stack ? StackWrites.Count > 0 : HeapWrites.Count > 0;
 
-        public static void Clear()
+        public void Clear()
         {
-            stacks.Clear();
-            heaps.Clear();
-            initialStack.Clear();
-            initialHeap.Clear();
+            StackWrites.Clear();
+            HeapWrites.Clear();
+            InitialStack.Clear();
+            InitialHeap.Clear();
             _stackSnapshots.Clear();
             _heapSnapshots.Clear();
+            TotalSteps = 0;
         }
 
-        public static void ComposeMemory(TraceData traceData)
+        public static TraceMemoryState Compose(TraceData traceData)
         {
-            Clear();
+            var state = new TraceMemoryState();
+            if (traceData == null || traceData.Trace.Count == 0)
+                return state;
 
-            if (traceData.Trace.Count == 0) return;
-
-            ulong init_rsp = BitConverter.ToUInt64(traceData.Trace[0].Regs[4], 0);
+            state.TotalSteps = traceData.Trace.Count;
+            ulong initRsp = BitConverter.ToUInt64(traceData.Trace[0].Regs[4], 0);
 
             for (int i = 0; i < traceData.Trace.Count; i++)
             {
                 var row = traceData.Trace[i];
-                var next_row = i + 1 < traceData.Trace.Count ? traceData.Trace[i + 1] : null;
+                if (row.Mem.Count == 0) continue;
 
-                ulong current_rsp = BitConverter.ToUInt64(row.Regs[4], 0);
-                ulong updated_rsp = next_row is not null ? BitConverter.ToUInt64(next_row.Regs[4], 0) : current_rsp;
-
-                var currentStackDelta = new Dictionary<ulong, byte>();
-                var currentHeapDelta = new Dictionary<ulong, byte>();
+                var nextRow = i + 1 < traceData.Trace.Count ? traceData.Trace[i + 1] : null;
+                ulong currentRsp = BitConverter.ToUInt64(row.Regs[4], 0);
+                ulong updatedRsp = nextRow is not null ? BitConverter.ToUInt64(nextRow.Regs[4], 0) : currentRsp;
 
                 for (int j = 0; j < row.Mem.Count; j++)
                 {
                     var access = row.Mem[j];
-                    bool isStackAccess = Math.Abs((long)(access.Address - init_rsp)) < (long)region_size
-                                     || Math.Abs((long)(access.Address - updated_rsp)) < (long)region_size;
+                    bool isStackAccess = Math.Abs((long)(access.Address - initRsp)) < (long)MemoryHandler.region_size
+                                      || Math.Abs((long)(access.Address - updatedRsp)) < (long)MemoryHandler.region_size;
 
-                    (byte[] bytes, int diff) = GetAccessBytesAndSize(access, row, current_rsp, updated_rsp, isStackAccess);
+                    int diff = GetAccessSize(row, currentRsp, updatedRsp, isStackAccess);
                     access.size = diff;
+                    if (diff == 0) continue;
 
-                    if (bytes.Length == 0 || diff == 0) continue;
-
-                    var targetDict = isStackAccess ? currentStackDelta : currentHeapDelta;
-                    for (int k = 0; k < diff; k++)
-                        targetDict[access.Address + (ulong)k] = bytes[k];
+                    var target = isStackAccess ? state.StackWrites : state.HeapWrites;
+                    target.Add(new MemWrite(i, access.Address, access.Value, (byte)diff));
                 }
-
-                stacks.Add(currentStackDelta);
-                heaps.Add(currentHeapDelta);
             }
 
-            // Pre-build snapshots at regular intervals
-            BuildSnapshots();
+            return state;
         }
 
-        /// <summary>
-        /// Pre-builds cumulative snapshots at regular intervals.
-        /// This allows GetMemoryStateAt() to replay at most SnapshotInterval deltas
-        /// instead of all deltas from the beginning.
-        /// </summary>
-        private static void BuildSnapshots()
+        public bool ContainsAddress(ulong address, bool stack)
         {
-            _stackSnapshots.Clear();
-            _heapSnapshots.Clear();
-
-            var cumulativeStack = new Dictionary<ulong, byte>(initialStack);
-            var cumulativeHeap = new Dictionary<ulong, byte>(initialHeap);
-
-            int count = stacks.Count;
-            for (int i = 0; i < count; i++)
+            var writes = stack ? StackWrites : HeapWrites;
+            for (int i = 0; i < writes.Count; i++)
             {
-                foreach (var kvp in stacks[i])
-                    cumulativeStack[kvp.Key] = kvp.Value;
-                foreach (var kvp in heaps[i])
-                    cumulativeHeap[kvp.Key] = kvp.Value;
-
-                if ((i + 1) % SnapshotInterval == 0)
-                {
-                    _stackSnapshots[i] = new Dictionary<ulong, byte>(cumulativeStack);
-                    _heapSnapshots[i] = new Dictionary<ulong, byte>(cumulativeHeap);
-                }
+                var w = writes[i];
+                if (address >= w.Address && address < w.Address + w.Size)
+                    return true;
             }
+            return false;
         }
 
-        /// <summary>
-        /// Returns the full memory state at the given step index.
-        /// Uses cached snapshots to avoid replaying all deltas from the start.
-        /// Worst case replays SnapshotInterval deltas instead of stepIndex deltas.
-        /// </summary>
-        public static Dictionary<ulong, byte> GetMemoryStateAt(int stepIndex, bool stack)
+        public Dictionary<ulong, byte>? GetStepDelta(int stepIndex, bool stack)
+        {
+            var writes = stack ? StackWrites : HeapWrites;
+            if (writes.Count == 0) return null;
+
+            int idx = LowerBoundStep(writes, stepIndex);
+            if (idx >= writes.Count || writes[idx].StepIndex != stepIndex)
+                return null;
+
+            var delta = new Dictionary<ulong, byte>();
+            while (idx < writes.Count && writes[idx].StepIndex == stepIndex)
+            {
+                ApplyWrite(delta, writes[idx]);
+                idx++;
+            }
+            return delta;
+        }
+
+        public Dictionary<ulong, byte> GetMemoryStateAt(int stepIndex, bool stack)
         {
             if (stepIndex < 0) throw new ArgumentOutOfRangeException(nameof(stepIndex));
 
-            var deltas = stack ? stacks : heaps;
+            var writes = stack ? StackWrites : HeapWrites;
             var snapshots = stack ? _stackSnapshots : _heapSnapshots;
-            var initial = stack ? initialStack : initialHeap;
+            var initial = stack ? InitialStack : InitialHeap;
 
-            // Find the nearest snapshot at or before stepIndex
-            int snapshotIndex = -1;
-            Dictionary<ulong, byte>? snapshot = null;
+            if (writes.Count == 0)
+                return initial.Count == 0 ? [] : initial.OrderByDescending(pair => pair.Key).ToDictionary();
 
-            // Find highest snapshot key <= stepIndex
-            int candidate = (stepIndex / SnapshotInterval) * SnapshotInterval - 1;
-            while (candidate >= 0)
+            int endWriteIdx = UpperBoundStep(writes, stepIndex); // exclusive index of writes with StepIndex <= stepIndex
+            int nearestBucket = (endWriteIdx / SnapshotWriteInterval) * SnapshotWriteInterval;
+
+            Dictionary<ulong, byte> result;
+            int startWriteIdx = 0;
+
+            if (nearestBucket > 0)
             {
-                if (snapshots.TryGetValue(candidate, out snapshot))
+                // Find highest cached snapshot <= nearestBucket, or build lazily forward from last cached
+                int cachedBucket = nearestBucket;
+                Dictionary<ulong, byte>? snap = null;
+                while (cachedBucket > 0)
                 {
-                    snapshotIndex = candidate;
-                    break;
+                    if (snapshots.TryGetValue(cachedBucket, out snap))
+                        break;
+                    cachedBucket -= SnapshotWriteInterval;
                 }
-                candidate -= SnapshotInterval;
+
+                result = snap is not null
+                    ? new Dictionary<ulong, byte>(snap)
+                    : new Dictionary<ulong, byte>(initial);
+                startWriteIdx = snap is not null ? cachedBucket : 0;
+
+                // Materialize intermediate snapshot buckets so subsequent lookups are fast
+                while (startWriteIdx + SnapshotWriteInterval <= endWriteIdx)
+                {
+                    int nextBucket = startWriteIdx + SnapshotWriteInterval;
+                    for (int i = startWriteIdx; i < nextBucket; i++)
+                        ApplyWrite(result, writes[i]);
+                    snapshots[nextBucket] = new Dictionary<ulong, byte>(result);
+                    startWriteIdx = nextBucket;
+                }
             }
-
-            // Start from snapshot or initial state
-            var result = snapshot is not null
-                ? new Dictionary<ulong, byte>(snapshot)
-                : new Dictionary<ulong, byte>(initial);
-
-            // Replay deltas from snapshot+1 to stepIndex
-            int startFrom = snapshotIndex + 1;
-            int limit = Math.Min(stepIndex + 1, deltas.Count);
-
-            for (int i = startFrom; i < limit; i++)
+            else
             {
-                foreach (var kvp in deltas[i])
-                    result[kvp.Key] = kvp.Value;
+                result = new Dictionary<ulong, byte>(initial);
             }
 
-            // Return ordered by descending key (matching original behavior)
+            for (int i = startWriteIdx; i < endWriteIdx; i++)
+                ApplyWrite(result, writes[i]);
+
             return result.OrderByDescending(pair => pair.Key).ToDictionary();
         }
 
-        private static (byte[] bytes, int diff) GetAccessBytesAndSize(
-            MemoryAccess access, TraceRow row,
-            ulong current_rsp, ulong updated_rsp, bool isStackAccess)
+        private static void ApplyWrite(Dictionary<ulong, byte> dict, in MemWrite w)
         {
-            int diff = 0;
-            byte[] bytes = [];
+            ulong val = w.Value;
+            ulong addr = w.Address;
+            for (int k = 0; k < w.Size; k++)
+            {
+                dict[addr + (ulong)k] = (byte)(val >> (k * 8));
+            }
+        }
 
+        private static int LowerBoundStep(List<MemWrite> writes, int stepIndex)
+        {
+            int lo = 0, hi = writes.Count;
+            while (lo < hi)
+            {
+                int mid = lo + ((hi - lo) >> 1);
+                if (writes[mid].StepIndex < stepIndex)
+                    lo = mid + 1;
+                else
+                    hi = mid;
+            }
+            return lo;
+        }
+
+        private static int UpperBoundStep(List<MemWrite> writes, int stepIndex)
+        {
+            int lo = 0, hi = writes.Count;
+            while (lo < hi)
+            {
+                int mid = lo + ((hi - lo) >> 1);
+                if (writes[mid].StepIndex <= stepIndex)
+                    lo = mid + 1;
+                else
+                    hi = mid;
+            }
+            return lo;
+        }
+
+        private static int GetAccessSize(TraceRow row, ulong currentRsp, ulong updatedRsp, bool isStackAccess)
+        {
             if (isStackAccess)
             {
-                int rspDiff = (int)Math.Abs((long)(current_rsp - updated_rsp));
+                int rspDiff = (int)Math.Abs((long)(currentRsp - updatedRsp));
                 if (rspDiff is 1 or 2 or 4 or 8)
-                {
-                    diff = rspDiff;
-                    bytes = diff switch
-                    {
-                        1 => [(byte)access.Value],
-                        2 => BitConverter.GetBytes((ushort)access.Value),
-                        4 => BitConverter.GetBytes((uint)access.Value),
-                        8 => BitConverter.GetBytes(access.Value),
-                        _ => []
-                    };
-                    return (bytes, diff);
-                }
+                    return rspDiff;
             }
 
             string disasm = row.Disasm;
             if (disasm.Contains("ymmword") || disasm.Contains("xmmword") || disasm.Contains("qword"))
-            {
-                bytes = BitConverter.GetBytes(access.Value); diff = 8;
-            }
-            else if (disasm.Contains("dword"))
-            {
-                bytes = BitConverter.GetBytes((uint)access.Value); diff = 4;
-            }
-            else if (disasm.Contains("word"))
-            {
-                bytes = BitConverter.GetBytes((ushort)access.Value); diff = 2;
-            }
-            else if (disasm.Contains("byte"))
-            {
-                bytes = [(byte)access.Value]; diff = 1;
-            }
+                return 8;
+            if (disasm.Contains("dword"))
+                return 4;
+            if (disasm.Contains("word"))
+                return 2;
+            if (disasm.Contains("byte"))
+                return 1;
 
-            return (bytes, diff);
+            return 0;
         }
+    }
+
+    public class MemoryHandler
+    {
+        public static readonly ulong region_size = 0x1000;
+
+        public static TraceMemoryState ActiveState { get; set; } = new();
+
+        public static bool HasMemory(bool stack) => ActiveState.HasMemory(stack);
+
+        public static bool ContainsAddress(ulong address, bool stack) => ActiveState.ContainsAddress(address, stack);
+
+        public static Dictionary<ulong, byte>? GetStepDelta(int stepIndex, bool stack)
+            => ActiveState.GetStepDelta(stepIndex, stack);
+
+        public static void Clear()
+        {
+            ActiveState = new TraceMemoryState();
+        }
+
+        public static void ComposeMemory(TraceData traceData)
+        {
+            ActiveState = TraceMemoryState.Compose(traceData);
+        }
+
+        public static Dictionary<ulong, byte> GetMemoryStateAt(int stepIndex, bool stack)
+            => ActiveState.GetMemoryStateAt(stepIndex, stack);
     }
 }

@@ -7,8 +7,8 @@ namespace TraceViewer.Core.Analysis
 {
     public static class ConstantFolder
     {
-        public static HashSet<int> FoldedHiddenRows { get; } = [];
-        public static Dictionary<int, string> AddedComments { get; } = [];
+        public static HashSet<int> FoldedHiddenRows { get; set; } = [];
+        public static Dictionary<int, string> AddedComments { get; set; } = [];
 
         private static readonly Regex ImmediateOperandRegex = new(@"\b0x[0-9a-fA-F]+\b|\b\d+\b", RegexOptions.Compiled);
 

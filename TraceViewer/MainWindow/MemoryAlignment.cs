@@ -22,15 +22,7 @@ namespace TraceViewer
                 try
                 {
                     ulong base_address = Convert.ToUInt64(res, 16);
-                    bool found = false;
-                    foreach (var stack in MemoryHandler.stacks)
-                    {
-                        if (stack.ContainsKey(base_address))
-                        {
-                            found = true;
-                            break;
-                        }
-                    }
+                    bool found = MemoryHandler.ContainsAddress(base_address, stack: true);
                     if (!found)
                     {
                         MessageDialog messageDialog = new MessageDialog("The alignment base address you entered can't be found in\r\nthe current trace!");
@@ -88,15 +80,7 @@ namespace TraceViewer
                 try
                 {
                     ulong base_address = Convert.ToUInt64(res, 16);
-                    bool found = false;
-                    foreach (var heap in MemoryHandler.heaps)
-                    {
-                        if (heap.ContainsKey(base_address))
-                        {
-                            found = true;
-                            break;
-                        }
-                    }
+                    bool found = MemoryHandler.ContainsAddress(base_address, stack: false);
                     if (!found)
                     {
                         MessageDialog messageDialog = new MessageDialog("The alignment base address you entered can't be found in\r\nthe current trace!");

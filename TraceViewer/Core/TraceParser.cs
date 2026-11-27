@@ -1,9 +1,12 @@
 using System;
+using System.Collections;
 using System.Collections.Frozen;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
+using System.Runtime.CompilerServices;
 using System.Text;
+using System.Threading;
 using Gee.External.Capstone;
 using Gee.External.Capstone.X86;
 using System.Text.Json;
@@ -187,6 +190,239 @@ namespace TraceViewer.Core
         }
     }
 
+    /// <summary>
+    /// Compact checkpoint + copy-on-write delta store for trace row register states.
+    /// Replaces 56 byte[] allocations and eager Regchanges/highlights lists per row.
+    /// </summary>
+    public sealed class TraceRegisterStore
+    {
+        public const int CheckpointShift = 6; // Checkpoint every 64 rows
+        public const int CheckpointInterval = 1 << CheckpointShift;
+        public static readonly int FinalRegCount = REGDUMP.X64_REGS.Length; // 56
+        public static readonly int TotalStateBytes;
+        public static readonly int[] RegSizes;
+        public static readonly int[] RegOffsets;
+        public static readonly byte[][] ZeroRegs;
+        public static readonly (int FinalIdx, int SubOffset, int CopyLen)[] ParsingToFinalMap;
+        public static readonly int IpFinalIndex = 16;
+
+        private static readonly string[] UntracedSingleton = ["UNTRACED"];
+        private const string HexPrefix = "0x";
+        private const string ChangeSeparator = "; ";
+        private const string ChangeArrow = " -> ";
+        private const string RegisterValueSeparator = ": ";
+
+        static TraceRegisterStore()
+        {
+            RegSizes = new int[FinalRegCount];
+            RegOffsets = new int[FinalRegCount];
+            ZeroRegs = new byte[FinalRegCount][];
+            int offset = 0;
+            for (int i = 0; i < FinalRegCount; i++)
+            {
+                int sz = REGDUMP.X64_REGS[i].Size;
+                RegSizes[i] = sz;
+                RegOffsets[i] = offset;
+                ZeroRegs[i] = new byte[sz];
+                offset += sz;
+                if (REGDUMP.X64_REGS[i].Name == "rip")
+                    IpFinalIndex = i;
+            }
+            TotalStateBytes = offset;
+
+            var parsing = REGDUMP.X64_REGS_PARSING;
+            ParsingToFinalMap = new (int, int, int)[parsing.Length];
+            for (int i = 0; i < parsing.Length; i++)
+                ParsingToFinalMap[i] = (-1, 0, 0);
+
+            // Mirror the exact named-register extraction & XMM/YMM merge order
+            var namedOriginalIndices = new List<int>(FinalRegCount + 64);
+            for (int i = 0; i < parsing.Length; i++)
+            {
+                if (parsing[i].IsNamed)
+                    namedOriginalIndices.Add(i);
+            }
+
+            int idx = 0;
+            int finalIdx = 0;
+            while (idx < namedOriginalIndices.Count)
+            {
+                int orig = namedOriginalIndices[idx];
+                string regName = parsing[orig].Name;
+
+                if (regName.StartsWith("xmm") && idx + 1 < namedOriginalIndices.Count)
+                {
+                    ParsingToFinalMap[namedOriginalIndices[idx]] = (finalIdx, 0, 8);
+                    ParsingToFinalMap[namedOriginalIndices[idx + 1]] = (finalIdx, 8, 8);
+                    idx += 2;
+                    finalIdx++;
+                }
+                else if (regName.StartsWith("ymm") && idx + 3 < namedOriginalIndices.Count)
+                {
+                    ParsingToFinalMap[namedOriginalIndices[idx]] = (finalIdx, 0, 8);
+                    ParsingToFinalMap[namedOriginalIndices[idx + 1]] = (finalIdx, 8, 8);
+                    ParsingToFinalMap[namedOriginalIndices[idx + 2]] = (finalIdx, 16, 8);
+                    ParsingToFinalMap[namedOriginalIndices[idx + 3]] = (finalIdx, 24, 8);
+                    idx += 4;
+                    finalIdx++;
+                }
+                else
+                {
+                    ParsingToFinalMap[orig] = (finalIdx, 0, Math.Min(8, parsing[orig].Size));
+                    idx++;
+                    finalIdx++;
+                }
+            }
+        }
+
+        private readonly byte[][][] _checkpoints;
+        private readonly int[] _rowDeltaOffsets;
+        private readonly byte[] _deltaRegIndices;
+        private readonly byte[][] _deltaValues;
+        private readonly string _ipRegName;
+
+        public int RowCount { get; }
+
+        public TraceRegisterStore(
+            int rowCount,
+            byte[][][] checkpoints,
+            int[] rowDeltaOffsets,
+            byte[] deltaRegIndices,
+            byte[][] deltaValues,
+            string ipRegName)
+        {
+            RowCount = rowCount;
+            _checkpoints = checkpoints;
+            _rowDeltaOffsets = rowDeltaOffsets;
+            _deltaRegIndices = deltaRegIndices;
+            _deltaValues = deltaValues;
+            _ipRegName = ipRegName;
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public byte[] GetRegister(int rowId, int regIndex)
+        {
+            if ((uint)rowId >= (uint)RowCount || (uint)regIndex >= (uint)FinalRegCount)
+                return ZeroRegs[Math.Clamp(regIndex, 0, FinalRegCount - 1)];
+
+            int cpIdx = rowId >> CheckpointShift;
+            int cpRow = cpIdx << CheckpointShift;
+
+            for (int r = rowId; r > cpRow; r--)
+            {
+                int start = _rowDeltaOffsets[r];
+                int end = _rowDeltaOffsets[r + 1];
+                for (int d = start; d < end; d++)
+                {
+                    if (_deltaRegIndices[d] == regIndex)
+                        return _deltaValues[d];
+                }
+            }
+
+            return _checkpoints[cpIdx][regIndex];
+        }
+
+        public IReadOnlyList<string> GetRegChanges(int rowId)
+        {
+            if (RowCount == 0 || (uint)rowId >= (uint)RowCount)
+                return Array.Empty<string>();
+
+            if (rowId == RowCount - 1)
+                return UntracedSingleton;
+
+            int nextRow = rowId + 1;
+            int start = _rowDeltaOffsets[nextRow];
+            int end = _rowDeltaOffsets[nextRow + 1];
+            if (start == end)
+                return Array.Empty<string>();
+
+            List<string>? list = null;
+            var namedRegs = REGDUMP.X64_REGS;
+
+            for (int d = start; d < end; d++)
+            {
+                int regIdx = _deltaRegIndices[d];
+                string regName = namedRegs[regIdx].Name;
+                if (regName == _ipRegName) continue;
+
+                byte[] prevVal = GetRegister(rowId, regIdx);
+                byte[] nextVal = _deltaValues[d];
+
+                if (!prevVal.AsSpan().SequenceEqual(nextVal))
+                {
+                    list ??= new List<string>((end - start) * 6);
+                    list.Add(regName);
+                    list.Add(RegisterValueSeparator);
+                    list.Add(HexPrefix + HexUtils.ByteArrayToHexString(prevVal));
+                    list.Add(ChangeArrow);
+                    list.Add(HexPrefix + HexUtils.ByteArrayToHexString(nextVal));
+                    list.Add(ChangeSeparator);
+                }
+            }
+
+            return list ?? (IReadOnlyList<string>)Array.Empty<string>();
+        }
+
+        public IReadOnlyList<string> GetHighlights(int rowId)
+        {
+            if (RowCount == 0 || rowId < 0 || rowId >= RowCount - 1)
+                return Array.Empty<string>();
+
+            int nextRow = rowId + 1;
+            int start = _rowDeltaOffsets[nextRow];
+            int end = _rowDeltaOffsets[nextRow + 1];
+            if (start == end)
+                return Array.Empty<string>();
+
+            List<string>? list = null;
+            var namedRegs = REGDUMP.X64_REGS;
+
+            for (int d = start; d < end; d++)
+            {
+                int regIdx = _deltaRegIndices[d];
+                string regName = namedRegs[regIdx].Name;
+                if (regName == _ipRegName) continue;
+
+                byte[] prevVal = GetRegister(rowId, regIdx);
+                byte[] nextVal = _deltaValues[d];
+                if (!prevVal.AsSpan().SequenceEqual(nextVal))
+                {
+                    list ??= new List<string>(end - start);
+                    list.Add(regName);
+                }
+            }
+
+            return list ?? (IReadOnlyList<string>)Array.Empty<string>();
+        }
+    }
+
+    /// <summary>
+    /// Lightweight allocation-on-demand IReadOnlyList&lt;byte[]&gt; view over TraceRegisterStore for a single row.
+    /// </summary>
+    public sealed class TraceRowRegsView : IReadOnlyList<byte[]>
+    {
+        private readonly TraceRegisterStore _store;
+        private readonly int _rowId;
+
+        public TraceRowRegsView(TraceRegisterStore store, int rowId)
+        {
+            _store = store;
+            _rowId = rowId;
+        }
+
+        public int Count => TraceRegisterStore.FinalRegCount;
+        public byte[] this[int index] => _store.GetRegister(_rowId, index);
+
+        public IEnumerator<byte[]> GetEnumerator()
+        {
+            int count = Count;
+            for (int i = 0; i < count; i++)
+                yield return _store.GetRegister(_rowId, i);
+        }
+
+        IEnumerator IEnumerable.GetEnumerator() => GetEnumerator();
+    }
+
     public class TraceData
     {
         public string Filename { get; set; } = "";
@@ -196,23 +432,66 @@ namespace TraceViewer.Core
         public IReadOnlyDictionary<string, int> Regs { get; set; } = new Dictionary<string, int>();
         public int PointerSize { get; set; }
         public List<TraceRow> Trace { get; set; } = [];
+        public TraceRegisterStore? RegisterStore { get; set; }
     }
 
     public class TraceRow
     {
+        internal static readonly List<MemoryAccess> EmptyMem = [];
+
+        private TraceRegisterStore? _registerStore;
+        private IReadOnlyList<byte[]>? _regsFallback;
+        private IReadOnlyList<string>? _regchangesFallback;
+        private IReadOnlyList<string>? _highlightsFallback;
+
         public int Id { get; set; }
         public ulong Ip { get; set; }
         public string Disasm { get; set; } = "";
-        public List<byte[]> Regs { get; set; } = [];
+
+        public IReadOnlyList<byte[]> Regs
+        {
+            get => _registerStore != null
+                ? new TraceRowRegsView(_registerStore, Id)
+                : (_regsFallback ?? Array.Empty<byte[]>());
+            set
+            {
+                _registerStore = null;
+                _regsFallback = value;
+            }
+        }
+
         public string Opcodes { get; set; } = "";
         public List<MemoryAccess> Mem { get; set; } = [];
-        public List<string> Regchanges { get; set; } = [];
-        public List<string> highlights = [];
+
+        public IReadOnlyList<string> Regchanges
+        {
+            get => _registerStore != null
+                ? _registerStore.GetRegChanges(Id)
+                : (_regchangesFallback ?? Array.Empty<string>());
+            set => _regchangesFallback = value;
+        }
+
+        public IReadOnlyList<string> highlights
+        {
+            get => _registerStore != null
+                ? _registerStore.GetHighlights(Id)
+                : (_highlightsFallback ?? Array.Empty<string>());
+            set => _highlightsFallback = value;
+        }
+
         public string comments = "";
         public bool alreadySwapped = false;
         public bool isBlockStart = false;
         public string block = "";
         public bool IsDead { get; set; }
+
+        internal void AttachRegisterStore(TraceRegisterStore store)
+        {
+            _registerStore = store;
+            _regsFallback = null;
+            _regchangesFallback = null;
+            _highlightsFallback = null;
+        }
     }
 
     public class MemoryAccess
@@ -226,25 +505,130 @@ namespace TraceViewer.Core
     public static class TraceLoader
     {
         private static readonly byte[] TracMagic = "TRAC"u8.ToArray();
-        private const string HexPrefix = "0x";
-        private const string ChangeSeparator = "; ";
-        private const string ChangeArrow = " -> ";
-        private const string RegisterValueSeparator = ": ";
+
+        private readonly record struct DisasmCacheKey(ulong Ip, ulong OpLo, ulong OpHi, byte OpLen);
+
+        /// <summary>
+        /// High-throughput buffered reader over FileStream using a 256 KB buffer and zero per-field heap allocations.
+        /// </summary>
+        private sealed class BufferedTraceReader : IDisposable
+        {
+            private readonly FileStream _fs;
+            private readonly byte[] _buf = new byte[262144]; // 256 KB
+            private int _pos;
+            private int _len;
+
+            public long Position => _fs.Position - (_len - _pos);
+            public long Length => _fs.Length;
+            public long Remaining => Length - Position;
+
+            public BufferedTraceReader(FileStream fs) => _fs = fs;
+
+            [MethodImpl(MethodImplOptions.AggressiveInlining)]
+            private bool EnsureAvailable(int needed)
+            {
+                int avail = _len - _pos;
+                if (avail >= needed) return true;
+
+                if (avail > 0)
+                    Buffer.BlockCopy(_buf, _pos, _buf, 0, avail);
+                _pos = 0;
+                _len = avail;
+
+                while (_len < needed)
+                {
+                    int read = _fs.Read(_buf, _len, _buf.Length - _len);
+                    if (read == 0) return false;
+                    _len += read;
+                }
+                return true;
+            }
+
+            [MethodImpl(MethodImplOptions.AggressiveInlining)]
+            public byte ReadByte()
+            {
+                if (!EnsureAvailable(1)) throw new EndOfStreamException();
+                return _buf[_pos++];
+            }
+
+            [MethodImpl(MethodImplOptions.AggressiveInlining)]
+            public int ReadInt32()
+            {
+                if (!EnsureAvailable(4)) throw new EndOfStreamException();
+                int val = BitConverter.ToInt32(_buf, _pos);
+                _pos += 4;
+                return val;
+            }
+
+            [MethodImpl(MethodImplOptions.AggressiveInlining)]
+            public uint ReadUInt32()
+            {
+                if (!EnsureAvailable(4)) throw new EndOfStreamException();
+                uint val = BitConverter.ToUInt32(_buf, _pos);
+                _pos += 4;
+                return val;
+            }
+
+            [MethodImpl(MethodImplOptions.AggressiveInlining)]
+            public ulong ReadUInt64()
+            {
+                if (!EnsureAvailable(8)) throw new EndOfStreamException();
+                ulong val = BitConverter.ToUInt64(_buf, _pos);
+                _pos += 8;
+                return val;
+            }
+
+            [MethodImpl(MethodImplOptions.AggressiveInlining)]
+            public void ReadExactly(Span<byte> dest)
+            {
+                if (dest.Length == 0) return;
+                if (_len - _pos >= dest.Length)
+                {
+                    _buf.AsSpan(_pos, dest.Length).CopyTo(dest);
+                    _pos += dest.Length;
+                    return;
+                }
+
+                int copied = 0;
+                while (copied < dest.Length)
+                {
+                    if (_pos >= _len)
+                    {
+                        _pos = 0;
+                        _len = _fs.Read(_buf, 0, _buf.Length);
+                        if (_len == 0) throw new EndOfStreamException();
+                    }
+                    int take = Math.Min(_len - _pos, dest.Length - copied);
+                    _buf.AsSpan(_pos, take).CopyTo(dest.Slice(copied, take));
+                    _pos += take;
+                    copied += take;
+                }
+            }
+
+            public void Dispose() { }
+        }
 
         public static TraceData OpenX64dbgTrace(string filename)
+            => OpenX64dbgTrace(filename, null, CancellationToken.None);
+
+        public static TraceData OpenX64dbgTrace(string filename, IProgress<int>? progress, CancellationToken cancellationToken = default)
         {
             var traceData = new TraceData { Filename = filename };
 
-            using var fs = new FileStream(filename, FileMode.Open, FileAccess.Read, FileShare.Read, bufferSize: 65536);
-            using var br = new BinaryReader(fs);
+            using var fs = new FileStream(filename, FileMode.Open, FileAccess.Read, FileShare.Read, bufferSize: 262144, FileOptions.SequentialScan);
+            using var br = new BufferedTraceReader(fs);
 
-            // Validate magic bytes using span comparison
-            byte[] magic = br.ReadBytes(4);
-            if (!magic.AsSpan().SequenceEqual(TracMagic))
+            Span<byte> magic = stackalloc byte[4];
+            br.ReadExactly(magic);
+            if (!magic.SequenceEqual(TracMagic))
                 throw new InvalidDataException("Error, wrong file format.");
 
             int jsonLength = br.ReadInt32();
-            byte[] jsonBlob = br.ReadBytes(jsonLength);
+            if (jsonLength < 0 || jsonLength > br.Remaining)
+                throw new InvalidDataException("Invalid JSON header length.");
+            byte[] jsonBlob = new byte[jsonLength];
+            br.ReadExactly(jsonBlob);
+
             string arch;
             try
             {
@@ -280,262 +664,241 @@ namespace TraceViewer.Core
 
             X86DisassembleMode mode = (arch == "x64") ? X86DisassembleMode.Bit64 : X86DisassembleMode.Bit32;
             using var dis = CapstoneDisassembler.CreateX86Disassembler(mode);
-            dis.EnableInstructionDetails = true;
+            dis.EnableInstructionDetails = false; // Hot-path optimization: details are unused
             dis.DisassembleSyntax = DisassembleSyntax.Intel;
 
-            // Pre-allocate register value buffers (reused and cloned per row)
-            var regValues = new byte[regs.Length][];
-            for (int i = 0; i < regs.Length; i++)
-            {
-                int size = regs[i].Size > 0 ? regs[i].Size : 0;
-                regValues[i] = new byte[size];
-            }
+            int ipFinalIdx = TraceRegisterStore.IpFinalIndex;
+            int ipOffset = TraceRegisterStore.RegOffsets[ipFinalIdx];
 
-            int rowId = 0;
+            // Flat mutable register state for current row + copy-on-write reference array for delta tracking
+            byte[] currentState = new byte[TraceRegisterStore.TotalStateBytes];
+            var lastCommitted = (byte[][])TraceRegisterStore.ZeroRegs.Clone();
+
+            var checkpoints = new List<byte[][]>(capacity: 1024);
+            var rowDeltaOffsets = new List<int>(capacity: 4096);
+            var deltaRegIndices = new List<byte>(capacity: 16384);
+            var deltaValues = new List<byte[]>(capacity: 16384);
             var traceRows = new List<TraceRow>(capacity: 4096);
 
-            // Pre-allocate reusable buffers to avoid per-row allocations
-            var registerChangePositions = new int[256]; // max 255 register changes
+            // Disassembly + opcode string cache keyed by (Ip, OpcodeBytes)
+            const int MaxDisasmCacheEntries = 262144;
+            var disasmCache = new Dictionary<DisasmCacheKey, (string Disasm, string Opcodes)>(4096);
+            var disasmSb = new StringBuilder(64);
 
-            while (fs.Position < fs.Length)
+            // Reusable stack/scratch buffers to avoid per-row allocations
+            Span<byte> opcodesBuf = stackalloc byte[16];
+            Span<byte> opPad = stackalloc byte[16];
+            byte[] registerChangePositions = new byte[256];
+            byte[] regDataBuffer = new byte[256 * 8];
+            byte[] memoryAccessFlags = new byte[256];
+            ulong[] memoryAccessAddresses = new ulong[256];
+            ulong[] memoryAccessOldData = new ulong[256];
+            ulong[] memoryAccessNewData = new ulong[256];
+
+            int rowId = 0;
+            long totalLen = br.Length;
+            int lastReportedPct = -1;
+
+            while (br.Position < totalLen)
             {
+                if ((rowId & 0x3FF) == 0)
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+                    if (progress != null && totalLen > 0)
+                    {
+                        int pct = (int)(br.Position * 100 / totalLen);
+                        if (pct != lastReportedPct)
+                        {
+                            lastReportedPct = pct;
+                            progress.Report(pct);
+                        }
+                    }
+                }
+
                 try
                 {
                     byte blockType = br.ReadByte();
                     if (blockType != 0x00)
                         break;
+
                     byte registerChangesCount = br.ReadByte();
                     byte memoryAccesses = br.ReadByte();
                     byte flagsAndOpcodeSize = br.ReadByte();
-                    int threadIdBit = flagsAndOpcodeSize >> 7 & 1;
+                    int threadIdBit = (flagsAndOpcodeSize >> 7) & 1;
                     int opcodeSize = flagsAndOpcodeSize & 15;
 
                     if (threadIdBit > 0)
                     {
-                        if (fs.Position + 4 > fs.Length)
+                        if (br.Remaining < 4)
                             throw new EndOfStreamException("Unexpected EOF reading ThreadId.");
-                        br.ReadUInt32(); // threadId (currently unused)
+                        br.ReadUInt32();
                     }
 
                     if (opcodeSize < 0 || opcodeSize > 15)
                         throw new InvalidDataException($"Invalid opcode size: {opcodeSize}");
-                    if (fs.Position + opcodeSize > fs.Length)
+                    if (br.Remaining < opcodeSize)
                         throw new EndOfStreamException("Unexpected EOF reading opcodes.");
-                    byte[] opcodes = br.ReadBytes(opcodeSize);
 
-                    if (fs.Position + registerChangesCount > fs.Length)
+                    Span<byte> opcodesSpan = opcodesBuf[..opcodeSize];
+                    br.ReadExactly(opcodesSpan);
+
+                    if (br.Remaining < registerChangesCount)
                         throw new EndOfStreamException("Unexpected EOF reading relative positions.");
-                    for (int i = 0; i < registerChangesCount; i++)
-                        registerChangePositions[i] = br.ReadByte();
+                    if (registerChangesCount > 0)
+                        br.ReadExactly(registerChangePositions.AsSpan(0, registerChangesCount));
 
-                    long expectedDataBytes = (long)pointerSize * registerChangesCount;
-                    if (fs.Position + expectedDataBytes > fs.Length)
-                        throw new EndOfStreamException($"Unexpected EOF reading register data buffer. Need {expectedDataBytes}, have {fs.Length - fs.Position}.");
-                    byte[] buffer = br.ReadBytes((int)expectedDataBytes);
+                    int expectedDataBytes = pointerSize * registerChangesCount;
+                    if (br.Remaining < expectedDataBytes)
+                        throw new EndOfStreamException($"Unexpected EOF reading register data buffer. Need {expectedDataBytes}, have {br.Remaining}.");
+                    if (expectedDataBytes > 0)
+                        br.ReadExactly(regDataBuffer.AsSpan(0, expectedDataBytes));
 
-                    // Process register changes directly from buffer without MemoryStream/BinaryReader
+                    // Apply register changes directly into flat currentState and track dirty final registers
+                    ulong dirtyMask = 0;
                     int currentAbsoluteIndex = -1;
                     int bufferOffset = 0;
+                    var parsingMap = TraceRegisterStore.ParsingToFinalMap;
+                    var regOffsets = TraceRegisterStore.RegOffsets;
+
                     for (int i = 0; i < registerChangesCount; i++)
                     {
-                        int relativeIndex = registerChangePositions[i];
-                        currentAbsoluteIndex = (currentAbsoluteIndex + 1) + relativeIndex;
-
-                        if (currentAbsoluteIndex >= 0 && currentAbsoluteIndex < regs.Length)
+                        currentAbsoluteIndex = currentAbsoluteIndex + 1 + registerChangePositions[i];
+                        if ((uint)currentAbsoluteIndex < (uint)parsingMap.Length)
                         {
-                            int targetRegSize = regs[currentAbsoluteIndex].Size;
-                            string regName = regs[currentAbsoluteIndex].Name;
-
-                            if (!string.IsNullOrEmpty(regName))
+                            var map = parsingMap[currentAbsoluteIndex];
+                            if (map.FinalIdx >= 0)
                             {
-                                if (regValues[currentAbsoluteIndex].Length == targetRegSize)
-                                {
-                                    int copyLen = Math.Min(pointerSize, targetRegSize);
-                                    Buffer.BlockCopy(buffer, bufferOffset, regValues[currentAbsoluteIndex], 0, copyLen);
-                                }
+                                int copyLen = Math.Min(pointerSize, map.CopyLen);
+                                int destOff = regOffsets[map.FinalIdx] + map.SubOffset;
+                                Buffer.BlockCopy(regDataBuffer, bufferOffset, currentState, destOff, copyLen);
+                                dirtyMask |= 1UL << map.FinalIdx;
                             }
                         }
                         bufferOffset += pointerSize;
                     }
 
-                    // Memory access parsing
-                    byte[]? memoryAccessFlags = null;
-                    ulong[]? memoryAccessAddresses = null;
-                    ulong[]? memoryAccessOldData = null;
-                    ulong[]? memoryAccessNewData = null;
-
+                    // Memory access parsing (zero heap array allocations)
                     if (memoryAccesses > 0)
                     {
-                        if (fs.Position + memoryAccesses > fs.Length)
+                        if (br.Remaining < memoryAccesses)
                             throw new EndOfStreamException("Unexpected EOF reading memory flags.");
-
-                        memoryAccessFlags = new byte[memoryAccesses];
-                        for (int i = 0; i < memoryAccesses; i++)
-                            memoryAccessFlags[i] = br.ReadByte();
+                        br.ReadExactly(memoryAccessFlags.AsSpan(0, memoryAccesses));
 
                         long memAddrBytes = (long)memoryAccesses * pointerSize;
-                        if (fs.Position + memAddrBytes > fs.Length)
+                        if (br.Remaining < memAddrBytes)
                             throw new EndOfStreamException("Unexpected EOF reading memory addresses.");
-
-                        memoryAccessAddresses = new ulong[memoryAccesses];
                         for (int i = 0; i < memoryAccesses; i++)
-                        {
-                            byte[] d = br.ReadBytes(pointerSize);
-                            memoryAccessAddresses[i] = pointerSize == 8 ? BitConverter.ToUInt64(d, 0) : BitConverter.ToUInt32(d, 0);
-                        }
+                            memoryAccessAddresses[i] = pointerSize == 8 ? br.ReadUInt64() : br.ReadUInt32();
 
-                        long memOldBytes = (long)memoryAccesses * pointerSize;
-                        if (fs.Position + memOldBytes > fs.Length)
+                        if (br.Remaining < memAddrBytes)
                             throw new EndOfStreamException("Unexpected EOF reading old memory data.");
-
-                        memoryAccessOldData = new ulong[memoryAccesses];
                         for (int i = 0; i < memoryAccesses; i++)
-                        {
-                            byte[] d = br.ReadBytes(pointerSize);
-                            memoryAccessOldData[i] = pointerSize == 8 ? BitConverter.ToUInt64(d, 0) : BitConverter.ToUInt32(d, 0);
-                        }
+                            memoryAccessOldData[i] = pointerSize == 8 ? br.ReadUInt64() : br.ReadUInt32();
 
                         int writeCount = 0;
                         for (int i = 0; i < memoryAccesses; i++)
-                            if ((memoryAccessFlags[i] & 1) == 0) writeCount++;
-
-                        long memNewBytes = (long)writeCount * pointerSize;
-                        if (fs.Position + memNewBytes > fs.Length)
-                            throw new EndOfStreamException($"Unexpected EOF reading new memory data. Need {memNewBytes}, have {fs.Length - fs.Position}.");
-
-                        memoryAccessNewData = new ulong[writeCount];
-                        int newIdx = 0;
-                        for (int i = 0; i < memoryAccesses; i++)
                         {
                             if ((memoryAccessFlags[i] & 1) == 0)
-                            {
-                                byte[] d = br.ReadBytes(pointerSize);
-                                memoryAccessNewData[newIdx++] = pointerSize == 8 ? BitConverter.ToUInt64(d, 0) : BitConverter.ToUInt32(d, 0);
-                            }
+                                writeCount++;
                         }
+
+                        long memNewBytes = (long)writeCount * pointerSize;
+                        if (br.Remaining < memNewBytes)
+                            throw new EndOfStreamException($"Unexpected EOF reading new memory data. Need {memNewBytes}, have {br.Remaining}.");
+                        for (int i = 0; i < writeCount; i++)
+                            memoryAccessNewData[i] = pointerSize == 8 ? br.ReadUInt64() : br.ReadUInt32();
                     }
 
-                    // Get IP from register values
-                    ulong ip = 0;
-                    if (regNameToIndexMap.TryGetValue(ipReg, out int ipIndex) && ipIndex >= 0 && ipIndex < regValues.Length)
-                        ip = BitConverter.ToUInt64(regValues[ipIndex], 0);
+                    // Read IP directly from flat state
+                    ulong ip = BitConverter.ToUInt64(currentState, ipOffset);
 
-                    // Disassemble
-                    string disasm = "";
-                    try
+                    // Lookup (Ip, Opcodes) in disasm cache
+                    opPad.Clear();
+                    opcodesSpan.CopyTo(opPad);
+                    var cacheKey = new DisasmCacheKey(
+                        ip,
+                        BitConverter.ToUInt64(opPad[..8]),
+                        BitConverter.ToUInt64(opPad[8..16]),
+                        (byte)opcodeSize);
+
+                    string disasm;
+                    string opcodesHex;
+                    if (!disasmCache.TryGetValue(cacheKey, out var cached))
                     {
-                        var instructions = dis.Disassemble(opcodes, (long)ip);
-                        foreach (var instr in instructions)
-                        {
-                            disasm = instr.Mnemonic + " ";
-                            if (!string.IsNullOrEmpty(instr.Operand))
-                            {
-                                // Manual split instead of Regex.Split for hot path
-                                foreach (ReadOnlySpan<char> slice in SplitOperand(instr.Operand))
-                                {
-                                    string sliceStr = slice.ToString();
-                                    if (sliceStr == "*")
-                                    {
-                                        disasm += " * ";
-                                    }
-                                    else if (IsShortHex(sliceStr))
-                                    {
-                                        disasm += "0x" + sliceStr.ToUpper();
-                                    }
-                                    else if (sliceStr.StartsWith("0x"))
-                                    {
-                                        disasm += "0x" + sliceStr[2..].ToUpper();
-                                    }
-                                    else
-                                    {
-                                        disasm += sliceStr;
-                                    }
-                                }
-                            }
-                        }
+                        byte[] opArr = opcodesSpan.ToArray();
+                        disasm = DisassembleFormatted(dis, opArr, ip, disasmSb);
+                        opcodesHex = HexUtils.BytesToHexNoDash(opArr);
+                        if (disasmCache.Count < MaxDisasmCacheEntries)
+                            disasmCache[cacheKey] = (disasm, opcodesHex);
                     }
-                    catch
+                    else
                     {
-                        disasm = " disassembly_error";
+                        disasm = cached.Disasm;
+                        opcodesHex = cached.Opcodes;
                     }
 
-                    // Build memory accesses list
-                    var mems = new List<MemoryAccess>(memoryAccesses);
-                    if (memoryAccesses > 0 && memoryAccessFlags != null && memoryAccessAddresses != null && memoryAccessOldData != null)
+                    // Build memory accesses list (only allocate when memoryAccesses > 0)
+                    List<MemoryAccess> mems;
+                    if (memoryAccesses == 0)
                     {
+                        mems = TraceRow.EmptyMem;
+                    }
+                    else
+                    {
+                        mems = new List<MemoryAccess>(memoryAccesses);
                         int newDataCounter = 0;
                         for (int i = 0; i < memoryAccesses; i++)
                         {
-                            byte flag = memoryAccessFlags[i];
-                            bool isWrite = (flag & 1) == 0;
-                            ulong value = isWrite && memoryAccessNewData != null ? memoryAccessNewData[newDataCounter++] : memoryAccessOldData[i];
+                            bool isWrite = (memoryAccessFlags[i] & 1) == 0;
+                            ulong value = isWrite ? memoryAccessNewData[newDataCounter++] : memoryAccessOldData[i];
                             value = MaskValueBySize(value, disasm);
-                            mems.Add(new MemoryAccess { Address = memoryAccessAddresses[i], Value = value, IsWrite = isWrite });
+                            mems.Add(new MemoryAccess
+                            {
+                                Address = memoryAccessAddresses[i],
+                                Value = value,
+                                IsWrite = isWrite
+                            });
                         }
                     }
 
-                    // Clone and merge register values for the final row
-                    var processedRegValues = new List<byte[]>(REGDUMP.X64_REGS.Length);
-                    int currentIndex = 0;
-
-                    // Build list of named-only clones first
-                    var namedValues = new List<byte[]>();
-                    var namedDefs = new List<RegisterDef>();
-                    for (int i = 0; i < regs.Length; i++)
+                    // Record register deltas for this row
+                    rowDeltaOffsets.Add(deltaRegIndices.Count);
+                    var regSizes = TraceRegisterStore.RegSizes;
+                    while (dirtyMask != 0)
                     {
-                        if (regs[i].IsNamed)
+                        int f = System.Numerics.BitOperations.TrailingZeroCount(dirtyMask);
+                        dirtyMask &= dirtyMask - 1;
+
+                        int off = regOffsets[f];
+                        int sz = regSizes[f];
+                        ReadOnlySpan<byte> curSlice = currentState.AsSpan(off, sz);
+                        if (!curSlice.SequenceEqual(lastCommitted[f]))
                         {
-                            namedValues.Add((byte[])regValues[i].Clone());
-                            namedDefs.Add(regs[i]);
+                            byte[] newVal = curSlice.ToArray();
+                            lastCommitted[f] = newVal;
+                            deltaRegIndices.Add((byte)f);
+                            deltaValues.Add(newVal);
                         }
                     }
 
-                    // Merge XMM (2x8→16) and YMM (4x8→32)
-                    currentIndex = 0;
-                    while (currentIndex < namedDefs.Count)
+                    if ((rowId & (TraceRegisterStore.CheckpointInterval - 1)) == 0)
                     {
-                        string regName = namedDefs[currentIndex].Name;
-
-                        if (regName.StartsWith("xmm") && currentIndex + 1 < namedValues.Count)
-                        {
-                            var full = new byte[16];
-                            Buffer.BlockCopy(namedValues[currentIndex], 0, full, 0, 8);
-                            Buffer.BlockCopy(namedValues[currentIndex + 1], 0, full, 8, 8);
-                            processedRegValues.Add(full);
-                            currentIndex += 2;
-                        }
-                        else if (regName.StartsWith("ymm") && currentIndex + 3 < namedValues.Count)
-                        {
-                            var full = new byte[32];
-                            Buffer.BlockCopy(namedValues[currentIndex], 0, full, 0, 8);
-                            Buffer.BlockCopy(namedValues[currentIndex + 1], 0, full, 8, 8);
-                            Buffer.BlockCopy(namedValues[currentIndex + 2], 0, full, 16, 8);
-                            Buffer.BlockCopy(namedValues[currentIndex + 3], 0, full, 24, 8);
-                            processedRegValues.Add(full);
-                            currentIndex += 4;
-                        }
-                        else
-                        {
-                            processedRegValues.Add(namedValues[currentIndex]);
-                            currentIndex++;
-                        }
+                        checkpoints.Add((byte[][])lastCommitted.Clone());
                     }
 
-                    if (REGDUMP.X64_REGS.Length != processedRegValues.Count)
-                        throw new InvalidDataException("Processed registers don't match the final X64_REGS.");
-
-                    var traceRow = new TraceRow
+                    traceRows.Add(new TraceRow
                     {
                         Id = rowId,
                         Ip = ip,
-                        Disasm = disasm.Trim(),
-                        Regs = processedRegValues,
-                        Opcodes = HexUtils.BytesToHexNoDash(opcodes),
-                        Mem = mems,
-                        Regchanges = []
-                    };
-                    traceRows.Add(traceRow);
+                        Disasm = disasm,
+                        Opcodes = opcodesHex,
+                        Mem = mems
+                    });
                     rowId++;
+                }
+                catch (OperationCanceledException)
+                {
+                    throw;
                 }
                 catch (EndOfStreamException)
                 {
@@ -547,84 +910,96 @@ namespace TraceViewer.Core
                 }
             }
 
+            rowDeltaOffsets.Add(deltaRegIndices.Count);
+
+            var registerStore = new TraceRegisterStore(
+                traceRows.Count,
+                checkpoints.ToArray(),
+                rowDeltaOffsets.ToArray(),
+                deltaRegIndices.ToArray(),
+                deltaValues.ToArray(),
+                ipReg);
+
+            for (int i = 0; i < traceRows.Count; i++)
+                traceRows[i].AttachRegisterStore(registerStore);
+
+            traceData.RegisterStore = registerStore;
             traceData.Trace = traceRows;
-
-            // Compute register changes between consecutive rows
-            if (traceRows.Count > 0)
-            {
-                var namedRegs = REGDUMP.X64_REGS;
-
-                for (int i = 0; i < traceRows.Count - 1; i++)
-                {
-                    var currentRow = traceRows[i];
-                    var nextRow = traceRows[i + 1];
-
-                    for (int j = 0; j < namedRegs.Length; ++j)
-                    {
-                        string regName = namedRegs[j].Name;
-                        if (j < currentRow.Regs.Count && j < nextRow.Regs.Count)
-                        {
-                            if (!nextRow.Regs[j].AsSpan().SequenceEqual(currentRow.Regs[j]) && regName != traceData.IpReg)
-                            {
-                                string currentHex = HexUtils.ByteArrayToHexString(currentRow.Regs[j]);
-                                string nextHex = HexUtils.ByteArrayToHexString(nextRow.Regs[j]);
-
-                                currentRow.Regchanges.Add(regName);
-                                currentRow.Regchanges.Add(RegisterValueSeparator);
-                                currentRow.Regchanges.Add(HexPrefix + currentHex);
-                                currentRow.Regchanges.Add(ChangeArrow);
-                                currentRow.Regchanges.Add(HexPrefix + nextHex);
-                                currentRow.Regchanges.Add(ChangeSeparator);
-                                currentRow.highlights.Add(regName);
-                            }
-                        }
-                    }
-                }
-
-                var lastRow = traceRows[^1];
-                if (lastRow.Regchanges.Count == 0)
-                    lastRow.Regchanges.Add("UNTRACED");
-            }
-
+            progress?.Report(100);
             return traceData;
         }
 
-        /// <summary>
-        /// Split operand string by delimiters [ ,:\[\]*] without Regex.
-        /// Returns each token (including delimiter tokens) as separate strings.
-        /// </summary>
-        private static List<string> SplitOperand(string operand)
+        private static string DisassembleFormatted(CapstoneX86Disassembler dis, byte[] opcodes, ulong ip, StringBuilder sb)
         {
-            var parts = new List<string>();
-            int start = 0;
-            for (int i = 0; i < operand.Length; i++)
+            sb.Clear();
+            try
             {
-                char c = operand[i];
-                if (c is ' ' or ',' or ':' or '[' or ']' or '*')
+                var instructions = dis.Disassemble(opcodes, (long)ip);
+                foreach (var instr in instructions)
                 {
-                    if (i > start)
-                        parts.Add(operand[start..i]);
-                    parts.Add(operand[i..(i + 1)]);
-                    start = i + 1;
+                    sb.Clear();
+                    sb.Append(instr.Mnemonic);
+                    sb.Append(' ');
+
+                    if (!string.IsNullOrEmpty(instr.Operand))
+                    {
+                        ReadOnlySpan<char> op = instr.Operand.AsSpan();
+                        int start = 0;
+                        for (int i = 0; i < op.Length; i++)
+                        {
+                            char c = op[i];
+                            if (c is ' ' or ',' or ':' or '[' or ']' or '*')
+                            {
+                                if (i > start)
+                                    AppendFormattedToken(sb, op[start..i]);
+
+                                if (c == '*')
+                                    sb.Append(" * ");
+                                else
+                                    sb.Append(c);
+
+                                start = i + 1;
+                            }
+                        }
+                        if (start < op.Length)
+                            AppendFormattedToken(sb, op[start..]);
+                    }
                 }
+                return sb.ToString().Trim();
             }
-            if (start < operand.Length)
-                parts.Add(operand[start..]);
-            return parts;
+            catch
+            {
+                return "disassembly_error";
+            }
         }
 
-        /// <summary>Checks if a string is a single hex digit (0-9, A-F).</summary>
-        private static bool IsShortHex(string s)
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private static void AppendFormattedToken(StringBuilder sb, ReadOnlySpan<char> token)
         {
-            if (s.Length != 1) return false;
-            char c = s[0];
-            return c is (>= '0' and <= '9') or (>= 'A' and <= 'F') or (>= 'a' and <= 'f');
+            if (token.Length == 1 && IsHexDigit(token[0]))
+            {
+                sb.Append("0x");
+                sb.Append(char.ToUpperInvariant(token[0]));
+            }
+            else if (token.Length >= 2 && token[0] == '0' && token[1] == 'x')
+            {
+                sb.Append("0x");
+                for (int i = 2; i < token.Length; i++)
+                    sb.Append(char.ToUpperInvariant(token[i]));
+            }
+            else
+            {
+                sb.Append(token);
+            }
         }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private static bool IsHexDigit(char c) =>
+            c is (>= '0' and <= '9') or (>= 'A' and <= 'F') or (>= 'a' and <= 'f');
 
         /// <summary>Mask memory value by the size indicated in the disassembly.</summary>
         private static ulong MaskValueBySize(ulong value, string disasm)
         {
-            // ymmword, xmmword, qword all get full 64-bit (can't represent more in ulong anyway)
             if (disasm.Contains("dword")) return value & 0xFFFFFFFF;
             if (disasm.Contains("word") && !disasm.Contains("mmword") && !disasm.Contains("qword") && !disasm.Contains("dword"))
                 return value & 0xFFFF;

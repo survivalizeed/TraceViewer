@@ -1,6 +1,13 @@
 using System;
+using System.Collections.Generic;
+using System.Diagnostics;
 using System.IO;
+using System.IO.Compression;
+using System.Linq;
+using System.Text;
+using System.Text.Json;
 using TraceViewer.Core;
+using TraceViewer.Core.Analysis;
 using TraceViewer.Core.Analysis.Devirtualizer;
 using TraceViewer.Core.Analysis.Devirtualizer.Static;
 
@@ -10,6 +17,9 @@ namespace TraceViewer.Tests
     {
         private static int Main(string[] args)
         {
+            if (args.Any(a => a.Equals("--rework-verify", StringComparison.OrdinalIgnoreCase)))
+                return RunReworkVerification();
+
             int failures = 0;
             bool only5 = args.Any(a => a.Equals("--only5", StringComparison.OrdinalIgnoreCase));
             bool only6 = args.Any(a => a.Equals("--only6", StringComparison.OrdinalIgnoreCase));
@@ -264,6 +274,340 @@ namespace TraceViewer.Tests
             Console.WriteLine("  --- VERIFICATION ---");
             foreach (var c in res.Verification.Cases)
                 Console.WriteLine($"    [{(c.Passed ? "PASS" : "FAIL")}] {c.InputSummary,-26} emu=0x{c.EmulatorRax:X} ({c.EmulatorSteps} insns) cfg=0x{c.CfgRax:X} ({c.CfgBlocksExecuted} blks) | {c.Details}");
+        }
+
+        private static int RunReworkVerification()
+        {
+            int failures = 0;
+            string tmpDir = Path.Combine(Path.GetTempPath(), "TraceViewerReworkVerify_" + Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(tmpDir);
+
+            try
+            {
+                Console.WriteLine("[VERIFY 1] Synthetic .trace64 -> TraceRegisterStore checkpoints & deltas...");
+                string trace1Path = Path.Combine(tmpDir, "sample.trace64");
+                string trace2Path = Path.Combine(tmpDir, "sub", "sample.trace64"); // intentional same filename
+                Directory.CreateDirectory(Path.GetDirectoryName(trace2Path)!);
+                WriteSyntheticTrace64(trace1Path, rowCount: 150, seedOffset: 0);
+                WriteSyntheticTrace64(trace2Path, rowCount: 80, seedOffset: 1000);
+
+                var td1 = TraceLoader.OpenX64dbgTrace(trace1Path);
+                if (td1.Trace.Count != 150 || td1.RegisterStore == null)
+                {
+                    Console.WriteLine($"  [FAIL] Expected 150 rows + RegisterStore, got {td1.Trace.Count}");
+                    failures++;
+                }
+                else
+                {
+                    // Check checkpoint boundaries: 0, 63, 64, 65, 128, 129, 149
+                    int[] checkRows = [0, 63, 64, 65, 128, 129, 149];
+                    foreach (int r in checkRows)
+                    {
+                        ulong rax = BitConverter.ToUInt64(td1.Trace[r].Regs[0], 0);
+                        ulong rip = BitConverter.ToUInt64(td1.Trace[r].Regs[16], 0);
+                        ulong expectedRax = 0x1000UL + (ulong)r;
+                        ulong expectedRip = 0x140001000UL + (ulong)(r * 3);
+                        if (rax != expectedRax || rip != expectedRip)
+                        {
+                            Console.WriteLine($"  [FAIL] Row {r}: rax=0x{rax:X} (exp 0x{expectedRax:X}), rip=0x{rip:X} (exp 0x{expectedRip:X})");
+                            failures++;
+                        }
+                    }
+
+                    // Check Regchanges between row 63 -> 64 and last row UNTRACED
+                    var ch63 = td1.Trace[63].Regchanges;
+                    string ch63Str = string.Concat(ch63);
+                    if (!ch63Str.Contains("rax: 0x103F -> 0x1040", StringComparison.OrdinalIgnoreCase))
+                    {
+                        Console.WriteLine($"  [FAIL] Row 63 Regchanges unexpected: '{ch63Str}'");
+                        failures++;
+                    }
+                    if (!td1.Trace[63].highlights.Contains("rax"))
+                    {
+                        Console.WriteLine("  [FAIL] Row 63 highlights missing 'rax'");
+                        failures++;
+                    }
+                    if (td1.Trace[^1].Regchanges.Count != 1 || td1.Trace[^1].Regchanges[0] != "UNTRACED")
+                    {
+                        Console.WriteLine("  [FAIL] Last row Regchanges expected UNTRACED");
+                        failures++;
+                    }
+                    Console.WriteLine("  [PASS] TraceRegisterStore checkpoints & lazy Regchanges/highlights verified.");
+                }
+
+                Console.WriteLine("[VERIFY 2] TraceMemoryState compose, step delta, and snapshot replay...");
+                var memState = TraceMemoryState.Compose(td1);
+                if (!memState.HasMemory(true) || !memState.ContainsAddress(0x7FF00000UL, true))
+                {
+                    Console.WriteLine("  [FAIL] Stack write not recorded in TraceMemoryState");
+                    failures++;
+                }
+                else
+                {
+                    var snapAt100 = memState.GetMemoryStateAt(100, true);
+                    var delta10 = memState.GetStepDelta(10, true);
+                    if (snapAt100.Count == 0 || delta10 == null || delta10.Count == 0)
+                    {
+                        Console.WriteLine("  [FAIL] Memory snapshot/delta returned empty");
+                        failures++;
+                    }
+                    else
+                    {
+                        Console.WriteLine($"  [PASS] TraceMemoryState verified (stack bytes at step 100: {snapAt100.Count}).");
+                    }
+                }
+
+                Console.WriteLine("[VERIFY 3] Multi-trace v3 .tvproj save/load round-trip...");
+                var td2 = TraceLoader.OpenX64dbgTrace(trace2Path);
+                td1.Trace[5].comments = "Tab1Comment";
+                td1.Trace[10].isBlockStart = true;
+                td1.Trace[10].block = "Tab1Block";
+                td2.Trace[3].comments = "Tab2Comment";
+                td2.Trace[7].isBlockStart = true;
+                td2.Trace[7].block = "Tab2Block";
+
+                var proj = new Project
+                {
+                    Version = 3,
+                    ActiveTraceIndex = 1,
+                    Traces =
+                    [
+                        new ProjectTraceEntry
+                        {
+                            DisplayName = "First.trace64",
+                            TraceData = td1,
+                            Comments = [(5, "Tab1Comment")],
+                            Blocks = [(10, "Tab1Block")],
+                            Bookmarks = [5, 20],
+                            HiddenRows = [1, 2],
+                            Notes = "Notes for tab 1",
+                            ScrollTopIndex = 42,
+                            StackAlignment = 16,
+                            StackAlignmentBase = 0x7FF00000UL
+                        },
+                        new ProjectTraceEntry
+                        {
+                            DisplayName = "Second.trace64",
+                            TraceData = td2,
+                            Comments = [(3, "Tab2Comment")],
+                            Blocks = [(7, "Tab2Block")],
+                            Bookmarks = [3],
+                            DeObHiddenRows = [4],
+                            Notes = "Notes for tab 2",
+                            ScrollTopIndex = 17
+                        }
+                    ]
+                };
+
+                string tvprojPath = Path.Combine(tmpDir, "multi_test.tvproj");
+                ProjectWriter.SaveProject(proj, tvprojPath);
+                var loadedProj = ProjectLoader.OpenProject(tvprojPath);
+
+                if (loadedProj.Version != 3 || loadedProj.Traces.Count != 2 || loadedProj.ActiveTraceIndex != 1)
+                {
+                    Console.WriteLine($"  [FAIL] Project metadata mismatch: v={loadedProj.Version} count={loadedProj.Traces.Count} active={loadedProj.ActiveTraceIndex}");
+                    failures++;
+                }
+                else
+                {
+                    var t1 = loadedProj.Traces[0];
+                    var t2 = loadedProj.Traces[1];
+                    if (t1.DisplayName != "First.trace64" || t1.TraceData.Trace.Count != 150 ||
+                        t1.Notes != "Notes for tab 1" || t1.ScrollTopIndex != 42 ||
+                        t1.StackAlignment != 16 || t1.Comments.Count != 1 || t1.Blocks.Count != 1 ||
+                        t2.DisplayName != "Second.trace64" || t2.TraceData.Trace.Count != 80 ||
+                        t2.Notes != "Notes for tab 2" || t2.ScrollTopIndex != 17 ||
+                        t2.DeObHiddenRows.Count != 1 || t2.Bookmarks.Count != 1)
+                    {
+                        Console.WriteLine("  [FAIL] Multi-trace project fields mismatch after reload!");
+                        failures++;
+                    }
+                    else
+                    {
+                        Console.WriteLine("  [PASS] Multi-trace v3 .tvproj round-trip verified.");
+                    }
+                }
+
+                Console.WriteLine("[VERIFY 4] Real trace load benchmark (if vmp_if_test_2.trace64 exists)...");
+                string realTrace = @"F:\Tools\Reversing\x64dbg\release\x64\db\vmp_if_test_2.trace64";
+                if (File.Exists(realTrace))
+                {
+                    var sw = Stopwatch.StartNew();
+                    var realTd = TraceLoader.OpenX64dbgTrace(realTrace);
+                    var realMem = TraceMemoryState.Compose(realTd);
+                    var realGraph = TraceGraphState.BuildFromTrace(realTd);
+                    sw.Stop();
+                    Console.WriteLine($"  [PASS] Loaded {realTd.Trace.Count:N0} rows + mem + graph in {sw.ElapsedMilliseconds} ms (UniqueIPs={realGraph.UniqueIPAccesses?.Count ?? 0}).");
+                }
+
+                Console.WriteLine("[VERIFY 5] TraceRenewEngine ASLR shift + shifted IDs + loop disambiguation...");
+                if (!VerifyTraceRenewEngine())
+                    failures++;
+            }
+            finally
+            {
+                try { Directory.Delete(tmpDir, true); } catch { }
+            }
+
+            Console.WriteLine($"\nREWORK VERIFY FAILURES: {failures}");
+            return failures == 0 ? 0 : 1;
+        }
+
+        private static void WriteSyntheticTrace64(string path, int rowCount, ulong seedOffset)
+        {
+            using var fs = new FileStream(path, FileMode.Create, FileAccess.Write, FileShare.None);
+            using var bw = new BinaryWriter(fs);
+
+            bw.Write("TRAC"u8.ToArray());
+            byte[] headerJson = Encoding.UTF8.GetBytes("{\"arch\":\"x64\"}");
+            bw.Write(headerJson.Length);
+            bw.Write(headerJson);
+
+            // Reg indices in X64_REGS_PARSING: 0=rax, 4=rsp, 16=rip
+            byte[] nop3 = [0x0F, 0x1F, 0x00]; // 3-byte nop
+            for (int i = 0; i < rowCount; i++)
+            {
+                bw.Write((byte)0x00); // blockType
+                bw.Write((byte)3);    // regChanges: rax(0), rsp(4), rip(16)
+                bw.Write((byte)(i % 5 == 0 ? 1 : 0)); // mem accesses every 5th row
+                bw.Write((byte)nop3.Length); // flagsAndOpcodeSize (threadIdBit=0, len=3)
+                bw.Write(nop3);
+
+                // relative indices: 0 -> rax(0), +3 -> rsp(4), +11 -> rip(16)
+                bw.Write((byte)0);
+                bw.Write((byte)3);
+                bw.Write((byte)11);
+
+                bw.Write(0x1000UL + seedOffset + (ulong)i); // rax
+                bw.Write(0x7FF00000UL);                      // rsp
+                bw.Write(0x140001000UL + (ulong)(i * 3));    // rip
+
+                if (i % 5 == 0)
+                {
+                    bw.Write((byte)0x00); // write flag (bit 0 == 0)
+                    bw.Write(0x7FF00000UL);
+                    bw.Write(0xCAFEBABEUL + (ulong)i);
+                    bw.Write(0x11223344UL + (ulong)i);
+                }
+            }
+        }
+
+        private static bool VerifyTraceRenewEngine()
+        {
+            const ulong oldBase = 0x00007FF600001000UL;
+            const long aslrDelta = 0x0000000112340000L; // +0x112340000 ASLR base shift (page-aligned)
+
+            (ulong Off, string Op, string Dis)[] code =
+            [
+                (0x00, "55", "push rbp"),
+                (0x01, "4889E5", "mov rbp, rsp"),
+                (0x04, "4883EC20", "sub rsp, 0x20"),
+                (0x08, "31C0", "xor eax, eax"),
+                (0x0A, "83C001", "add eax, 0x1"),
+                (0x0D, "83F803", "cmp eax, 0x3"),
+                (0x10, "7CF8", "jl 0x10"),
+                (0x12, "4883C420", "add rsp, 0x20"),
+                (0x16, "5D", "pop rbp"),
+                (0x17, "C3", "ret")
+            ];
+
+            var oldTrace = new TraceData { Arch = "x64", IpReg = "rip", PointerSize = 8 };
+            var newTrace = new TraceData { Arch = "x64", IpReg = "rip", PointerSize = 8 };
+
+            // Old execution: prologue -> 2 loop iterations -> epilogue
+            int[] oldOrder = [0, 1, 2, 3, 4, 5, 6, 4, 5, 6, 7, 8, 9];
+            for (int i = 0; i < oldOrder.Length; i++)
+            {
+                var c = code[oldOrder[i]];
+                oldTrace.Trace.Add(new TraceRow
+                {
+                    Id = i,
+                    Ip = oldBase + c.Off,
+                    Opcodes = c.Op,
+                    Disasm = c.Dis
+                });
+            }
+
+            // Annotate OldTrace:
+            // - Block on prologue (id 0)
+            // - Unique comment on id 3 ("init counter")
+            // - Second-iteration-only comment on id 8 (cmp eax, 0x3 -> "second cmp")
+            // - Address-wide uniform comment on add eax, 0x1 (ids 4 & 7 -> "loop step")
+            // - Address-wide hidden instruction on id 1 (mov rbp, rsp)
+            // - Bookmark on id 3 & id 12 (ret)
+            oldTrace.Trace[0].isBlockStart = true;
+            oldTrace.Trace[0].block = "MyFunc";
+            oldTrace.Trace[3].comments = "init counter";
+            oldTrace.Trace[4].comments = "loop step";
+            oldTrace.Trace[7].comments = "loop step";
+            oldTrace.Trace[8].comments = "second cmp";
+            var oldHidden = new HashSet<int> { 1 };
+            var oldBookmarks = new List<int> { 3, 9, 12 };
+
+            // New execution: 3 extra prefix instructions + ASLR shift + 3 loop iterations instead of 2!
+            int newId = 0;
+            ulong newBase = (ulong)((long)oldBase + aslrDelta);
+            for (int p = 0; p < 3; p++)
+            {
+                newTrace.Trace.Add(new TraceRow { Id = newId++, Ip = newBase - 0x20 + (ulong)p, Opcodes = "90", Disasm = "nop" });
+            }
+            int[] newOrder = [0, 1, 2, 3, 4, 5, 6, 4, 5, 6, 4, 5, 6, 7, 8, 9];
+            foreach (int idx in newOrder)
+            {
+                var c = code[idx];
+                newTrace.Trace.Add(new TraceRow
+                {
+                    Id = newId++,
+                    Ip = newBase + c.Off,
+                    Opcodes = c.Op,
+                    Disasm = c.Dis
+                });
+            }
+
+            var res = TraceRenewEngine.Renew(new TraceRenewInput
+            {
+                OldTrace = oldTrace,
+                NewTrace = newTrace,
+                OldHiddenRows = oldHidden,
+                OldBookmarks = oldBookmarks
+            });
+
+            if (res.PrimaryAslrDelta != aslrDelta)
+            {
+                Console.WriteLine($"  [FAIL] Expected ASLR delta 0x{aslrDelta:X}, got 0x{res.PrimaryAslrDelta:X}");
+                return false;
+            }
+            if (!newTrace.Trace[3].isBlockStart || newTrace.Trace[3].block != "MyFunc")
+            {
+                Console.WriteLine("  [FAIL] Block 'MyFunc' not restored at shifted row #3");
+                return false;
+            }
+            if (newTrace.Trace[6].comments != "init counter")
+            {
+                Console.WriteLine($"  [FAIL] Comment 'init counter' not restored at row #6 (got '{newTrace.Trace[6].comments}')");
+                return false;
+            }
+            // Address-wide uniform comment "loop step" should be on ALL 3 add-eax rows (7, 10, 13)
+            if (newTrace.Trace[7].comments != "loop step" || newTrace.Trace[10].comments != "loop step" || newTrace.Trace[13].comments != "loop step")
+            {
+                Console.WriteLine("  [FAIL] Address-wide uniform comment 'loop step' not propagated to all loop iterations");
+                return false;
+            }
+            // Last cmp iteration in new trace is row 14 (2nd/final iteration in old trace was row 8)
+            if (newTrace.Trace[14].comments != "second cmp")
+            {
+                Console.WriteLine($"  [FAIL] 'second cmp' expected at row #14, got '{newTrace.Trace[14].comments}'");
+                return false;
+            }
+            if (!res.NewHiddenRows.Contains(4) || res.NewBookmarks.Count != 3 ||
+                res.NewBookmarks[0] != 6 || res.NewBookmarks[1] != 15 || res.NewBookmarks[2] != 18)
+            {
+                Console.WriteLine($"  [FAIL] HiddenRows/Bookmarks mismatch: hidden=[{string.Join(",", res.NewHiddenRows)}] bm=[{string.Join(",", res.NewBookmarks)}]");
+                return false;
+            }
+
+            Console.WriteLine($"  [PASS] {res.FormatSummary().Replace("\r\n", " | ")}");
+            return true;
         }
     }
 }

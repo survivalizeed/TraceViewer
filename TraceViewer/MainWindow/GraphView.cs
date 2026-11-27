@@ -687,7 +687,7 @@ namespace TraceViewer
         public void GraphViewClear()
         {
             nodes?.Clear();
-            connections?.Clear();
+            connections = null;
             selectedNode = null;
             currentlyDraggingNode = null;
             if (GraphViewCanvas != null)

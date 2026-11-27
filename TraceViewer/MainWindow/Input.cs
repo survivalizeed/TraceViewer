@@ -12,6 +12,23 @@ namespace TraceViewer
     {
         private void MainWindow_PreviewKeyDown(object sender, KeyEventArgs e)
         {
+            bool ctrl = Keyboard.IsKeyDown(Key.LeftCtrl) || Keyboard.IsKeyDown(Key.RightCtrl);
+            bool shift = Keyboard.IsKeyDown(Key.LeftShift) || Keyboard.IsKeyDown(Key.RightShift);
+
+            // ImHex-style tab cycling (Ctrl+Tab / Ctrl+Shift+Tab) and close tab (Ctrl+W)
+            if (ctrl && e.Key == Key.Tab && OpenTraces.Count > 1)
+            {
+                CycleTraceTab(shift ? -1 : 1);
+                e.Handled = true;
+                return;
+            }
+            if (ctrl && e.Key == Key.W && ActiveTrace != null)
+            {
+                CloseTraceTab(ActiveTrace);
+                e.Handled = true;
+                return;
+            }
+
             // Handle Ctrl+G shortcut for "Go To Row" functionality
             if ((Keyboard.IsKeyDown(Key.LeftCtrl) || Keyboard.IsKeyDown(Key.RightCtrl)) && e.Key == Key.G && TraceHandler.Trace != null)
             {

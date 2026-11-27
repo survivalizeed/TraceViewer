@@ -47,57 +47,155 @@ namespace TraceViewer.Core.Analysis
         }
     }
 
-    internal class GraphHandler
+    /// <summary>
+    /// Per-trace CFG, unique IP occurrence index, and lazy UI render state.
+    /// </summary>
+    public class TraceGraphState
     {
-        public static List<KeyValuePair<ulong, List<int>>>? uniqueIPAccesses;
-        public static List<(int startIndex, int endIndex)>? blocks;
-        public static List<BasicBlock>? GraphBlocks;
-        public static List<BlockConnection>? GraphConnections;
+        public List<KeyValuePair<ulong, List<int>>>? UniqueIPAccesses { get; set; }
+        public Dictionary<ulong, List<int>>? UniqueIpMap { get; set; }
+        public List<(int startIndex, int endIndex)>? Blocks { get; set; }
+        public List<BasicBlock>? GraphBlocks { get; set; }
+        public List<BlockConnection>? GraphConnections { get; set; }
+        public List<(int, int)>? TimelineConnections { get; set; }
+        public bool IsComputed { get; set; }
+        public bool IsRenderedInUi { get; set; }
 
-        public static bool GenerateGraph()
+        public static TraceGraphState BuildFromTrace(TraceData traceData)
         {
-            if (TraceHandler.Trace is null || TraceHandler.Trace.Trace.Count == 0) return false;
-            var window = Application.Current.MainWindow as MainWindow
-                ?? throw new InvalidOperationException("Main window not found");
+            var state = new TraceGraphState();
+            if (traceData == null || traceData.Trace.Count == 0)
+                return state;
 
-            var (blockList, connectionList, uniqueIPs, traceRowToBlockId) = ExtractCFG(TraceHandler.Trace.Trace);
+            var (blockList, connectionList, uniqueIPs, computedBlocks, traceRowToBlockId, ipMap) =
+                GraphHandler.ExtractCFGInternal(traceData.Trace);
 
-            uniqueIPAccesses = uniqueIPs;
-            GraphBlocks = blockList;
-            GraphConnections = connectionList;
+            state.UniqueIPAccesses = uniqueIPs;
+            state.UniqueIpMap = ipMap;
+            state.Blocks = computedBlocks;
+            state.GraphBlocks = blockList;
+            state.GraphConnections = connectionList;
 
-            // Render graph in window
-            window.RenderGraph(blockList, connectionList);
-
-            // Initialize timeline with sequential block transitions
             var timelineConns = new List<(int, int)>();
             for (int i = 0; i < traceRowToBlockId.Length - 1; i++)
             {
                 int f = traceRowToBlockId[i];
                 int t = traceRowToBlockId[i + 1];
                 if (f != t && (timelineConns.Count == 0 || timelineConns[^1] != (f, t)))
-                {
                     timelineConns.Add((f, t));
-                }
+            }
+            state.TimelineConnections = timelineConns;
+            state.IsComputed = true;
+            state.IsRenderedInUi = false;
+            return state;
+        }
+
+        public void Clear()
+        {
+            UniqueIPAccesses?.Clear();
+            UniqueIpMap?.Clear();
+            Blocks?.Clear();
+            GraphBlocks?.Clear();
+            GraphConnections?.Clear();
+            TimelineConnections?.Clear();
+            IsComputed = false;
+            IsRenderedInUi = false;
+        }
+    }
+
+    internal class GraphHandler
+    {
+        public static TraceGraphState ActiveState { get; set; } = new();
+
+        public static List<KeyValuePair<ulong, List<int>>>? uniqueIPAccesses
+        {
+            get => ActiveState.UniqueIPAccesses;
+            set => ActiveState.UniqueIPAccesses = value;
+        }
+
+        public static List<(int startIndex, int endIndex)>? blocks
+        {
+            get => ActiveState.Blocks;
+            set => ActiveState.Blocks = value;
+        }
+
+        public static List<BasicBlock>? GraphBlocks
+        {
+            get => ActiveState.GraphBlocks;
+            set => ActiveState.GraphBlocks = value;
+        }
+
+        public static List<BlockConnection>? GraphConnections
+        {
+            get => ActiveState.GraphConnections;
+            set => ActiveState.GraphConnections = value;
+        }
+
+        public static List<int>? GetRowIdsForIp(ulong ip)
+        {
+            if (ActiveState.UniqueIpMap != null && ActiveState.UniqueIpMap.TryGetValue(ip, out var ids))
+                return ids;
+            return null;
+        }
+
+        public static bool GenerateGraph()
+        {
+            if (TraceHandler.Trace is null || TraceHandler.Trace.Trace.Count == 0) return false;
+
+            ActiveState = TraceGraphState.BuildFromTrace(TraceHandler.Trace);
+
+            var window = Application.Current?.MainWindow as MainWindow;
+            if (window != null && window.GraphView.Visibility == Visibility.Visible)
+            {
+                RenderActiveGraphIfNeeded(window);
+            }
+            else if (window != null)
+            {
+                window.GraphViewClear();
             }
 
-            if (timelineConns.Count > 0)
+            return true;
+        }
+
+        public static void RenderActiveGraphIfNeeded(MainWindow window)
+        {
+            if (!ActiveState.IsComputed || ActiveState.IsRenderedInUi) return;
+            if (ActiveState.GraphBlocks == null || ActiveState.GraphConnections == null) return;
+
+            window.RenderGraph(ActiveState.GraphBlocks, ActiveState.GraphConnections);
+
+            if (ActiveState.TimelineConnections != null && ActiveState.TimelineConnections.Count > 0)
             {
-                window.InitializeTimeline(timelineConns);
+                window.InitializeTimeline(new List<(int, int)>(ActiveState.TimelineConnections));
             }
+
+            ActiveState.IsRenderedInUi = true;
 
             window.Dispatcher.BeginInvoke(new Action(() =>
             {
                 window.FitToView();
             }), System.Windows.Threading.DispatcherPriority.Loaded);
-
-            return true;
         }
 
         public static (List<BasicBlock> Blocks, List<BlockConnection> Connections, List<KeyValuePair<ulong, List<int>>> UniqueIPs, int[] RowToBlockId) ExtractCFG(List<TraceRow> traceRows)
         {
+            var (blockList, connectionList, uniqueIPs, computedBlocks, traceRowToBlockId, ipMap) = ExtractCFGInternal(traceRows);
+            ActiveState.UniqueIPAccesses = uniqueIPs;
+            ActiveState.UniqueIpMap = ipMap;
+            ActiveState.Blocks = computedBlocks;
+            return (blockList, connectionList, uniqueIPs, traceRowToBlockId);
+        }
+
+        internal static (
+            List<BasicBlock> Blocks,
+            List<BlockConnection> Connections,
+            List<KeyValuePair<ulong, List<int>>> UniqueIPs,
+            List<(int startIndex, int endIndex)> ComputedBlocks,
+            int[] RowToBlockId,
+            Dictionary<ulong, List<int>> IpMap) ExtractCFGInternal(List<TraceRow> traceRows)
+        {
             if (traceRows == null || traceRows.Count == 0)
-                return ([], [], [], []);
+                return ([], [], [], [], [], []);
 
             // 1. Build IP occurrence map in trace order
             var ipOccurrences = new Dictionary<ulong, List<int>>(capacity: Math.Max(16, traceRows.Count / 4));
@@ -112,19 +210,14 @@ namespace TraceViewer.Core.Analysis
                 list.Add(row.Id);
             }
             var uniqueIPs = ipOccurrences.ToList();
-            uniqueIPAccesses = uniqueIPs;
 
             // 2. Detect slice points (execution count changes or non-sequential jumps)
             var sliceLocations = new SortedSet<int>();
 
             for (int idx = 0; idx < uniqueIPs.Count - 1; idx++)
             {
-                var current = uniqueIPs[idx];
-                var next = uniqueIPs[idx + 1];
-                if (current.Value.Count != next.Value.Count)
-                {
+                if (uniqueIPs[idx].Value.Count != uniqueIPs[idx + 1].Value.Count)
                     sliceLocations.Add(idx);
-                }
             }
 
             for (int idx = 0; idx < uniqueIPs.Count - 1; idx++)
@@ -161,49 +254,35 @@ namespace TraceViewer.Core.Analysis
                 currentBlockStart = sliceIndex + 1;
             }
             computedBlocks = computedBlocks.Where(b => b.startIndex <= b.endIndex).ToList();
-            blocks = computedBlocks;
 
             // 4. Map IP -> block index
             var ipToBlockIndex = new Dictionary<ulong, int>(uniqueIPs.Count);
-            for (int blockIndex = 0; blockIndex < blocks.Count; blockIndex++)
+            for (int blockIndex = 0; blockIndex < computedBlocks.Count; blockIndex++)
             {
-                var block = blocks[blockIndex];
+                var block = computedBlocks[blockIndex];
                 for (int idx = block.startIndex; idx <= block.endIndex; idx++)
-                {
                     ipToBlockIndex[uniqueIPs[idx].Key] = blockIndex;
-                }
             }
 
-            // Map trace rows to block IDs
             var traceRowToBlockId = new int[traceRows.Count];
             for (int k = 0; k < traceRows.Count; k++)
-            {
                 traceRowToBlockId[k] = ipToBlockIndex.TryGetValue(traceRows[k].Ip, out int bId) ? bId : 0;
-            }
 
             // 5. Build compact BasicBlock models
-            var blockList = new List<BasicBlock>(blocks.Count);
-            for (int bIdx = 0; bIdx < blocks.Count; bIdx++)
+            var blockList = new List<BasicBlock>(computedBlocks.Count);
+            for (int bIdx = 0; bIdx < computedBlocks.Count; bIdx++)
             {
-                var (sIdx, eIdx) = blocks[bIdx];
-                ulong sIp = uniqueIPs[sIdx].Key;
-                ulong eIp = uniqueIPs[eIdx].Key;
-                int execCount = uniqueIPs[sIdx].Value.Count;
-                int firstRowId = uniqueIPs[sIdx].Value[0];
-                int instrCount = eIdx - sIdx + 1;
-
-                var basicBlock = new BasicBlock
+                var (sIdx, eIdx) = computedBlocks[bIdx];
+                blockList.Add(new BasicBlock
                 {
                     Id = bIdx,
-                    StartIp = sIp,
-                    EndIp = eIp,
+                    StartIp = uniqueIPs[sIdx].Key,
+                    EndIp = uniqueIPs[eIdx].Key,
                     Title = $"Block {bIdx}",
-                    InstructionCount = instrCount,
-                    ExecutionCount = execCount,
-                    FirstTraceRowId = firstRowId
-                };
-
-                blockList.Add(basicBlock);
+                    InstructionCount = eIdx - sIdx + 1,
+                    ExecutionCount = uniqueIPs[sIdx].Value.Count,
+                    FirstTraceRowId = uniqueIPs[sIdx].Value[0]
+                });
             }
 
             // 6. Record directed connections between blocks
@@ -219,7 +298,7 @@ namespace TraceViewer.Core.Analysis
                 }
             }
 
-            var connectionList = new List<BlockConnection>();
+            var connectionList = new List<BlockConnection>(edgeMap.Count);
             foreach (var kvp in edgeMap)
             {
                 if (kvp.Key.from < blockList.Count && kvp.Key.to < blockList.Count)
@@ -235,7 +314,7 @@ namespace TraceViewer.Core.Analysis
             // 7. Compute Flow Layout
             ComputeHierarchicalLayout(blockList, connectionList);
 
-            return (blockList, connectionList, uniqueIPs, traceRowToBlockId);
+            return (blockList, connectionList, uniqueIPs, computedBlocks, traceRowToBlockId, ipOccurrences);
         }
 
         public static void ComputeHierarchicalLayout(List<BasicBlock> blocks, List<BlockConnection> connections)
@@ -255,9 +334,8 @@ namespace TraceViewer.Core.Analysis
                 b.Layer = -1;
             }
 
-            // Build adjacency and in-degree maps
-            var adj = new Dictionary<int, List<int>>();
-            var inDegree = new Dictionary<int, int>();
+            var adj = new Dictionary<int, List<int>>(blocks.Count);
+            var inDegree = new Dictionary<int, int>(blocks.Count);
             foreach (var b in blocks)
             {
                 adj[b.Id] = [];
@@ -272,7 +350,6 @@ namespace TraceViewer.Core.Analysis
                 }
             }
 
-            // Roots: Block 0 is the starting execution block
             var roots = blocks.Where(b => inDegree[b.Id] == 0 || b.Id == 0).Select(b => b.Id).Distinct().ToList();
             if (roots.Count == 0 && blocks.Count > 0) roots.Add(blocks[0].Id);
 
@@ -287,7 +364,6 @@ namespace TraceViewer.Core.Analysis
                 }
             }
 
-            // BFS leveling
             while (queue.Count > 0)
             {
                 int u = queue.Dequeue();
@@ -316,7 +392,6 @@ namespace TraceViewer.Core.Analysis
                 if (b.Layer < 0) b.Layer = maxLayer + 1;
             }
 
-            // Group by layer
             var layers = new Dictionary<int, List<BasicBlock>>();
             foreach (var b in blocks)
             {
@@ -328,13 +403,9 @@ namespace TraceViewer.Core.Analysis
                 list.Add(b);
             }
 
-            // Sort nodes within each layer by ID
             foreach (var kvp in layers)
-            {
                 kvp.Value.Sort((a, b) => a.Id.CompareTo(b.Id));
-            }
 
-            // Determine maximum row columns in graph for horizontal centering
             int maxColsInGraph = 1;
             foreach (var kvp in layers)
             {
@@ -381,10 +452,7 @@ namespace TraceViewer.Core.Analysis
 
         public static void Clear()
         {
-            uniqueIPAccesses?.Clear();
-            blocks?.Clear();
-            GraphBlocks?.Clear();
-            GraphConnections?.Clear();
+            ActiveState = new TraceGraphState();
         }
     }
 }

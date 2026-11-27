@@ -6,13 +6,39 @@ using System.Linq;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization;
-using TraceViewer.Core.Analysis;
 
 namespace TraceViewer.Core
 {
+    public class ProjectTraceEntry
+    {
+        public string Id { get; set; } = Guid.NewGuid().ToString("N");
+        public string DisplayName { get; set; } = "Trace";
+        public TraceData TraceData { get; set; } = new();
+        public List<(int Id, string Text)> Comments { get; set; } = [];
+        public HashSet<int> HiddenRows { get; set; } = [];
+        public HashSet<int> DeObHiddenRows { get; set; } = [];
+        public List<(int Id, string Name)> Blocks { get; set; } = [];
+        public List<int> Bookmarks { get; set; } = [];
+        public string Notes { get; set; } = "";
+        public int ScrollTopIndex { get; set; }
+        public ulong StackAlignmentBase { get; set; }
+        public int StackAlignment { get; set; } = 8;
+        public ulong HeapAlignmentBase { get; set; }
+        public int HeapAlignment { get; set; } = 8;
+
+        public string? DumpulatorScript { get; set; }
+        public string? DumpFilePath { get; set; }
+        public string? DumpFileName { get; set; }
+        public bool HasDump => !string.IsNullOrWhiteSpace(DumpFilePath) && File.Exists(DumpFilePath);
+    }
+
     public class Project
     {
-        public int Version { get; set; } = 2;
+        public int Version { get; set; } = 3;
+        public int ActiveTraceIndex { get; set; }
+        public List<ProjectTraceEntry> Traces { get; set; } = [];
+
+        // Single-trace compatibility fields (v1 / v2)
         public TraceData TraceData { get; set; } = new();
         public List<(int Id, string Text)> Comments { get; set; } = [];
         public HashSet<int> HiddenRows { get; set; } = [];
@@ -21,13 +47,11 @@ namespace TraceViewer.Core
         public List<int> Bookmarks { get; set; } = [];
         public string Notes { get; set; } = "";
 
-        // Dumpulator integration
         public string? DumpulatorScript { get; set; }
         public string? DumpFilePath { get; set; }
         public string? DumpFileName { get; set; }
         public bool HasDump => !string.IsNullOrWhiteSpace(DumpFilePath) && File.Exists(DumpFilePath);
 
-        // Extensible metadata slot for future plugins and analyses
         public Dictionary<string, object> ExtraMetadata { get; set; } = new();
     }
 
@@ -35,10 +59,14 @@ namespace TraceViewer.Core
 
     public class ProjectManifest
     {
-        public int Version { get; set; } = 2;
-        public string AppVersion { get; set; } = "2.0";
+        public int Version { get; set; } = 3;
+        public string AppVersion { get; set; } = "3.0";
         public string CreatedAt { get; set; } = "";
         public string LastModifiedAt { get; set; } = "";
+        public int ActiveTraceIndex { get; set; }
+        public List<TraceTabManifest>? Traces { get; set; }
+
+        // Legacy v2 single-trace fields
         public string Notes { get; set; } = "";
         public TraceManifest Trace { get; set; } = new();
         public DumpulatorManifest Dumpulator { get; set; } = new();
@@ -50,6 +78,25 @@ namespace TraceViewer.Core
 
         [JsonExtensionData]
         public Dictionary<string, JsonElement>? Extensions { get; set; }
+    }
+
+    public class TraceTabManifest
+    {
+        public string Id { get; set; } = "";
+        public string DisplayName { get; set; } = "";
+        public string Notes { get; set; } = "";
+        public TraceManifest Trace { get; set; } = new();
+        public DumpulatorManifest Dumpulator { get; set; } = new();
+        public List<CommentEntry> Comments { get; set; } = [];
+        public List<int> HiddenRows { get; set; } = [];
+        public List<int> DeObHiddenRows { get; set; } = [];
+        public List<BlockEntry> Blocks { get; set; } = [];
+        public List<int> Bookmarks { get; set; } = [];
+        public int ScrollTopIndex { get; set; }
+        public ulong StackAlignmentBase { get; set; }
+        public int StackAlignment { get; set; } = 8;
+        public ulong HeapAlignmentBase { get; set; }
+        public int HeapAlignment { get; set; } = 8;
     }
 
     public class TraceManifest
@@ -103,19 +150,11 @@ namespace TraceViewer.Core
                 var di = new DirectoryInfo(TempRoot);
                 foreach (var dir in di.GetDirectories())
                 {
-                    try
-                    {
-                        dir.Delete(true);
-                    }
-                    catch { }
+                    try { dir.Delete(true); } catch { }
                 }
                 foreach (var file in di.GetFiles())
                 {
-                    try
-                    {
-                        file.Delete();
-                    }
-                    catch { }
+                    try { file.Delete(); } catch { }
                 }
             }
             catch { }
@@ -131,14 +170,10 @@ namespace TraceViewer.Core
             int read = fs.Read(magic, 0, 4);
             fs.Position = 0;
 
-            // Check if legacy binary TRVI format
             if (read == 4 && magic[0] == 'T' && magic[1] == 'R' && magic[2] == 'V' && magic[3] == 'I')
-            {
                 return LegacyProjectLoader.OpenProject(fs);
-            }
 
-            // Otherwise load as standard extensible ZIP package
-            return PackageProjectLoader.OpenProject(fs, filename);
+            return PackageProjectLoader.OpenProject(fs);
         }
     }
 
@@ -150,7 +185,7 @@ namespace TraceViewer.Core
         }
     }
 
-    #region Package Project Loader & Writer (v2 ZIP-based)
+    #region Package Project Loader & Writer (v2/v3 ZIP-based)
 
     internal static class PackageProjectWriter
     {
@@ -174,102 +209,215 @@ namespace TraceViewer.Core
                 using (var fileStream = new FileStream(tempFile, FileMode.Create, FileAccess.Write, FileShare.None, 65536))
                 using (var archive = new ZipArchive(fileStream, ZipArchiveMode.Create, leaveOpen: false))
                 {
-                    // 1. Build Manifest
-                    string dumpOriginalName = "";
-                    long dumpSize = 0;
-                    if (project.HasDump && !string.IsNullOrEmpty(project.DumpFilePath) && File.Exists(project.DumpFilePath))
+                    if (project.Traces != null && project.Traces.Count > 0)
                     {
-                        dumpOriginalName = !string.IsNullOrEmpty(project.DumpFileName)
-                            ? project.DumpFileName
-                            : Path.GetFileName(project.DumpFilePath);
-                        dumpSize = new FileInfo(project.DumpFilePath).Length;
+                        SaveV3MultiTrace(project, archive);
                     }
-
-                    var manifest = new ProjectManifest
+                    else
                     {
-                        Version = 2,
-                        AppVersion = "2.0",
-                        CreatedAt = DateTime.UtcNow.ToString("o"),
-                        LastModifiedAt = DateTime.UtcNow.ToString("o"),
-                        Notes = project.Notes,
-                        HiddenRows = project.HiddenRows.ToList(),
-                        DeObHiddenRows = project.DeObHiddenRows.ToList(),
-                        Bookmarks = project.Bookmarks.ToList(),
-                        Comments = project.Comments.Select(c => new CommentEntry { Id = c.Id, Text = c.Text }).ToList(),
-                        Blocks = project.Blocks.Select(b => new BlockEntry { Id = b.Id, Name = b.Name }).ToList(),
-                        Trace = new TraceManifest
-                        {
-                            OriginalFileName = !string.IsNullOrEmpty(project.TraceData?.Filename) ? Path.GetFileName(project.TraceData.Filename) : "trace.trace64",
-                            EntryPath = "trace.trace64",
-                            TotalRows = project.TraceData?.Trace.Count ?? 0,
-                            Arch = project.TraceData?.Arch ?? "x64"
-                        },
-                        Dumpulator = new DumpulatorManifest
-                        {
-                            HasDump = project.HasDump,
-                            DumpOriginalFileName = dumpOriginalName,
-                            DumpEntryPath = "dump.dmp",
-                            DumpSizeBytes = dumpSize,
-                            ScriptEntryPath = "dumpulator/script.py"
-                        }
-                    };
-
-                    // 2. Write project.json manifest
-                    var manifestEntry = archive.CreateEntry("project.json", CompressionLevel.Optimal);
-                    using (var entryStream = manifestEntry.Open())
-                    {
-                        JsonSerializer.Serialize(entryStream, manifest, JsonOptions);
-                    }
-
-                    // 3. Write trace.trace64 payload
-                    if (!string.IsNullOrEmpty(project.TraceData?.Filename) && File.Exists(project.TraceData.Filename))
-                    {
-                        var traceEntry = archive.CreateEntry("trace.trace64", CompressionLevel.Fastest);
-                        using (var src = new FileStream(project.TraceData.Filename, FileMode.Open, FileAccess.Read, FileShare.ReadWrite, 65536))
-                        using (var dest = traceEntry.Open())
-                        {
-                            src.CopyTo(dest);
-                        }
-                    }
-
-                    // 4. Write dump.dmp if present
-                    if (project.HasDump && !string.IsNullOrEmpty(project.DumpFilePath) && File.Exists(project.DumpFilePath))
-                    {
-                        var dumpEntry = archive.CreateEntry("dump.dmp", CompressionLevel.Fastest);
-                        using (var src = new FileStream(project.DumpFilePath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite, 65536))
-                        using (var dest = dumpEntry.Open())
-                        {
-                            src.CopyTo(dest);
-                        }
-                    }
-
-                    // 5. Write dumpulator/script.py
-                    if (!string.IsNullOrWhiteSpace(project.DumpulatorScript))
-                    {
-                        var scriptEntry = archive.CreateEntry("dumpulator/script.py", CompressionLevel.Optimal);
-                        using (var dest = scriptEntry.Open())
-                        using (var writer = new StreamWriter(dest, Encoding.UTF8))
-                        {
-                            writer.Write(project.DumpulatorScript);
-                        }
+                        SaveV2SingleTrace(project, archive);
                     }
                 }
 
-                // Atomic move/replace
                 if (File.Exists(filename))
-                {
                     File.Move(tempFile, filename, overwrite: true);
-                }
                 else
-                {
                     File.Move(tempFile, filename);
-                }
             }
             catch
             {
                 try { if (File.Exists(tempFile)) File.Delete(tempFile); } catch { }
                 throw;
             }
+        }
+
+        private static void SaveV3MultiTrace(Project project, ZipArchive archive)
+        {
+            int activeIdx = Math.Clamp(project.ActiveTraceIndex, 0, project.Traces.Count - 1);
+            var tabManifests = new List<TraceTabManifest>(project.Traces.Count);
+
+            for (int i = 0; i < project.Traces.Count; i++)
+            {
+                var entry = project.Traces[i];
+                string origTraceName = !string.IsNullOrEmpty(entry.TraceData?.Filename)
+                    ? Path.GetFileName(entry.TraceData.Filename)
+                    : $"trace_{i}.trace64";
+                string traceEntryPath = $"traces/{i}_{SanitizeEntrySegment(origTraceName)}";
+
+                string dumpOrigName = "";
+                long dumpSize = 0;
+                string dumpEntryPath = $"traces/{i}_dump.dmp";
+                if (entry.HasDump && !string.IsNullOrEmpty(entry.DumpFilePath))
+                {
+                    dumpOrigName = !string.IsNullOrEmpty(entry.DumpFileName)
+                        ? entry.DumpFileName
+                        : Path.GetFileName(entry.DumpFilePath);
+                    dumpSize = new FileInfo(entry.DumpFilePath).Length;
+                }
+
+                string scriptEntryPath = $"traces/{i}_script.py";
+
+                tabManifests.Add(new TraceTabManifest
+                {
+                    Id = entry.Id,
+                    DisplayName = string.IsNullOrWhiteSpace(entry.DisplayName) ? origTraceName : entry.DisplayName,
+                    Notes = entry.Notes ?? "",
+                    HiddenRows = entry.HiddenRows.ToList(),
+                    DeObHiddenRows = entry.DeObHiddenRows.ToList(),
+                    Bookmarks = entry.Bookmarks.ToList(),
+                    Comments = entry.Comments.Select(c => new CommentEntry { Id = c.Id, Text = c.Text }).ToList(),
+                    Blocks = entry.Blocks.Select(b => new BlockEntry { Id = b.Id, Name = b.Name }).ToList(),
+                    ScrollTopIndex = entry.ScrollTopIndex,
+                    StackAlignmentBase = entry.StackAlignmentBase,
+                    StackAlignment = entry.StackAlignment,
+                    HeapAlignmentBase = entry.HeapAlignmentBase,
+                    HeapAlignment = entry.HeapAlignment,
+                    Trace = new TraceManifest
+                    {
+                        OriginalFileName = origTraceName,
+                        EntryPath = traceEntryPath,
+                        TotalRows = entry.TraceData?.Trace.Count ?? 0,
+                        Arch = entry.TraceData?.Arch ?? "x64"
+                    },
+                    Dumpulator = new DumpulatorManifest
+                    {
+                        HasDump = entry.HasDump,
+                        DumpOriginalFileName = dumpOrigName,
+                        DumpEntryPath = dumpEntryPath,
+                        DumpSizeBytes = dumpSize,
+                        ScriptEntryPath = scriptEntryPath
+                    }
+                });
+            }
+
+            var activeTab = tabManifests[activeIdx];
+            var manifest = new ProjectManifest
+            {
+                Version = 3,
+                AppVersion = "3.0",
+                CreatedAt = DateTime.UtcNow.ToString("o"),
+                LastModifiedAt = DateTime.UtcNow.ToString("o"),
+                ActiveTraceIndex = activeIdx,
+                Traces = tabManifests,
+                Notes = activeTab.Notes,
+                Trace = activeTab.Trace,
+                Dumpulator = activeTab.Dumpulator
+            };
+
+            var manifestEntry = archive.CreateEntry("project.json", CompressionLevel.Optimal);
+            using (var entryStream = manifestEntry.Open())
+            {
+                JsonSerializer.Serialize(entryStream, manifest, JsonOptions);
+            }
+
+            for (int i = 0; i < project.Traces.Count; i++)
+            {
+                var entry = project.Traces[i];
+                var tabManifest = tabManifests[i];
+
+                if (!string.IsNullOrEmpty(entry.TraceData?.Filename) && File.Exists(entry.TraceData.Filename))
+                {
+                    var traceEntry = archive.CreateEntry(tabManifest.Trace.EntryPath, CompressionLevel.Fastest);
+                    using var src = new FileStream(entry.TraceData.Filename, FileMode.Open, FileAccess.Read, FileShare.ReadWrite, 65536);
+                    using var dest = traceEntry.Open();
+                    src.CopyTo(dest);
+                }
+
+                if (entry.HasDump && !string.IsNullOrEmpty(entry.DumpFilePath) && File.Exists(entry.DumpFilePath))
+                {
+                    var dumpEntry = archive.CreateEntry(tabManifest.Dumpulator.DumpEntryPath, CompressionLevel.Fastest);
+                    using var src = new FileStream(entry.DumpFilePath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite, 65536);
+                    using var dest = dumpEntry.Open();
+                    src.CopyTo(dest);
+                }
+
+                if (!string.IsNullOrWhiteSpace(entry.DumpulatorScript))
+                {
+                    var scriptEntry = archive.CreateEntry(tabManifest.Dumpulator.ScriptEntryPath, CompressionLevel.Optimal);
+                    using var dest = scriptEntry.Open();
+                    using var writer = new StreamWriter(dest, Encoding.UTF8);
+                    writer.Write(entry.DumpulatorScript);
+                }
+            }
+        }
+
+        private static void SaveV2SingleTrace(Project project, ZipArchive archive)
+        {
+            string dumpOriginalName = "";
+            long dumpSize = 0;
+            if (project.HasDump && !string.IsNullOrEmpty(project.DumpFilePath) && File.Exists(project.DumpFilePath))
+            {
+                dumpOriginalName = !string.IsNullOrEmpty(project.DumpFileName)
+                    ? project.DumpFileName
+                    : Path.GetFileName(project.DumpFilePath);
+                dumpSize = new FileInfo(project.DumpFilePath).Length;
+            }
+
+            var manifest = new ProjectManifest
+            {
+                Version = 2,
+                AppVersion = "2.0",
+                CreatedAt = DateTime.UtcNow.ToString("o"),
+                LastModifiedAt = DateTime.UtcNow.ToString("o"),
+                Notes = project.Notes,
+                HiddenRows = project.HiddenRows.ToList(),
+                DeObHiddenRows = project.DeObHiddenRows.ToList(),
+                Bookmarks = project.Bookmarks.ToList(),
+                Comments = project.Comments.Select(c => new CommentEntry { Id = c.Id, Text = c.Text }).ToList(),
+                Blocks = project.Blocks.Select(b => new BlockEntry { Id = b.Id, Name = b.Name }).ToList(),
+                Trace = new TraceManifest
+                {
+                    OriginalFileName = !string.IsNullOrEmpty(project.TraceData?.Filename) ? Path.GetFileName(project.TraceData.Filename) : "trace.trace64",
+                    EntryPath = "trace.trace64",
+                    TotalRows = project.TraceData?.Trace.Count ?? 0,
+                    Arch = project.TraceData?.Arch ?? "x64"
+                },
+                Dumpulator = new DumpulatorManifest
+                {
+                    HasDump = project.HasDump,
+                    DumpOriginalFileName = dumpOriginalName,
+                    DumpEntryPath = "dump.dmp",
+                    DumpSizeBytes = dumpSize,
+                    ScriptEntryPath = "dumpulator/script.py"
+                }
+            };
+
+            var manifestEntry = archive.CreateEntry("project.json", CompressionLevel.Optimal);
+            using (var entryStream = manifestEntry.Open())
+            {
+                JsonSerializer.Serialize(entryStream, manifest, JsonOptions);
+            }
+
+            if (!string.IsNullOrEmpty(project.TraceData?.Filename) && File.Exists(project.TraceData.Filename))
+            {
+                var traceEntry = archive.CreateEntry("trace.trace64", CompressionLevel.Fastest);
+                using var src = new FileStream(project.TraceData.Filename, FileMode.Open, FileAccess.Read, FileShare.ReadWrite, 65536);
+                using var dest = traceEntry.Open();
+                src.CopyTo(dest);
+            }
+
+            if (project.HasDump && !string.IsNullOrEmpty(project.DumpFilePath) && File.Exists(project.DumpFilePath))
+            {
+                var dumpEntry = archive.CreateEntry("dump.dmp", CompressionLevel.Fastest);
+                using var src = new FileStream(project.DumpFilePath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite, 65536);
+                using var dest = dumpEntry.Open();
+                src.CopyTo(dest);
+            }
+
+            if (!string.IsNullOrWhiteSpace(project.DumpulatorScript))
+            {
+                var scriptEntry = archive.CreateEntry("dumpulator/script.py", CompressionLevel.Optimal);
+                using var dest = scriptEntry.Open();
+                using var writer = new StreamWriter(dest, Encoding.UTF8);
+                writer.Write(project.DumpulatorScript);
+            }
+        }
+
+        private static string SanitizeEntrySegment(string name)
+        {
+            foreach (char c in Path.GetInvalidFileNameChars())
+                name = name.Replace(c, '_');
+            return string.IsNullOrWhiteSpace(name) ? "trace.trace64" : name;
         }
     }
 
@@ -280,14 +428,13 @@ namespace TraceViewer.Core
             PropertyNameCaseInsensitive = true
         };
 
-        public static Project OpenProject(Stream stream, string filename)
+        public static Project OpenProject(Stream stream)
         {
             var project = new Project();
             string sessionDir = ProjectSessionManager.CreateSessionDirectory();
 
             using var archive = new ZipArchive(stream, ZipArchiveMode.Read, leaveOpen: true);
 
-            // 1. Read project.json
             var manifestEntry = archive.GetEntry("project.json");
             if (manifestEntry == null)
                 throw new InvalidDataException("Invalid .tvproj package: 'project.json' manifest is missing.");
@@ -302,44 +449,132 @@ namespace TraceViewer.Core
                 throw new InvalidDataException("Failed to deserialize 'project.json' manifest.");
 
             project.Version = manifest.Version;
+
+            if (manifest.Traces != null && manifest.Traces.Count > 0)
+            {
+                for (int i = 0; i < manifest.Traces.Count; i++)
+                {
+                    var tab = manifest.Traces[i];
+                    string tabSessionDir = Path.Combine(sessionDir, i.ToString());
+                    Directory.CreateDirectory(tabSessionDir);
+
+                    var traceEntry = archive.GetEntry(tab.Trace?.EntryPath ?? "");
+                    if (traceEntry == null)
+                        continue;
+
+                    string traceTargetName = !string.IsNullOrWhiteSpace(tab.Trace?.OriginalFileName)
+                        ? Path.GetFileName(tab.Trace.OriginalFileName)
+                        : $"trace_{i}.trace64";
+
+                    string extractedTracePath = Path.Combine(tabSessionDir, traceTargetName);
+                    using (var src = traceEntry.Open())
+                    using (var dst = new FileStream(extractedTracePath, FileMode.Create, FileAccess.Write, FileShare.None, 65536))
+                    {
+                        src.CopyTo(dst);
+                    }
+
+                    var traceData = TraceLoader.OpenX64dbgTrace(extractedTracePath);
+
+                    string? extractedDumpPath = null;
+                    string? dumpOrigName = null;
+                    if (tab.Dumpulator != null && tab.Dumpulator.HasDump)
+                    {
+                        var dumpEntry = archive.GetEntry(tab.Dumpulator.DumpEntryPath ?? "");
+                        if (dumpEntry != null)
+                        {
+                            dumpOrigName = !string.IsNullOrWhiteSpace(tab.Dumpulator.DumpOriginalFileName)
+                                ? Path.GetFileName(tab.Dumpulator.DumpOriginalFileName)
+                                : "dump.dmp";
+                            extractedDumpPath = Path.Combine(tabSessionDir, dumpOrigName);
+                            using var src = dumpEntry.Open();
+                            using var dst = new FileStream(extractedDumpPath, FileMode.Create, FileAccess.Write, FileShare.None, 65536);
+                            src.CopyTo(dst);
+                        }
+                    }
+
+                    string? script = null;
+                    if (!string.IsNullOrWhiteSpace(tab.Dumpulator?.ScriptEntryPath))
+                    {
+                        var scriptEntry = archive.GetEntry(tab.Dumpulator.ScriptEntryPath);
+                        if (scriptEntry != null)
+                        {
+                            using var src = scriptEntry.Open();
+                            using var reader = new StreamReader(src, Encoding.UTF8);
+                            script = reader.ReadToEnd();
+                        }
+                    }
+
+                    project.Traces.Add(new ProjectTraceEntry
+                    {
+                        Id = string.IsNullOrWhiteSpace(tab.Id) ? Guid.NewGuid().ToString("N") : tab.Id,
+                        DisplayName = string.IsNullOrWhiteSpace(tab.DisplayName) ? traceTargetName : tab.DisplayName,
+                        TraceData = traceData,
+                        Notes = tab.Notes ?? "",
+                        HiddenRows = tab.HiddenRows != null ? new HashSet<int>(tab.HiddenRows) : [],
+                        DeObHiddenRows = tab.DeObHiddenRows != null ? new HashSet<int>(tab.DeObHiddenRows) : [],
+                        Bookmarks = tab.Bookmarks ?? [],
+                        Comments = tab.Comments?.Select(c => (c.Id, c.Text)).ToList() ?? [],
+                        Blocks = tab.Blocks?.Select(b => (b.Id, b.Name)).ToList() ?? [],
+                        ScrollTopIndex = tab.ScrollTopIndex,
+                        StackAlignmentBase = tab.StackAlignmentBase,
+                        StackAlignment = tab.StackAlignment > 0 ? tab.StackAlignment : 8,
+                        HeapAlignmentBase = tab.HeapAlignmentBase,
+                        HeapAlignment = tab.HeapAlignment > 0 ? tab.HeapAlignment : 8,
+                        DumpFilePath = extractedDumpPath,
+                        DumpFileName = dumpOrigName,
+                        DumpulatorScript = script
+                    });
+                }
+
+                if (project.Traces.Count == 0)
+                    throw new InvalidDataException("Invalid .tvproj package: no trace payloads could be loaded.");
+
+                project.ActiveTraceIndex = Math.Clamp(manifest.ActiveTraceIndex, 0, project.Traces.Count - 1);
+                var active = project.Traces[project.ActiveTraceIndex];
+                project.TraceData = active.TraceData;
+                project.Comments = active.Comments;
+                project.HiddenRows = active.HiddenRows;
+                project.DeObHiddenRows = active.DeObHiddenRows;
+                project.Blocks = active.Blocks;
+                project.Bookmarks = active.Bookmarks;
+                project.Notes = active.Notes;
+                project.DumpFilePath = active.DumpFilePath;
+                project.DumpFileName = active.DumpFileName;
+                project.DumpulatorScript = active.DumpulatorScript;
+
+                return project;
+            }
+
+            // v2 single-trace fallback
             project.Notes = manifest.Notes ?? "";
             project.HiddenRows = manifest.HiddenRows != null ? new HashSet<int>(manifest.HiddenRows) : [];
             project.DeObHiddenRows = manifest.DeObHiddenRows != null ? new HashSet<int>(manifest.DeObHiddenRows) : [];
             project.Bookmarks = manifest.Bookmarks ?? [];
-
             if (manifest.Comments != null)
-            {
                 project.Comments = manifest.Comments.Select(c => (c.Id, c.Text)).ToList();
-            }
-
             if (manifest.Blocks != null)
-            {
                 project.Blocks = manifest.Blocks.Select(b => (b.Id, b.Name)).ToList();
-            }
 
-            // 2. Extract and Load Trace
             string traceEntryName = manifest.Trace?.EntryPath ?? "trace.trace64";
-            var traceEntry = archive.GetEntry(traceEntryName)
-                             ?? archive.Entries.FirstOrDefault(e => e.FullName.EndsWith(".trace64", StringComparison.OrdinalIgnoreCase));
+            var singleTraceEntry = archive.GetEntry(traceEntryName)
+                                   ?? archive.Entries.FirstOrDefault(e => e.FullName.EndsWith(".trace64", StringComparison.OrdinalIgnoreCase));
 
-            if (traceEntry == null)
+            if (singleTraceEntry == null)
                 throw new InvalidDataException("Invalid .tvproj package: trace payload not found.");
 
-            string traceTargetName = !string.IsNullOrWhiteSpace(manifest.Trace?.OriginalFileName)
-                ? manifest.Trace.OriginalFileName
+            string singleTraceTargetName = !string.IsNullOrWhiteSpace(manifest.Trace?.OriginalFileName)
+                ? Path.GetFileName(manifest.Trace.OriginalFileName)
                 : "trace.trace64";
 
-            string extractedTracePath = Path.Combine(sessionDir, traceTargetName);
-            using (var src = traceEntry.Open())
-            using (var dst = new FileStream(extractedTracePath, FileMode.Create, FileAccess.Write, FileShare.None, 65536))
+            string singleExtractedTracePath = Path.Combine(sessionDir, singleTraceTargetName);
+            using (var src = singleTraceEntry.Open())
+            using (var dst = new FileStream(singleExtractedTracePath, FileMode.Create, FileAccess.Write, FileShare.None, 65536))
             {
                 src.CopyTo(dst);
             }
 
-            TraceHandler.OpenAndLoad(extractedTracePath);
-            project.TraceData = TraceHandler.Trace!;
+            project.TraceData = TraceLoader.OpenX64dbgTrace(singleExtractedTracePath);
 
-            // 3. Extract Dump (if present)
             if (manifest.Dumpulator != null && manifest.Dumpulator.HasDump)
             {
                 string dumpEntryName = !string.IsNullOrWhiteSpace(manifest.Dumpulator.DumpEntryPath)
@@ -352,7 +587,7 @@ namespace TraceViewer.Core
                 if (dumpEntry != null)
                 {
                     string dumpTargetName = !string.IsNullOrWhiteSpace(manifest.Dumpulator.DumpOriginalFileName)
-                        ? manifest.Dumpulator.DumpOriginalFileName
+                        ? Path.GetFileName(manifest.Dumpulator.DumpOriginalFileName)
                         : "dump.dmp";
 
                     string extractedDumpPath = Path.Combine(sessionDir, dumpTargetName);
@@ -367,15 +602,30 @@ namespace TraceViewer.Core
                 }
             }
 
-            // 4. Read Dumpulator script
-            var scriptEntry = archive.GetEntry("dumpulator/script.py")
-                              ?? archive.GetEntry("script.py");
-            if (scriptEntry != null)
+            var legacyScriptEntry = archive.GetEntry("dumpulator/script.py")
+                                    ?? archive.GetEntry("script.py");
+            if (legacyScriptEntry != null)
             {
-                using var src = scriptEntry.Open();
+                using var src = legacyScriptEntry.Open();
                 using var reader = new StreamReader(src, Encoding.UTF8);
                 project.DumpulatorScript = reader.ReadToEnd();
             }
+
+            project.Traces.Add(new ProjectTraceEntry
+            {
+                DisplayName = singleTraceTargetName,
+                TraceData = project.TraceData,
+                Comments = project.Comments,
+                HiddenRows = project.HiddenRows,
+                DeObHiddenRows = project.DeObHiddenRows,
+                Blocks = project.Blocks,
+                Bookmarks = project.Bookmarks,
+                Notes = project.Notes,
+                DumpFilePath = project.DumpFilePath,
+                DumpFileName = project.DumpFileName,
+                DumpulatorScript = project.DumpulatorScript
+            });
+            project.ActiveTraceIndex = 0;
 
             return project;
         }
@@ -392,7 +642,7 @@ namespace TraceViewer.Core
     {
         public static Project OpenProject(Stream stream)
         {
-            var project = new Project();
+            var project = new Project { Version = 1 };
             string sessionDir = ProjectSessionManager.CreateSessionDirectory();
 
             using var reader = new BinaryReader(stream, Encoding.UTF8, leaveOpen: true);
@@ -428,14 +678,13 @@ namespace TraceViewer.Core
 
             string sessionTraceFilename = Path.Combine(sessionDir, "legacy_trace.trace64");
             File.WriteAllBytes(sessionTraceFilename, traceDataBlock);
-            TraceHandler.OpenAndLoad(sessionTraceFilename);
-            project.TraceData = TraceHandler.Trace!;
+            project.TraceData = TraceLoader.OpenX64dbgTrace(sessionTraceFilename);
 
             using (var decompressedMs = new MemoryStream(decompressedBlock))
             using (var decompressedReader = new BinaryReader(decompressedMs))
             {
                 decompressedMs.Position = 0;
-                ReadDescriptor(decompressedReader); // skip descriptor
+                ReadDescriptor(decompressedReader);
                 decompressedReader.BaseStream.Seek(descriptor.TraceLength, SeekOrigin.Current);
 
                 project.Comments = ReadComments(decompressedReader);
@@ -444,6 +693,18 @@ namespace TraceViewer.Core
                 project.Blocks = ReadBlocks(decompressedReader);
                 project.Notes = ReadNotes(decompressedReader);
             }
+
+            project.Traces.Add(new ProjectTraceEntry
+            {
+                DisplayName = "legacy_trace.trace64",
+                TraceData = project.TraceData,
+                Comments = project.Comments,
+                HiddenRows = project.HiddenRows,
+                DeObHiddenRows = project.DeObHiddenRows,
+                Blocks = project.Blocks,
+                Notes = project.Notes
+            });
+            project.ActiveTraceIndex = 0;
 
             return project;
         }

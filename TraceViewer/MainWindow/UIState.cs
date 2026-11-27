@@ -55,6 +55,8 @@ namespace TraceViewer
             DeactivateAllViewButtons();
             SetViewButtonActive(BlocksViewButtonBorder);
             SetCurrentUIState(UIState.BlocksView);
+            if (ActiveTrace == null || ActiveTrace.BlocksDirty)
+                BlocksHandler.FillBlocks();
         }
 
         private void BookmarksViewButton_MouseDown(object sender, System.Windows.Input.MouseButtonEventArgs e)
@@ -71,6 +73,7 @@ namespace TraceViewer
             DeactivateAllViewButtons();
             SetViewButtonActive(GraphViewButtonBorder);
             SetCurrentUIState(UIState.GraphView);
+            GraphHandler.RenderActiveGraphIfNeeded(this);
             Dispatcher.BeginInvoke(new Action(() =>
             {
                 FitToView();
@@ -95,9 +98,9 @@ namespace TraceViewer
             SetViewButtonActive(DiffViewButtonBorder);
             SetCurrentUIState(UIState.DiffView);
 
-            if (TraceHandler.Trace != null && DiffViewControl != null)
+            if (DiffViewControl != null)
             {
-                DiffViewControl.EnsurePrimaryTrace(TraceHandler.Trace);
+                DiffViewControl.SyncLoadedTraces(OpenTraces, ActiveTrace);
             }
         }
 
@@ -130,7 +133,6 @@ namespace TraceViewer
 
         private void SetCurrentUIState(UIState uiState)
         {
-            // Set visibility of different UI views based on UIState enum
             DisassemblerView.Visibility = uiState == UIState.DisassemblerView ? Visibility.Visible : Visibility.Collapsed;
             NotesView.Visibility = uiState == UIState.NotesView ? Visibility.Visible : Visibility.Collapsed;
             BlocksView.Visibility = uiState == UIState.BlocksView ? Visibility.Visible : Visibility.Collapsed;

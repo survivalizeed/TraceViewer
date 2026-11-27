@@ -40,6 +40,17 @@ namespace TraceViewer
                 return;
             }
 
+            if (OpenTraces.Count >= 2)
+            {
+                var other = OpenTraces.FirstOrDefault(t => !ReferenceEquals(t, ActiveTrace));
+                if (other != null)
+                {
+                    DiffViewControl.LoadAndDiff(TraceHandler.Trace, other.TraceData);
+                    DiffViewButton_MouseDown(null, null);
+                    return;
+                }
+            }
+
             OpenFileDialog openFileDialog = new OpenFileDialog
             {
                 Filter = "Trace Files (*.trace64)|*.trace64",

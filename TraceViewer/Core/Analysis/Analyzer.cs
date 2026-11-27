@@ -6,7 +6,7 @@ namespace TraceViewer.Core.Analysis
 {
     class Analyzer
     {
-        private static readonly List<int> BlockIDs = [];
+        public static List<int> BlockIDs { get; set; } = [];
 
         public static void Analyze()
         {
@@ -24,6 +24,11 @@ namespace TraceViewer.Core.Analysis
 
             if (window.commentKnownObfuscations)
                 CommentKnownObfuscations();
+
+            if (window.ActiveTrace != null)
+                window.ActiveTrace.BlocksDirty = true;
+            if (window.BlocksView.Visibility == Visibility.Visible)
+                BlocksHandler.FillBlocks();
 
             window.RefreshView();
         }
@@ -51,6 +56,10 @@ namespace TraceViewer.Core.Analysis
                 }
             }
             BlockIDs.Clear();
+            if (window.ActiveTrace != null)
+                window.ActiveTrace.BlocksDirty = true;
+            if (window.BlocksView.Visibility == Visibility.Visible)
+                BlocksHandler.FillBlocks();
             window.RefreshView();
         }
 

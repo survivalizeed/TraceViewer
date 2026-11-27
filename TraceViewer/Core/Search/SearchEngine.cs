@@ -81,8 +81,8 @@ namespace TraceViewer.Core.Search
             byte[] utf8Bytes = Encoding.UTF8.GetBytes(query);
 
             int totalRows = traceData.Trace.Count;
-            bool hasStacks = MemoryHandler.stacks.Count == totalRows;
-            bool hasHeaps = MemoryHandler.heaps.Count == totalRows;
+            bool hasStacks = MemoryHandler.HasMemory(true);
+            bool hasHeaps = MemoryHandler.HasMemory(false);
 
             for (int i = 0; i < totalRows; i++)
             {
@@ -280,16 +280,18 @@ namespace TraceViewer.Core.Search
                     }
 
                     // Search memory delta for current step (values written to Stack/Heap)
-                    if (hasStacks && MemoryHandler.stacks[i].Count > 0)
+                    if (hasStacks)
                     {
-                        var stackDelta = MemoryHandler.stacks[i];
-                        CheckMemoryDelta(stackDelta, "Stack", i, query, asciiBytes, utf8Bytes, hexPattern, hexBytesBE, hexBytesLE, hexSubstring, allowHexSubMatch, numericValue, options, rowMatches);
+                        var stackDelta = MemoryHandler.GetStepDelta(i, true);
+                        if (stackDelta != null && stackDelta.Count > 0)
+                            CheckMemoryDelta(stackDelta, "Stack", i, query, asciiBytes, utf8Bytes, hexPattern, hexBytesBE, hexBytesLE, hexSubstring, allowHexSubMatch, numericValue, options, rowMatches);
                     }
 
-                    if (hasHeaps && MemoryHandler.heaps[i].Count > 0)
+                    if (hasHeaps)
                     {
-                        var heapDelta = MemoryHandler.heaps[i];
-                        CheckMemoryDelta(heapDelta, "Heap", i, query, asciiBytes, utf8Bytes, hexPattern, hexBytesBE, hexBytesLE, hexSubstring, allowHexSubMatch, numericValue, options, rowMatches);
+                        var heapDelta = MemoryHandler.GetStepDelta(i, false);
+                        if (heapDelta != null && heapDelta.Count > 0)
+                            CheckMemoryDelta(heapDelta, "Heap", i, query, asciiBytes, utf8Bytes, hexPattern, hexBytesBE, hexBytesLE, hexSubstring, allowHexSubMatch, numericValue, options, rowMatches);
                     }
                 }
 
