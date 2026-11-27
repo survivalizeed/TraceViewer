@@ -57,13 +57,13 @@ namespace TraceViewer.Core.Analysis
         public static int TargetRowId { get; private set; } = -1;
         public static string TargetDescription { get; private set; } = "";
 
-        private static readonly HashSet<string> _flagModifyingMnemonics = new(StringComparer.OrdinalIgnoreCase)
+        internal static readonly HashSet<string> _flagModifyingMnemonics = new(StringComparer.OrdinalIgnoreCase)
         {
             "cmp", "test", "add", "sub", "adc", "sbb", "neg", "and", "or", "xor",
             "inc", "dec", "shl", "shr", "sar", "rol", "ror", "imul", "mul", "div", "idiv"
         };
 
-        private static readonly HashSet<string> _pureFlagSetters = new(StringComparer.OrdinalIgnoreCase)
+        internal static readonly HashSet<string> _pureFlagSetters = new(StringComparer.OrdinalIgnoreCase)
         {
             "cmp", "test"
         };
@@ -382,7 +382,7 @@ namespace TraceViewer.Core.Analysis
             TargetDescription = "";
         }
 
-        private static bool IsConditional(string mnem)
+        internal static bool IsConditional(string mnem)
         {
             if (mnem.StartsWith('j') && mnem != "jmp") return true;
             if (mnem.StartsWith("cmov")) return true;
@@ -390,7 +390,7 @@ namespace TraceViewer.Core.Analysis
             return false;
         }
 
-        private static bool IsZeroingIdiom(string mnem, string op1, string op2)
+        internal static bool IsZeroingIdiom(string mnem, string op1, string op2)
         {
             if (mnem is "xor" or "sub" or "pxor" or "xorps" or "xorpd")
             {
@@ -399,7 +399,7 @@ namespace TraceViewer.Core.Analysis
             return false;
         }
 
-        private static bool IsFullOverwrite(string reg)
+        internal static bool IsFullOverwrite(string reg)
         {
             if (DeObfus._regToFamilyIndex.TryGetValue(reg.ToLowerInvariant(), out int idx))
             {
@@ -409,10 +409,10 @@ namespace TraceViewer.Core.Analysis
             return false;
         }
 
-        private static bool IsStackPointerFamily(string fam) => fam is "rsp" or "rspx";
-        private static bool IsFramePointerFamily(string fam) => fam is "rbp" or "rbpx";
+        internal static bool IsStackPointerFamily(string fam) => fam is "rsp" or "rspx";
+        internal static bool IsFramePointerFamily(string fam) => fam is "rbp" or "rbpx";
 
-        private static void AddReaderRegisters(
+        internal static void AddReaderRegisters(
             IEnumerable<string> readFrom,
             HashSet<string> liveRegFamilies,
             string op1 = "",
@@ -437,7 +437,7 @@ namespace TraceViewer.Core.Analysis
             }
         }
 
-        private static List<string> GetWrittenRegisters(TraceRow row, DisasmDescriptor descriptor, string mnem, string op1)
+        internal static List<string> GetWrittenRegisters(TraceRow row, DisasmDescriptor descriptor, string mnem, string op1)
         {
             var written = new List<string>(4);
 
@@ -662,7 +662,7 @@ namespace TraceViewer.Core.Analysis
         /// Discovers all memory access ranges (reads and writes) performed by an instruction row,
         /// combining runtime register evaluation, implicit stack operations, and explicit memory accesses.
         /// </summary>
-        private static List<MemAccessDetails> GetMemoryAccesses(
+        internal static List<MemAccessDetails> GetMemoryAccesses(
             TraceRow row, DisasmDescriptor descriptor, string mnem, string op1, string op2, int pointerSize)
         {
             var list = new List<MemAccessDetails>(4);

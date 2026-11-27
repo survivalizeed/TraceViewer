@@ -57,7 +57,7 @@
                                 <MenuItem x:Name="Diff" Header="Diff" Click="Diff_Click"/>
                                 <MenuItem x:Name="RemoveAnalysis" Header="Remove Analysis" Click="RemoveAnalysis_Click"/>
                                 <Separator/>
-                                <MenuItem x:Name="ClearSlice" Header="Clear Backward Slice" Click="ClearSlice_Click"/>
+                                <MenuItem x:Name="ClearSlice" Header="Clear Slice / Taint Filter" Click="ClearSlice_Click"/>
                             </MenuItem>
                             <MenuItem Header="MEMORY">
                                 <MenuItem x:Name="StackAlignmentBase" Header="Stack Alignment Base Address" Click="StackAlignmentBase_Click"/>

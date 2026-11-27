@@ -25,6 +25,19 @@ namespace TraceViewer.Core.Analysis
             if (window.commentKnownObfuscations)
                 CommentKnownObfuscations();
 
+            var advConfig = new AdvancedAnalysisConfig
+            {
+                RuntimeNoOpAndStateCycles = window.runtimeNoOpDetection,
+                DeadMemoryStores = window.deadMemoryStoreDetection,
+                IndirectControlFlow = window.indirectControlFlowResolution,
+                MbaSimplification = window.mbaSimplification,
+                MoveChainAndSpillFolding = window.moveChainAndSpillFolding,
+                LoopCollapsing = window.loopCollapsing,
+                StringAndCryptoDetection = window.stringAndCryptoDetection,
+                AntiDebugAndExternalCalls = window.antiDebugAndExternalCalls
+            };
+            var advSummary = AdvancedAnalysisPasses.RunAll(TraceHandler.Trace, advConfig, AdvancedAnalysisState.ActiveState);
+
             if (window.ActiveTrace != null)
                 window.ActiveTrace.BlocksDirty = true;
             if (window.BlocksView.Visibility == Visibility.Visible)
@@ -40,6 +53,7 @@ namespace TraceViewer.Core.Analysis
 
             if (TraceHandler.Trace is null) return;
 
+            AdvancedAnalysisState.ActiveState.Restore(TraceHandler.Trace);
             ConstantFolder.RemoveFoldedConstants(TraceHandler.Trace);
             DeObfus.deObHiddenRows.Clear();
 

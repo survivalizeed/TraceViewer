@@ -443,6 +443,18 @@ namespace TraceViewer.Tests
                 Console.WriteLine("[VERIFY 5] TraceRenewEngine ASLR shift + shifted IDs + loop disambiguation...");
                 if (!VerifyTraceRenewEngine())
                     failures++;
+
+                Console.WriteLine("[VERIFY 6] AdvancedAnalysisPasses (all 8 passes + Restore)...");
+                if (!VerifyAdvancedAnalysisPasses())
+                    failures++;
+
+                Console.WriteLine("[VERIFY 7] ForwardTaintAnalyzer (reg -> mem -> reg -> branch + kill)...");
+                if (!VerifyForwardTaintAnalyzer())
+                    failures++;
+
+                Console.WriteLine("[VERIFY 8] vmp_trace.trace64 default-analysis audit (CF + Dead Store soundness)...");
+                if (!AuditVmpTraceDefaults())
+                    failures++;
             }
             finally
             {
@@ -607,6 +619,357 @@ namespace TraceViewer.Tests
             }
 
             Console.WriteLine($"  [PASS] {res.FormatSummary().Replace("\r\n", " | ")}");
+            return true;
+        }
+
+        private static byte[][] MakeGprRegs(ulong rax = 0, ulong rcx = 0, ulong rdx = 0, ulong rbx = 0, ulong rsp = 0x7FF00000, ulong rsi = 0, ulong r11 = 0, ulong rflags = 0x202)
+        {
+            var regs = new byte[REGDUMP.X64_REGS.Length][];
+            for (int i = 0; i < regs.Length; i++)
+                regs[i] = new byte[REGDUMP.X64_REGS[i].Size];
+
+            BitConverter.GetBytes(rax).CopyTo(regs[0], 0);
+            BitConverter.GetBytes(rcx).CopyTo(regs[1], 0);
+            BitConverter.GetBytes(rdx).CopyTo(regs[2], 0);
+            BitConverter.GetBytes(rbx).CopyTo(regs[3], 0);
+            BitConverter.GetBytes(rsp).CopyTo(regs[4], 0);
+            BitConverter.GetBytes(rsi).CopyTo(regs[6], 0);
+            BitConverter.GetBytes(r11).CopyTo(regs[11], 0);
+            BitConverter.GetBytes(rflags).CopyTo(regs[17], 0);
+            return regs;
+        }
+
+        private static bool VerifyAdvancedAnalysisPasses()
+        {
+            AdvancedAnalysisState.ClearGlobalDeObHidden();
+            var td = new TraceData { Arch = "x64", IpReg = "rip", PointerSize = 8, Regs = REGDUMP.RegNameToIndex };
+
+            // Rows 0..1: Single-row runtime no-op (add rax, 0x0 with no highlights) + real instruction
+            td.Trace.Add(new TraceRow { Id = 0, Ip = 0x1000, Disasm = "add rax, 0x0", Regs = MakeGprRegs(rax: 5), highlights = Array.Empty<string>() });
+
+            // Rows 1..3: Multi-step state-preserving cycle: push rcx; add rcx, 0x7; pop rcx (rsp=0x7FF00000 -> 0x7FEFFFF8 -> 0x7FF00000)
+            td.Trace.Add(new TraceRow { Id = 1, Ip = 0x1004, Disasm = "push rcx", Regs = MakeGprRegs(rax: 5, rcx: 10, rsp: 0x7FF00000), highlights = ["rsp"], Mem = [new MemoryAccess { Address = 0x7FEFFFF8, Value = 10, size = 8, IsWrite = true }] });
+            td.Trace.Add(new TraceRow { Id = 2, Ip = 0x1005, Disasm = "add rcx, 0x7", Regs = MakeGprRegs(rax: 5, rcx: 10, rsp: 0x7FEFFFF8), highlights = ["rcx", "rflags"] });
+            td.Trace.Add(new TraceRow { Id = 3, Ip = 0x1009, Disasm = "pop rcx", Regs = MakeGprRegs(rax: 5, rcx: 17, rsp: 0x7FEFFFF8), highlights = ["rcx", "rsp"], Mem = [new MemoryAccess { Address = 0x7FEFFFF8, Value = 10, size = 8, IsWrite = false }] });
+            // Row 4: restored state matches row 1! Also starts Dead Memory Store test:
+            td.Trace.Add(new TraceRow { Id = 4, Ip = 0x100A, Disasm = "mov qword ptr [rsp + 0x10], rax", Regs = MakeGprRegs(rax: 5, rcx: 10, rsp: 0x7FF00000), highlights = Array.Empty<string>(), Mem = [new MemoryAccess { Address = 0x7FF00010, Value = 5, size = 8, IsWrite = true }] });
+            td.Trace.Add(new TraceRow { Id = 5, Ip = 0x100F, Disasm = "mov qword ptr [rsp + 0x10], rbx", Regs = MakeGprRegs(rax: 5, rcx: 10, rbx: 9, rsp: 0x7FF00000), highlights = Array.Empty<string>(), Mem = [new MemoryAccess { Address = 0x7FF00010, Value = 9, size = 8, IsWrite = true }] });
+            td.Trace.Add(new TraceRow { Id = 6, Ip = 0x1014, Disasm = "mov rdx, qword ptr [rsp + 0x10]", Regs = MakeGprRegs(rax: 5, rcx: 10, rbx: 9, rsp: 0x7FF00000), highlights = ["rdx"], Mem = [new MemoryAccess { Address = 0x7FF00010, Value = 9, size = 8, IsWrite = false }] });
+
+            // Rows 7..9: Indirect CF (call $+5; pop rbx; jmp rbx)
+            td.Trace.Add(new TraceRow { Id = 7, Ip = 0x1020, Opcodes = "E800000000", Disasm = "call 0x1025", Regs = MakeGprRegs(rsp: 0x7FF00000), highlights = ["rsp"] });
+            td.Trace.Add(new TraceRow { Id = 8, Ip = 0x1025, Opcodes = "5B", Disasm = "pop rbx", Regs = MakeGprRegs(rsp: 0x7FEFFFF8), highlights = ["rbx", "rsp"] });
+            td.Trace.Add(new TraceRow { Id = 9, Ip = 0x1026, Opcodes = "FFE3", Disasm = "jmp rbx", Regs = MakeGprRegs(rbx: 0x1025, rsp: 0x7FF00000), highlights = Array.Empty<string>() });
+
+            // Rows 10..15: MBA (rcx = (rax ^ rbx) + 2*(rax & rbx) == rax + rbx, with rax=11, rbx=22 -> 33)
+            td.Trace.Add(new TraceRow { Id = 10, Ip = 0x2000, Disasm = "mov r10, rax", Regs = MakeGprRegs(rax: 11, rbx: 22), highlights = ["r10"] });
+            td.Trace.Add(new TraceRow { Id = 11, Ip = 0x2003, Disasm = "xor r10, rbx", Regs = MakeGprRegs(rax: 11, rbx: 22), highlights = ["r10", "rflags"] });
+            td.Trace.Add(new TraceRow { Id = 12, Ip = 0x2006, Disasm = "mov r11, rax", Regs = MakeGprRegs(rax: 11, rbx: 22), highlights = ["r11"] });
+            td.Trace.Add(new TraceRow { Id = 13, Ip = 0x2009, Disasm = "and r11, rbx", Regs = MakeGprRegs(rax: 11, rbx: 22), highlights = ["r11", "rflags"] });
+            td.Trace.Add(new TraceRow { Id = 14, Ip = 0x200C, Disasm = "shl r11, 0x1", Regs = MakeGprRegs(rax: 11, rbx: 22), highlights = ["r11", "rflags"] });
+            td.Trace.Add(new TraceRow { Id = 15, Ip = 0x200F, Disasm = "add r10, r11", Regs = MakeGprRegs(rax: 11, rbx: 22), highlights = ["r10", "rflags"] });
+            td.Trace.Add(new TraceRow { Id = 16, Ip = 0x2012, Disasm = "mov rcx, r10", Regs = MakeGprRegs(rax: 11, rbx: 22), highlights = ["rcx"] });
+            // Next row holds concrete r10 = 33 after row 15, rcx = 33 after row 16:
+            // Also start Move-Chain test: mov r8, rdx; mov r9, r8 (r8 dead)
+            td.Trace.Add(new TraceRow { Id = 17, Ip = 0x2015, Disasm = "mov r8, rdx", Regs = MakeGprRegs(rax: 11, rbx: 22, rcx: 33, rdx: 77), highlights = ["r8"] });
+            td.Trace.Add(new TraceRow { Id = 18, Ip = 0x2018, Disasm = "mov r9, r8", Regs = MakeGprRegs(rax: 11, rbx: 22, rcx: 33, rdx: 77), highlights = ["r9"] });
+            td.Trace.Add(new TraceRow { Id = 19, Ip = 0x201B, Disasm = "xor r8, r8", Regs = MakeGprRegs(rax: 11, rbx: 22, rcx: 33, rdx: 77), highlights = ["r8", "rflags"] });
+
+            // Note: in row 16, GetRegisterValue(rows[16], "r10") was called on row 15's nextRow (row 16)! Let's set r10=33 in row 16!
+            BitConverter.GetBytes(33UL).CopyTo(td.Trace[16].Regs[10], 0);
+
+            // Rows 20..34: Loop Collapsing (5 iterations of 3-insn loop ending in conditional branch jnz)
+            for (int iter = 0; iter < 5; iter++)
+            {
+                int idA = td.Trace.Count;
+                td.Trace.Add(new TraceRow { Id = idA, Ip = 0x3000, Disasm = "inc rcx", Regs = MakeGprRegs(rcx: (ulong)iter), highlights = ["rcx", "rflags"] });
+                int idB = td.Trace.Count;
+                td.Trace.Add(new TraceRow { Id = idB, Ip = 0x3003, Disasm = "dec rbx", Regs = MakeGprRegs(rcx: (ulong)iter + 1), highlights = ["rbx", "rflags"] });
+                int idC = td.Trace.Count;
+                td.Trace.Add(new TraceRow { Id = idC, Ip = 0x3006, Disasm = "jnz 0x3000", Regs = MakeGprRegs(rcx: (ulong)iter + 1), highlights = Array.Empty<string>() });
+            }
+
+            // Rows 30..37: String ("TESTDATA") + Crypto (0x6A09E667) + Anti-Debug (rdtsc, gs:[0x60], syscall, external call)
+            // Preserve post-loop rcx = 5 so rows 20..29 are not a state-preserving no-op cycle
+            int s0 = td.Trace.Count;
+            td.Trace.Add(new TraceRow
+            {
+                Id = s0, Ip = 0x4000, Disasm = "mov dword ptr [rsp + 0x20], 0x54534554",
+                Regs = MakeGprRegs(rcx: 5), highlights = Array.Empty<string>(),
+                Mem = [new MemoryAccess { Address = 0x7FF00020, Value = 0x54534554UL, size = 4, IsWrite = true }] // "TEST"
+            });
+            td.Trace.Add(new TraceRow
+            {
+                Id = s0 + 1, Ip = 0x4007, Disasm = "mov dword ptr [rsp + 0x24], 0x41544144",
+                Regs = MakeGprRegs(rcx: 5), highlights = Array.Empty<string>(),
+                Mem = [new MemoryAccess { Address = 0x7FF00024, Value = 0x41544144UL, size = 4, IsWrite = true }] // "DATA"
+            });
+            td.Trace.Add(new TraceRow { Id = s0 + 2, Ip = 0x400E, Disasm = "mov eax, 0x6A09E667", Regs = MakeGprRegs(rcx: 5), highlights = ["rax"] });
+            td.Trace.Add(new TraceRow { Id = s0 + 3, Ip = 0x4013, Disasm = "rdtsc", Regs = MakeGprRegs(rcx: 5), highlights = ["rax", "rdx"] });
+            td.Trace.Add(new TraceRow { Id = s0 + 4, Ip = 0x4015, Disasm = "mov rax, qword ptr gs:[0x60]", Regs = MakeGprRegs(rcx: 5), highlights = ["rax"] });
+            td.Trace.Add(new TraceRow { Id = s0 + 5, Ip = 0x401E, Disasm = "syscall", Regs = MakeGprRegs(rax: 0x18, rcx: 5), highlights = ["rcx"] });
+            td.Trace.Add(new TraceRow { Id = s0 + 6, Ip = 0x4020, Disasm = "call rax", Regs = MakeGprRegs(rcx: 5), highlights = ["rsp"] });
+            td.Trace.Add(new TraceRow { Id = s0 + 7, Ip = 0x7FFA12340000, Disasm = "ret", Regs = MakeGprRegs(rcx: 5), highlights = Array.Empty<string>() });
+
+            var state = new AdvancedAnalysisState();
+            var cfg = new AdvancedAnalysisConfig
+            {
+                RuntimeNoOpAndStateCycles = true,
+                DeadMemoryStores = true,
+                IndirectControlFlow = true,
+                MbaSimplification = true,
+                MoveChainAndSpillFolding = true,
+                LoopCollapsing = true,
+                StringAndCryptoDetection = true,
+                AntiDebugAndExternalCalls = true
+            };
+
+            var summary = AdvancedAnalysisPasses.RunAll(td, cfg, state);
+
+            bool ok = true;
+            if (!state.HiddenRows.Contains(0)) { Console.WriteLine("  [FAIL] Runtime No-Op row 0 not hidden"); ok = false; }
+            if (!state.HiddenRows.Contains(1) || !state.HiddenRows.Contains(2) || !state.HiddenRows.Contains(3))
+            {
+                Console.WriteLine("  [FAIL] Multi-step state cycle (rows 1..3) not hidden"); ok = false;
+            }
+            if (!state.HiddenRows.Contains(4)) { Console.WriteLine("  [FAIL] Dead memory store (row 4) not hidden"); ok = false; }
+            if (!td.Trace[8].comments.Contains("PIC Call-Pop") || !td.Trace[9].comments.Contains("Trampoline"))
+            {
+                Console.WriteLine($"  [FAIL] Indirect CF comments missing: r8='{td.Trace[8].comments}', r9='{td.Trace[9].comments}'"); ok = false;
+            }
+            if (!td.Trace[15].comments.Contains("[MBA:"))
+            {
+                Console.WriteLine($"  [FAIL] MBA simplification comment missing on row 15: '{td.Trace[15].comments}'"); ok = false;
+            }
+            if (!state.HiddenRows.Contains(17) || !td.Trace[18].comments.Contains("Move Chain"))
+            {
+                Console.WriteLine($"  [FAIL] Move-chain folding failed: hidden17={state.HiddenRows.Contains(17)}, r18='{td.Trace[18].comments}'"); ok = false;
+            }
+            // Loop rows 20..34 (15 rows, 5 iters of 3): middle 3 iters = rows 23..31 hidden
+            if (!state.HiddenRows.Contains(23) || !state.HiddenRows.Contains(31) ||
+                state.HiddenRows.Contains(20) || state.HiddenRows.Contains(32) ||
+                !td.Trace[20].comments.Contains("Loop Start: 5x"))
+            {
+                Console.WriteLine($"  [FAIL] Loop collapsing failed: r20='{td.Trace[20].comments}'"); ok = false;
+            }
+            if (!td.Trace[s0].comments.Contains("TESTDATA") || !td.Trace[s0 + 2].comments.Contains("SHA-256 H0"))
+            {
+                Console.WriteLine($"  [FAIL] String/Crypto failed: s0='{td.Trace[s0].comments}', s0+2='{td.Trace[s0 + 2].comments}'"); ok = false;
+            }
+            if (!td.Trace[s0 + 3].comments.Contains("Timing Check") ||
+                !td.Trace[s0 + 4].comments.Contains("PEB Access") ||
+                !td.Trace[s0 + 5].comments.Contains("Syscall: EAX=0x18") ||
+                !td.Trace[s0 + 6].comments.Contains("External Call"))
+            {
+                Console.WriteLine("  [FAIL] Anti-Debug / Syscall / External Call comments missing"); ok = false;
+            }
+
+            // Verify Restore cleans everything up
+            state.Restore(td);
+            if (AdvancedAnalysisState.GlobalDeObHiddenCount != 0 || td.Trace.Any(r => !string.IsNullOrEmpty(r.comments)))
+            {
+                Console.WriteLine("  [FAIL] Restore() left residual hidden rows or comments");
+                ok = false;
+            }
+
+            if (ok)
+            {
+                Console.WriteLine($"  [PASS] All 8 passes + Restore verified (NoOps={summary.RuntimeNoOpsHidden}, Cycles={summary.StateCyclesHidden}, DeadStores={summary.DeadStoresHidden}, CF={summary.IndirectCfResolved}, MBA={summary.MbaExpressionsSimplified}, Move/Spill={summary.MoveSpillsFolded}, Loops={summary.LoopsCollapsed}, Str/Crypto={summary.StringsAndCryptoAnnotated}, AntiDbg/Ext={summary.AntiDebugAndCallsAnnotated}).");
+            }
+
+            if (!VerifyFalsePositiveRegressions())
+                ok = false;
+
+            return ok;
+        }
+
+        private static bool VerifyFalsePositiveRegressions()
+        {
+            AdvancedAnalysisState.ClearGlobalDeObHidden();
+            var td = new TraceData { Arch = "x64", IpReg = "rip", PointerSize = 8, Regs = REGDUMP.RegNameToIndex };
+
+            // 1. Indirect jmp r11 at head of GPR-restoring window MUST NEVER be hidden
+            td.Trace.Add(new TraceRow { Id = 0, Ip = 0x5000, Disasm = "jmp r11", Regs = MakeGprRegs(rax: 10, r11: 0x5100, rsp: 0x7FF00000), highlights = ["rip"] });
+            td.Trace.Add(new TraceRow { Id = 1, Ip = 0x5100, Disasm = "nop", Regs = MakeGprRegs(rax: 10, r11: 0x5100, rsp: 0x7FF00000), highlights = Array.Empty<string>() });
+            td.Trace.Add(new TraceRow { Id = 2, Ip = 0x5101, Disasm = "add rbx, 0x1", Regs = MakeGprRegs(rax: 10, rbx: 0, r11: 0x5100, rsp: 0x7FF00000), highlights = ["rbx", "rflags"] });
+
+            // 2. Global memory write below rspStart inside GPR-restoring window MUST NEVER be hidden
+            td.Trace.Add(new TraceRow { Id = 3, Ip = 0x5200, Disasm = "add rax, 0x1", Regs = MakeGprRegs(rax: 10, rbx: 1, rsp: 0x7FF00000), highlights = ["rax", "rflags"] });
+            td.Trace.Add(new TraceRow { Id = 4, Ip = 0x5204, Disasm = "mov qword ptr [0x140005000], rax", Regs = MakeGprRegs(rax: 11, rbx: 1, rsp: 0x7FF00000), highlights = Array.Empty<string>(), Mem = [new MemoryAccess { Address = 0x140005000, Value = 11, size = 8, IsWrite = true }] });
+            td.Trace.Add(new TraceRow { Id = 5, Ip = 0x520B, Disasm = "sub rax, 0x1", Regs = MakeGprRegs(rax: 11, rbx: 1, rsp: 0x7FF00000), highlights = ["rax", "rflags"] });
+            td.Trace.Add(new TraceRow { Id = 6, Ip = 0x520F, Disasm = "mov rcx, rcx", Regs = MakeGprRegs(rax: 10, rbx: 1, rsp: 0x7FF00000), highlights = Array.Empty<string>() });
+
+            // 3. Stack write followed by add rsp, 0x20 (NO subsequent overwrite) MUST NOT be marked [Dead Store]
+            td.Trace.Add(new TraceRow { Id = 7, Ip = 0x5300, Disasm = "mov qword ptr [rsp + 0x8], rdx", Regs = MakeGprRegs(rax: 10, rbx: 1, rdx: 99, rsp: 0x7FEFFFE0), highlights = Array.Empty<string>(), Mem = [new MemoryAccess { Address = 0x7FEFFFE8, Value = 99, size = 8, IsWrite = true }] });
+            td.Trace.Add(new TraceRow { Id = 8, Ip = 0x5305, Disasm = "add rsp, 0x20", Regs = MakeGprRegs(rax: 10, rbx: 1, rdx: 99, rsp: 0x7FEFFFE0), highlights = ["rsp", "rflags"] });
+
+            // 4. push rcx; mov rax, qword ptr [rsp]; pop rcx MUST NOT be folded because [rsp] is read in between
+            td.Trace.Add(new TraceRow { Id = 9, Ip = 0x5400, Disasm = "push rcx", Regs = MakeGprRegs(rcx: 42, rsp: 0x7FF00000), highlights = ["rsp"], Mem = [new MemoryAccess { Address = 0x7FEFFFF8, Value = 42, size = 8, IsWrite = true }] });
+            td.Trace.Add(new TraceRow { Id = 10, Ip = 0x5401, Disasm = "mov rax, qword ptr [rsp]", Regs = MakeGprRegs(rcx: 42, rsp: 0x7FEFFFF8), highlights = ["rax"], Mem = [new MemoryAccess { Address = 0x7FEFFFF8, Value = 42, size = 8, IsWrite = false }] });
+            td.Trace.Add(new TraceRow { Id = 11, Ip = 0x5405, Disasm = "pop rcx", Regs = MakeGprRegs(rax: 42, rcx: 42, rsp: 0x7FEFFFF8), highlights = ["rcx", "rsp"], Mem = [new MemoryAccess { Address = 0x7FEFFFF8, Value = 42, size = 8, IsWrite = false }] });
+            td.Trace.Add(new TraceRow { Id = 12, Ip = 0x5406, Disasm = "nop", Regs = MakeGprRegs(rax: 42, rcx: 42, rsp: 0x7FF00000), highlights = Array.Empty<string>() });
+
+            // 5. 5x repeating VM dispatcher ending in indirect jmp r11 MUST NOT collapse even with LoopCollapsing=true
+            for (int iter = 0; iter < 5; iter++)
+            {
+                int id0 = td.Trace.Count;
+                td.Trace.Add(new TraceRow { Id = id0, Ip = 0x6000, Disasm = "mov rax, qword ptr [rsi]", Regs = MakeGprRegs(rax: (ulong)iter, r11: 0x6100, rsp: 0x7FF00000), highlights = ["rax"], Mem = [new MemoryAccess { Address = 0x100000 + (ulong)iter * 8, Value = 1, size = 8, IsWrite = false }] });
+                int id1 = td.Trace.Count;
+                td.Trace.Add(new TraceRow { Id = id1, Ip = 0x6003, Disasm = "add rsi, 0x8", Regs = MakeGprRegs(rax: (ulong)iter + 1, rsi: (ulong)iter * 8, r11: 0x6100, rsp: 0x7FF00000), highlights = ["rsi", "rflags"] });
+                int id2 = td.Trace.Count;
+                td.Trace.Add(new TraceRow { Id = id2, Ip = 0x6007, Disasm = "jmp r11", Regs = MakeGprRegs(rax: (ulong)iter + 1, rsi: (ulong)(iter + 1) * 8, r11: 0x6100, rsp: 0x7FF00000), highlights = Array.Empty<string>() });
+            }
+
+            var state = new AdvancedAnalysisState();
+            var cfg = new AdvancedAnalysisConfig
+            {
+                RuntimeNoOpAndStateCycles = true,
+                DeadMemoryStores = true,
+                IndirectControlFlow = true,
+                MbaSimplification = true,
+                MoveChainAndSpillFolding = true,
+                LoopCollapsing = true,
+                StringAndCryptoDetection = true,
+                AntiDebugAndExternalCalls = true
+            };
+
+            var summary = AdvancedAnalysisPasses.RunAll(td, cfg, state);
+            bool ok = true;
+
+            if (state.HiddenRows.Contains(0)) { Console.WriteLine("  [FAIL] Regression 1: jmp r11 was falsely hidden!"); ok = false; }
+            if (state.HiddenRows.Contains(4) || state.HiddenRows.Contains(3) || state.HiddenRows.Contains(5)) { Console.WriteLine("  [FAIL] Regression 2: global memory write window was falsely hidden!"); ok = false; }
+            if (state.HiddenRows.Contains(7)) { Console.WriteLine("  [FAIL] Regression 3: stack store before add rsp was falsely marked dead!"); ok = false; }
+            if (state.HiddenRows.Contains(9) || state.HiddenRows.Contains(11)) { Console.WriteLine("  [FAIL] Regression 4: push/pop with intermediate [rsp] read was falsely folded!"); ok = false; }
+            if (summary.LoopsCollapsed != 0 || state.HiddenRows.Contains(16) || state.HiddenRows.Contains(18)) { Console.WriteLine($"  [FAIL] Regression 5: VM handler ending in jmp r11 was collapsed (LoopsCollapsed={summary.LoopsCollapsed})!"); ok = false; }
+
+            state.Restore(td);
+            if (ok)
+                Console.WriteLine("  [PASS] All 5 false-positive regression checks passed.");
+            return ok;
+        }
+
+        private static bool AuditVmpTraceDefaults()
+        {
+            const string vmpPath = @"F:\Tools\Reversing\x64dbg\release\x64\db\vmp_trace.trace64";
+            if (!File.Exists(vmpPath))
+            {
+                Console.WriteLine($"  [SKIP] vmp_trace.trace64 not found at '{vmpPath}'.");
+                return true;
+            }
+
+            AdvancedAnalysisState.ClearGlobalDeObHidden();
+            var sw = Stopwatch.StartNew();
+            var td = TraceLoader.OpenX64dbgTrace(vmpPath);
+            var rows = td.Trace;
+
+            var state = new AdvancedAnalysisState();
+            var cfg = new AdvancedAnalysisConfig
+            {
+                RuntimeNoOpAndStateCycles = true,
+                DeadMemoryStores = true,
+                IndirectControlFlow = true,
+                MbaSimplification = true,
+                MoveChainAndSpillFolding = true,
+                LoopCollapsing = false, // Matches updated default Attributes.loopCollapsing = false
+                StringAndCryptoDetection = true,
+                AntiDebugAndExternalCalls = true
+            };
+
+            var summary = AdvancedAnalysisPasses.RunAll(td, cfg, state);
+            sw.Stop();
+
+            int hiddenCf = 0;
+            int hiddenJmpReg = 0;
+            int hiddenMemRows = 0;
+            int unverifiedDeadStores = 0;
+
+            for (int i = 0; i < rows.Count; i++)
+            {
+                if (!state.HiddenRows.Contains(rows[i].Id))
+                    continue;
+
+                string dis = rows[i].Disasm ?? "";
+                int sp = dis.IndexOf(' ');
+                string mnem = (sp < 0 ? dis : dis[..sp]).ToLowerInvariant();
+                if (mnem == "jmp" || mnem.StartsWith("j") || mnem == "call" || mnem is "ret" or "retn" or "retf" or "syscall" or "sysenter" or "int" or "int3" || mnem.StartsWith("loop"))
+                {
+                    hiddenCf++;
+                    if (mnem == "jmp") hiddenJmpReg++;
+                    if (hiddenCf <= 5)
+                        Console.WriteLine($"  [FAIL] Hidden CF row {rows[i].Id} @ 0x{rows[i].Ip:X}: {dis}");
+                }
+
+                if (rows[i].Mem.Count > 0)
+                    hiddenMemRows++;
+
+                if ((rows[i].comments ?? "").Contains("[Dead Store]"))
+                {
+                    var writeMem = rows[i].Mem.FirstOrDefault(m => m.IsWrite);
+                    bool foundSameAddrOverwrite = false;
+                    if (writeMem != null)
+                    {
+                        for (int k = i + 1; k < rows.Count; k++)
+                        {
+                            var rk = rows[k];
+                            string dk = rk.Disasm ?? "";
+                            int sk = dk.IndexOf(' ');
+                            string mk = (sk < 0 ? dk : dk[..sk]).ToLowerInvariant();
+                            if (mk is "call" or "ret" or "retn" or "retf" or "syscall" or "sysenter" or "int" or "int3" or "leave")
+                                break;
+                            if (rk.Mem.Any(m => !m.IsWrite && m.Address == writeMem.Address))
+                                break;
+                            if (rk.Mem.Any(m => m.IsWrite && m.Address == writeMem.Address))
+                            {
+                                foundSameAddrOverwrite = true;
+                                break;
+                            }
+                        }
+                    }
+                    if (!foundSameAddrOverwrite)
+                    {
+                        unverifiedDeadStores++;
+                        if (unverifiedDeadStores <= 5)
+                            Console.WriteLine($"  [FAIL] Unverified [Dead Store] row {rows[i].Id}: {dis}");
+                    }
+                }
+            }
+
+            state.Restore(td);
+
+            Console.WriteLine($"  vmp_trace audit ({rows.Count:N0} rows, {sw.ElapsedMilliseconds} ms): HiddenTotal={summary.RuntimeNoOpsHidden + summary.StateCyclesHidden + summary.DeadStoresHidden + summary.MoveSpillsFolded + summary.LoopRowsHidden} (NoOp={summary.RuntimeNoOpsHidden}, Cycles={summary.StateCyclesHidden}, DeadStores={summary.DeadStoresHidden}, Move/Spill={summary.MoveSpillsFolded}, LoopRows={summary.LoopRowsHidden}), HiddenCF={hiddenCf} (jmp={hiddenJmpReg}), HiddenMemRows={hiddenMemRows}, UnverifiedDeadStores={unverifiedDeadStores}");
+            return hiddenCf == 0 && unverifiedDeadStores == 0;
+        }
+
+        private static bool VerifyForwardTaintAnalyzer()
+        {
+            var td = new TraceData { Arch = "x64", IpReg = "rip", PointerSize = 8, Regs = REGDUMP.RegNameToIndex };
+            td.Trace.Add(new TraceRow { Id = 0, Ip = 0x1000, Disasm = "mov rax, 0x42", Regs = MakeGprRegs(), highlights = ["rax"] });
+            td.Trace.Add(new TraceRow { Id = 1, Ip = 0x1005, Disasm = "mov rcx, 0x99", Regs = MakeGprRegs(rax: 0x42), highlights = ["rcx"] }); // unrelated
+            td.Trace.Add(new TraceRow { Id = 2, Ip = 0x100A, Disasm = "add rbx, rax", Regs = MakeGprRegs(rax: 0x42, rcx: 0x99, rbx: 1), highlights = ["rbx", "rflags"] }); // tainted via rax -> taints rbx & flags
+            td.Trace.Add(new TraceRow { Id = 3, Ip = 0x100D, Disasm = "mov qword ptr [rsp + 0x10], rbx", Regs = MakeGprRegs(rax: 0x42, rbx: 0x43), Mem = [new MemoryAccess { Address = 0x7FF00010, Value = 0x43, size = 8, IsWrite = true }] }); // tainted via rbx -> taints mem
+            td.Trace.Add(new TraceRow { Id = 4, Ip = 0x1012, Disasm = "mov rax, 0x0", Regs = MakeGprRegs(), highlights = ["rax"] }); // kills rax taint
+            td.Trace.Add(new TraceRow { Id = 5, Ip = 0x1017, Disasm = "mov rdx, qword ptr [rsp + 0x10]", Regs = MakeGprRegs(), highlights = ["rdx"], Mem = [new MemoryAccess { Address = 0x7FF00010, Value = 0x43, size = 8, IsWrite = false }] }); // tainted via mem -> taints rdx
+            td.Trace.Add(new TraceRow { Id = 6, Ip = 0x101C, Disasm = "cmp rdx, 0x43", Regs = MakeGprRegs(rdx: 0x43), highlights = ["rflags"] }); // tainted via rdx -> taints flags
+            td.Trace.Add(new TraceRow { Id = 7, Ip = 0x1020, Disasm = "je 0x1030", Regs = MakeGprRegs(rdx: 0x43) }); // tainted via flags
+            td.Trace.Add(new TraceRow { Id = 8, Ip = 0x1030, Disasm = "mov rcx, 0x1", Regs = MakeGprRegs(), highlights = ["rcx"] }); // unrelated
+
+            var res = ForwardTaintAnalyzer.RunTaint(td, 0);
+            var expected = new[] { 0, 2, 3, 5, 6, 7 };
+            bool ok = res.Success &&
+                      expected.All(id => ForwardTaintAnalyzer.IncludedRows.Contains(id)) &&
+                      !ForwardTaintAnalyzer.IncludedRows.Contains(1) &&
+                      !ForwardTaintAnalyzer.IncludedRows.Contains(4) &&
+                      !ForwardTaintAnalyzer.IncludedRows.Contains(8);
+
+            ForwardTaintAnalyzer.ClearTaint();
+
+            if (!ok)
+            {
+                Console.WriteLine($"  [FAIL] ForwardTaintAnalyzer mismatch: got [{string.Join(",", ForwardTaintAnalyzer.IncludedRows.OrderBy(x => x))}]");
+                return false;
+            }
+
+            Console.WriteLine($"  [PASS] ForwardTaintAnalyzer verified (tainted {res.TaintedCount} rows: 0,2,3,5,6,7).");
             return true;
         }
     }

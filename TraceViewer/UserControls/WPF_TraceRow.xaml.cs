@@ -120,6 +120,31 @@ namespace TraceViewer
                     disasm_border.ClearValue(Border.BorderThicknessProperty);
                 }
             }
+            else if (ForwardTaintAnalyzer.IsActive)
+            {
+                if (ForwardTaintAnalyzer.IncludedRows.Contains(traceRow.Id))
+                {
+                    parent_panel.Opacity = 1.0;
+                    hidden = false;
+                    if (traceRow.Id == ForwardTaintAnalyzer.SourceRowId)
+                    {
+                        disasm_border.BorderBrush = Brushes.Orange;
+                        disasm_border.BorderThickness = new Thickness(1.5);
+                    }
+                    else
+                    {
+                        disasm_border.ClearValue(Border.BorderBrushProperty);
+                        disasm_border.ClearValue(Border.BorderThicknessProperty);
+                    }
+                }
+                else
+                {
+                    parent_panel.Opacity = hiddenOpacity;
+                    hidden = true;
+                    disasm_border.ClearValue(Border.BorderBrushProperty);
+                    disasm_border.ClearValue(Border.BorderThicknessProperty);
+                }
+            }
             else
             {
                 disasm_border.ClearValue(Border.BorderBrushProperty);
@@ -978,6 +1003,7 @@ namespace TraceViewer
                 var renameItem = cm.Items.OfType<MenuItem>().FirstOrDefault(x => x.Name == "RenameBlockMenuItem");
                 var bookmarkItem = cm.Items.OfType<MenuItem>().FirstOrDefault(x => x.Name == "AddOrRemoveBookmark");
                 var sliceItem = cm.Items.OfType<MenuItem>().FirstOrDefault(x => x.Name == "BackwardSlice");
+                var taintItem = cm.Items.OfType<MenuItem>().FirstOrDefault(x => x.Name == "ForwardTaint");
                 var clearSliceItem = cm.Items.OfType<MenuItem>().FirstOrDefault(x => x.Name == "ClearSliceFilter");
                 var devirtItem = cm.Items.OfType<MenuItem>().FirstOrDefault(x => x.Name == "DevirtualizeFunction");
 
@@ -999,12 +1025,22 @@ namespace TraceViewer
                     sliceItem.Header = $"Backward Slice from #{traceRow.Id}";
                     sliceItem.InputGestureText = "Ctrl+S";
                 }
+                if (taintItem != null)
+                {
+                    taintItem.Header = $"Forward Taint from #{traceRow.Id}";
+                    taintItem.InputGestureText = "Ctrl+T";
+                }
                 if (clearSliceItem != null)
                 {
-                    clearSliceItem.Visibility = BackwardSlicer.IsActive ? Visibility.Visible : Visibility.Collapsed;
+                    bool filterActive = BackwardSlicer.IsActive || ForwardTaintAnalyzer.IsActive;
+                    clearSliceItem.Visibility = filterActive ? Visibility.Visible : Visibility.Collapsed;
                     if (BackwardSlicer.IsActive)
                     {
                         clearSliceItem.Header = $"Clear Slice Filter ({BackwardSlicer.IncludedRows.Count} rows active)";
+                    }
+                    else if (ForwardTaintAnalyzer.IsActive)
+                    {
+                        clearSliceItem.Header = $"Clear Taint Filter ({ForwardTaintAnalyzer.IncludedRows.Count} rows active)";
                     }
                 }
                 if (devirtItem != null)
@@ -1027,7 +1063,20 @@ namespace TraceViewer
         {
             if (traceRow == null || TraceHandler.Trace == null) return;
 
+            ForwardTaintAnalyzer.ClearTaint();
             var result = BackwardSlicer.RunSlice(TraceHandler.Trace, traceRow.Id);
+            if (result.Success)
+            {
+                window.RefreshView();
+            }
+        }
+
+        private void ForwardTaint_Click(object sender, RoutedEventArgs e)
+        {
+            if (traceRow == null || TraceHandler.Trace == null) return;
+
+            BackwardSlicer.ClearSlice();
+            var result = ForwardTaintAnalyzer.RunTaint(TraceHandler.Trace, traceRow.Id);
             if (result.Success)
             {
                 window.RefreshView();
@@ -1037,6 +1086,7 @@ namespace TraceViewer
         private void ClearSliceFilter_Click(object sender, RoutedEventArgs e)
         {
             BackwardSlicer.ClearSlice();
+            ForwardTaintAnalyzer.ClearTaint();
             window.RefreshView();
         }
 

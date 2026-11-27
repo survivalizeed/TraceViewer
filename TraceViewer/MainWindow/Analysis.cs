@@ -23,12 +23,22 @@ namespace TraceViewer
 
         private void AnalyzerSettings_Click(object sender, RoutedEventArgs e)
         {
-            List<(string, Option)> options = new List<(string, Option)>();
-            options.Add(("Hide Useless Assignments", uselessAssignmentsAnalysis));
-            options.Add(("Constant Folding", constantFolding));
-            options.Add(("Comment Known Obfuscations", commentKnownObfuscations));
-            options.Add(("Block Slicing", blockSlicing));
-            OptionsDialog dialog = new OptionsDialog("Analyzer Settings", options, 680, 170);
+            List<(string, Option)> options =
+            [
+                ("Hide Useless Assignments", uselessAssignmentsAnalysis),
+                ("Constant Folding", constantFolding),
+                ("Comment Known Obfuscations", commentKnownObfuscations),
+                ("Block Slicing", blockSlicing),
+                ("Runtime No-Op & State Cycles", runtimeNoOpDetection),
+                ("Dead Memory Stores", deadMemoryStoreDetection),
+                ("Indirect Control Flow", indirectControlFlowResolution),
+                ("MBA Simplification", mbaSimplification),
+                ("Move-Chain & Spill Folding", moveChainAndSpillFolding),
+                ("Loop Collapsing", loopCollapsing),
+                ("Strings & Crypto Constants", stringAndCryptoDetection),
+                ("Anti-Debug / Syscalls / Ext Calls", antiDebugAndExternalCalls)
+            ];
+            OptionsDialog dialog = new OptionsDialog("Analyzer Settings", options, 780, 360);
             dialog.ShowDialog();
         }
 
@@ -81,6 +91,7 @@ namespace TraceViewer
         private void ClearSlice_Click(object sender, RoutedEventArgs e)
         {
             BackwardSlicer.ClearSlice();
+            ForwardTaintAnalyzer.ClearTaint();
             RefreshView();
         }
 

@@ -71,6 +71,7 @@ namespace TraceViewer.Core
         public HashSet<int> FoldedHiddenRows { get; set; } = [];
         public Dictionary<int, string> FoldedAddedComments { get; set; } = [];
         public List<int> AnalyzerBlockIds { get; set; } = [];
+        public AdvancedAnalysisState AnalysisState { get; set; } = new();
 
         public List<int> Bookmarks { get; set; } = [];
         public HashSet<int> BookmarkSet { get; set; } = [];

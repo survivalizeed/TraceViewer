@@ -5,22 +5,20 @@
         xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"
         xmlns:local="clr-namespace:TraceViewer.UserWindows"
         mc:Ignorable="d"
-        Title="Options" Height="300" Width="Auto"
+        Title="Options" Height="360" Width="760"
         WindowStyle="None"
         BorderBrush="White"
         BorderThickness="0.5"
         ResizeMode="NoResize"
         Background="#0D0D0D"
-        Topmost="True">
-    <Grid Margin="10">
+        Topmost="True"
+        PreviewKeyDown="Window_PreviewKeyDown">
+    <Grid Margin="14,10,14,12">
         <Grid.RowDefinitions>
             <RowDefinition Height="Auto"/>
             <RowDefinition Height="*"/>
             <RowDefinition Height="Auto"/>
         </Grid.RowDefinitions>
-        <Grid.ColumnDefinitions>
-            <ColumnDefinition Width="*"/>
-        </Grid.ColumnDefinitions>
 
         <Label Style="{StaticResource InstructionsViewTitles}" HorizontalContentAlignment="Center" Padding="2,5,2,10" BorderThickness="0" Grid.Row="0">
             <Label.Content>
@@ -31,35 +29,12 @@
             </Label.Effect>
         </Label>
 
-        <Grid HorizontalAlignment="Center" Grid.Row="1" Margin="0,0,0,0">
-            <Grid x:Name="OptionsGrid">
-                <Grid.ColumnDefinitions>
-                    <ColumnDefinition Width="*"/>
-                    <ColumnDefinition Width="*"/>
-                </Grid.ColumnDefinitions>
-                <Grid.RowDefinitions>
-                    <RowDefinition Height="Auto"/>
-                    <RowDefinition Height="Auto"/>
-                    <RowDefinition Height="Auto"/>
-                    <RowDefinition Height="Auto"/>
-                </Grid.RowDefinitions>
-
-                <CheckBox x:Name="Option0" Content="PLACEHOLDER" Grid.Row="0" Grid.Column="0" />
-                <CheckBox x:Name="Option1" Content="PLACEHOLDER" Grid.Row="0" Grid.Column="1" />
-                                                    
-                <CheckBox x:Name="Option2" Content="PLACEHOLDER" Grid.Row="1" Grid.Column="0" />
-                <CheckBox x:Name="Option3" Content="PLACEHOLDER" Grid.Row="1" Grid.Column="1" />
-                                                    
-                <CheckBox x:Name="Option4" Content="PLACEHOLDER" Grid.Row="2" Grid.Column="0" />
-                <CheckBox x:Name="Option5" Content="PLACEHOLDER" Grid.Row="2" Grid.Column="1" />
-                                                    
-                <CheckBox x:Name="Option6" Content="PLACEHOLDER" Grid.Row="3" Grid.Column="0" />
-                <CheckBox x:Name="Option7" Content="PLACEHOLDER" Grid.Row="3" Grid.Column="1" />
-            </Grid>
-        </Grid>
+        <ScrollViewer Grid.Row="1" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled" Margin="0,4,0,4">
+            <UniformGrid x:Name="OptionsGrid" Columns="2" HorizontalAlignment="Stretch" VerticalAlignment="Top"/>
+        </ScrollViewer>
 
         <StackPanel Grid.Row="2" Orientation="Horizontal" HorizontalAlignment="Right" Margin="0,10,0,0">
-            <Label Style="{StaticResource LabelButton}" Padding="10,5,10,5" Content="OK" MouseDown="Ok_MouseDown">
+            <Label Style="{StaticResource LabelButton}" Padding="14,5,14,5" Content="OK" MouseDown="Ok_MouseDown">
                 <Label.Effect>
                     <DropShadowEffect Color="White" ShadowDepth="0" BlurRadius="15" Opacity="0.8"/>
                 </Label.Effect>

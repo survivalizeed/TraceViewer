@@ -65,10 +65,33 @@ namespace TraceViewer
                 e.Handled = true;
             }
 
-            // Handle Escape shortcut to clear active backward slice filter
-            if (e.Key == Key.Escape && BackwardSlicer.IsActive)
+            // Handle Ctrl+S shortcut for "Backward Slice" on hovered row
+            if (ctrl && e.Key == Key.S && DisassemblerView.Visibility == Visibility.Visible &&
+                TraceHandler.Trace != null && CurrentHoveredRow?.CurrentTraceRow != null)
+            {
+                ForwardTaintAnalyzer.ClearTaint();
+                var res = BackwardSlicer.RunSlice(TraceHandler.Trace, CurrentHoveredRow.CurrentTraceRow.Id);
+                if (res.Success) RefreshView();
+                e.Handled = true;
+                return;
+            }
+
+            // Handle Ctrl+T shortcut for "Forward Taint" on hovered row
+            if (ctrl && e.Key == Key.T && DisassemblerView.Visibility == Visibility.Visible &&
+                TraceHandler.Trace != null && CurrentHoveredRow?.CurrentTraceRow != null)
             {
                 BackwardSlicer.ClearSlice();
+                var res = ForwardTaintAnalyzer.RunTaint(TraceHandler.Trace, CurrentHoveredRow.CurrentTraceRow.Id);
+                if (res.Success) RefreshView();
+                e.Handled = true;
+                return;
+            }
+
+            // Handle Escape shortcut to clear active backward slice / forward taint filter
+            if (e.Key == Key.Escape && (BackwardSlicer.IsActive || ForwardTaintAnalyzer.IsActive))
+            {
+                BackwardSlicer.ClearSlice();
+                ForwardTaintAnalyzer.ClearTaint();
                 RefreshView();
                 e.Handled = true;
             }

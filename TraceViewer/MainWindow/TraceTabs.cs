@@ -41,6 +41,7 @@ namespace TraceViewer
             ActiveTrace.FoldedHiddenRows = new HashSet<int>(ConstantFolder.FoldedHiddenRows);
             ActiveTrace.FoldedAddedComments = new Dictionary<int, string>(ConstantFolder.AddedComments);
             ActiveTrace.AnalyzerBlockIds = new List<int>(Analyzer.BlockIDs);
+            ActiveTrace.AnalysisState = AdvancedAnalysisState.ActiveState;
 
             ActiveTrace.StackAlignmentBase = WPF_TraceRow.stack_alignment_base;
             ActiveTrace.StackAlignment = WPF_TraceRow.stack_alignment;
@@ -97,6 +98,9 @@ namespace TraceViewer
                 ConstantFolder.FoldedHiddenRows.Clear();
                 ConstantFolder.AddedComments.Clear();
                 Analyzer.BlockIDs.Clear();
+                AdvancedAnalysisState.ActiveState = new AdvancedAnalysisState();
+                BackwardSlicer.ClearSlice();
+                ForwardTaintAnalyzer.ClearTaint();
                 MemoryHandler.Clear();
                 GraphHandler.Clear();
                 GraphViewClear();
@@ -135,6 +139,9 @@ namespace TraceViewer
             ConstantFolder.FoldedHiddenRows = new HashSet<int>(target.FoldedHiddenRows);
             ConstantFolder.AddedComments = new Dictionary<int, string>(target.FoldedAddedComments);
             Analyzer.BlockIDs = new List<int>(target.AnalyzerBlockIds);
+            AdvancedAnalysisState.ActiveState = target.AnalysisState;
+            BackwardSlicer.ClearSlice();
+            ForwardTaintAnalyzer.ClearTaint();
 
             WPF_TraceRow.stack_alignment_base = target.StackAlignmentBase;
             WPF_TraceRow.stack_alignment = target.StackAlignment > 0 ? target.StackAlignment : 8;

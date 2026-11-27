@@ -100,6 +100,14 @@ namespace TraceViewer
         public Option commentKnownObfuscations = true;
         public Option blockSlicing = true;
         public Option constantFolding = true;
+        public Option runtimeNoOpDetection = true;
+        public Option deadMemoryStoreDetection = true;
+        public Option indirectControlFlowResolution = true;
+        public Option mbaSimplification = true;
+        public Option moveChainAndSpillFolding = true;
+        public Option loopCollapsing = false;
+        public Option stringAndCryptoDetection = true;
+        public Option antiDebugAndExternalCalls = true;
 
         // EditorSettings
         public Option addressBasedCommenting = false;

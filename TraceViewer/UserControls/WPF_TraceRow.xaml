@@ -18,7 +18,8 @@
             <MenuItem Name="RenameBlockMenuItem" Header="Rename Block..." Click="RenameBlock_Click" Visibility="Collapsed"/>
             <MenuItem Name="AddOrRemoveBookmark" Header="Add/Remove Bookmark" Click="AddOrRemoveBookmark_Click"/>
             <MenuItem Name="BackwardSlice" Header="Backward Slice (Isolate Dependencies)" Click="BackwardSlice_Click"/>
-            <MenuItem Name="ClearSliceFilter" Header="Clear Slice Filter" Click="ClearSliceFilter_Click" Visibility="Collapsed"/>
+            <MenuItem Name="ForwardTaint" Header="Forward Taint (Track Data Flow)" Click="ForwardTaint_Click"/>
+            <MenuItem Name="ClearSliceFilter" Header="Clear Slice / Taint Filter" Click="ClearSliceFilter_Click" Visibility="Collapsed"/>
             <MenuItem Name="DevirtualizeFunction" Header="Devirtualize Function..." Click="DevirtualizeFunction_Click"/>
         </ContextMenu>
     </UserControl.Resources>
