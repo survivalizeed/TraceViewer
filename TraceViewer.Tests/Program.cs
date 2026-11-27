@@ -1,15 +1,20 @@
 using System;
+using System.Buffers.Binary;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
 using System.IO.Compression;
+using System.IO.Pipes;
 using System.Linq;
 using System.Text;
 using System.Text.Json;
+using System.Threading;
+using System.Threading.Tasks;
 using TraceViewer.Core;
 using TraceViewer.Core.Analysis;
 using TraceViewer.Core.Analysis.Devirtualizer;
 using TraceViewer.Core.Analysis.Devirtualizer.Static;
+using TraceViewer.Core.Bridge;
 
 namespace TraceViewer.Tests
 {
@@ -454,6 +459,10 @@ namespace TraceViewer.Tests
 
                 Console.WriteLine("[VERIFY 8] vmp_trace.trace64 default-analysis audit (CF + Dead Store soundness)...");
                 if (!AuditVmpTraceDefaults())
+                    failures++;
+
+                Console.WriteLine("[VERIFY 9] X64DbgBridge E2E Named Pipe + LiveTraceSession + TraceWriter + v3 .tvproj...");
+                if (!VerifyX64DbgBridgeE2EAndExport(tmpDir))
                     failures++;
             }
             finally
@@ -970,6 +979,301 @@ namespace TraceViewer.Tests
             }
 
             Console.WriteLine($"  [PASS] ForwardTaintAnalyzer verified (tainted {res.TaintedCount} rows: 0,2,3,5,6,7).");
+            return true;
+        }
+
+        private static bool VerifyX64DbgBridgeE2EAndExport(string tmpDir)
+        {
+            string testPipe = $"TraceViewerBridge_Test_{Guid.NewGuid():N}";
+            using var server = new X64DbgBridgeServer(testPipe);
+
+            LiveTraceSession? session = null;
+            var connectedTcs = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var endedTcs = new TaskCompletionSource<TraceEndInfo>(TaskCreationOptions.RunContinuationsAsynchronously);
+            HelloInfo? gotHello = null;
+
+            server.ConnectionChanged += c => { if (c) connectedTcs.TrySetResult(true); };
+            server.HelloReceived += h => gotHello = h;
+            server.TraceStarted += st => session = LiveTraceSession.Create(st);
+            server.TraceBatchReceived += (sid, batch) =>
+            {
+                if (session != null && session.SessionId == sid)
+                    session.IngestBatch(batch);
+            };
+            server.TraceAnnotationReceived += ann =>
+            {
+                if (session != null && session.SessionId == ann.SessionId)
+                    session.ApplyAnnotation(ann);
+            };
+            server.TraceEnded += end =>
+            {
+                if (session != null && session.SessionId == end.SessionId)
+                {
+                    session.FinalizeSession(end);
+                    endedTcs.TrySetResult(end);
+                }
+            };
+
+            server.Start();
+
+            using var client = new NamedPipeClientStream(".", testPipe, PipeDirection.InOut, PipeOptions.Asynchronous);
+            client.Connect(5000);
+            if (!connectedTcs.Task.Wait(3000))
+            {
+                Console.WriteLine("  [FAIL] Server did not report pipe connection");
+                return false;
+            }
+
+            // 1. Send Hello
+            byte[] BuildHelloPayload()
+            {
+                using var ms = new MemoryStream();
+                using var bw = new BinaryWriter(ms, Encoding.UTF8, true);
+                bw.Write(1u); // protoVer
+                bw.Write(4242u); // pid
+                bw.Write((byte)1); // debugging
+                bw.Write((byte)0); // running
+                bw.Write((byte)0); // tracing
+                bw.Write((byte)0);
+                bw.Write(0x140001000UL); // rip
+                byte[] mod = "target.exe"u8.ToArray();
+                bw.Write((ushort)mod.Length);
+                bw.Write(mod);
+                return ms.ToArray();
+            }
+
+            byte[] BuildTraceStartPayload()
+            {
+                using var ms = new MemoryStream();
+                using var bw = new BinaryWriter(ms, Encoding.UTF8, true);
+                bw.Write(7u); // sessionId
+                bw.Write(4242u); // pid
+                bw.Write(100u); // tid
+                bw.Write(0x140001000UL);
+                bw.Write(0x140000000UL);
+                bw.Write(0x20000UL);
+                bw.Write((byte)1); // skipSystemDlls
+                bw.Write((byte)0);
+                bw.Write((ushort)0);
+                byte[] tgt = "target.exe"u8.ToArray();
+                bw.Write((ushort)tgt.Length);
+                bw.Write(tgt);
+                return ms.ToArray();
+            }
+
+            byte[] BuildBatchPayload(int totalRows)
+            {
+                using var ms = new MemoryStream();
+                using var bw = new BinaryWriter(ms, Encoding.UTF8, true);
+                bw.Write(7u);
+                bw.Write((uint)totalRows);
+                byte[] opMovRax = [0x48, 0x83, 0xC0, 0x01]; // add rax, 1
+                byte[] opCall = [0xE8, 0x00, 0x00, 0x00, 0x00]; // call rel32
+
+                for (int i = 0; i < totalRows; i++)
+                {
+                    bw.Write((uint)i);
+                    bw.Write(0x140001000UL + (ulong)i * 4);
+                    bool isApiRow = i == 5;
+                    byte[] op = isApiRow ? opCall : opMovRax;
+                    bw.Write((byte)op.Length);
+                    bw.Write(op);
+
+                    if (i == 0)
+                    {
+                        bw.Write((byte)4); // rax, rcx, rsp, rip
+                        bw.Write((byte)0); bw.Write((byte)8); bw.Write(0x10UL);
+                        bw.Write((byte)1); bw.Write((byte)8); bw.Write(0x99UL);
+                        bw.Write((byte)4); bw.Write((byte)8); bw.Write(0x7FF00000UL);
+                        bw.Write((byte)16); bw.Write((byte)8); bw.Write(0x140001000UL);
+                    }
+                    else
+                    {
+                        bw.Write((byte)2); // rax, rip
+                        bw.Write((byte)0); bw.Write((byte)8); bw.Write(0x10UL + (ulong)i);
+                        bw.Write((byte)16); bw.Write((byte)8); bw.Write(0x140001000UL + (ulong)i * 4);
+                    }
+
+                    if (isApiRow)
+                    {
+                        bw.Write((byte)1);
+                        bw.Write((byte)1); // write
+                        bw.Write((byte)8); // size
+                        bw.Write(0x7FEFFFF8UL);
+                        bw.Write(0x140001019UL);
+                        byte[] cmt = "[API: kernel32!VirtualAlloc(rcx=0x0, rdx=0x1000)]"u8.ToArray();
+                        bw.Write((ushort)cmt.Length);
+                        bw.Write(cmt);
+                    }
+                    else
+                    {
+                        bw.Write((byte)0);
+                        bw.Write((ushort)0);
+                    }
+                }
+                return ms.ToArray();
+            }
+
+            byte[] BuildAnnotationPayload()
+            {
+                using var ms = new MemoryStream();
+                using var bw = new BinaryWriter(ms, Encoding.UTF8, true);
+                bw.Write(7u);
+                bw.Write(5u);
+                bw.Write((byte)1);
+                byte[] txt = "-> RAX=0x1A2B0000"u8.ToArray();
+                bw.Write((ushort)txt.Length);
+                bw.Write(txt);
+                return ms.ToArray();
+            }
+
+            byte[] BuildEndPayload()
+            {
+                using var ms = new MemoryStream();
+                using var bw = new BinaryWriter(ms, Encoding.UTF8, true);
+                bw.Write(7u);
+                bw.Write(70u);
+                bw.Write(1u);
+                bw.Write(12u);
+                byte[] reason = "Completed"u8.ToArray();
+                bw.Write((ushort)reason.Length);
+                bw.Write(reason);
+                return ms.ToArray();
+            }
+
+            client.Write(X64DbgBridgeProtocol.BuildFrame(BridgeMsgType.Hello, BuildHelloPayload()));
+            client.Write(X64DbgBridgeProtocol.BuildFrame(BridgeMsgType.TraceStart, BuildTraceStartPayload()));
+            client.Write(X64DbgBridgeProtocol.BuildFrame(BridgeMsgType.TraceBatch, BuildBatchPayload(70)));
+            client.Write(X64DbgBridgeProtocol.BuildFrame(BridgeMsgType.TraceAnnotation, BuildAnnotationPayload()));
+            client.Write(X64DbgBridgeProtocol.BuildFrame(BridgeMsgType.TraceEnd, BuildEndPayload()));
+            client.Flush();
+
+            if (!endedTcs.Task.Wait(5000) || session == null)
+            {
+                Console.WriteLine("  [FAIL] LiveTraceSession did not complete in time");
+                return false;
+            }
+
+            if (gotHello == null || gotHello.Pid != 4242 || gotHello.ModuleName != "target.exe")
+            {
+                Console.WriteLine("  [FAIL] Hello payload mismatch");
+                return false;
+            }
+
+            var liveRows = session.Document.TraceData.Trace;
+            if (liveRows.Count != 70)
+            {
+                Console.WriteLine($"  [FAIL] Expected 70 streamed rows, got {liveRows.Count}");
+                return false;
+            }
+
+            ulong rax69 = BitConverter.ToUInt64(liveRows[69].Regs[0], 0);
+            ulong rsp69 = BitConverter.ToUInt64(liveRows[69].Regs[4], 0);
+            if (rax69 != 0x10UL + 69 || rsp69 != 0x7FF00000UL || !liveRows[5].comments.Contains("VirtualAlloc") || !liveRows[5].comments.Contains("RAX=0x1A2B0000"))
+            {
+                Console.WriteLine($"  [FAIL] Streamed row state mismatch: rax69=0x{rax69:X}, rsp69=0x{rsp69:X}, cmt='{liveRows[5].comments}'");
+                return false;
+            }
+
+            if (!session.Document.MemoryState.ContainsAddress(0x7FEFFFF8UL, stack: true) ||
+                (session.Document.GraphState.UniqueIPAccesses?.Count ?? 0) == 0)
+            {
+                Console.WriteLine("  [FAIL] LiveTraceSession MemoryState or GraphState empty");
+                return false;
+            }
+
+            // 2. Test Server -> Client commands over pipe
+            server.StartTraceAsync(new StartTraceRequest { MaxSteps = 5000, StopAddress = 0x140005000, SkipSystemDlls = true, SkipNonMainModule = true }).GetAwaiter().GetResult();
+            server.JumpDisasmAsync(0x140001234).GetAwaiter().GetResult();
+            server.SetCommentAsync(0x140001234, "test_cmt").GetAwaiter().GetResult();
+
+            byte[] hdr = new byte[12];
+            BridgeMsgType ReadNextCmd(out byte[] cmdPayload)
+            {
+                int off = 0;
+                while (off < 12)
+                {
+                    int n = client.Read(hdr, off, 12 - off);
+                    if (n <= 0) throw new EndOfStreamException();
+                    off += n;
+                }
+                uint plen = BinaryPrimitives.ReadUInt32LittleEndian(hdr.AsSpan(8, 4));
+                cmdPayload = new byte[plen];
+                int poff = 0;
+                while (poff < cmdPayload.Length)
+                {
+                    int n = client.Read(cmdPayload, poff, cmdPayload.Length - poff);
+                    if (n <= 0) throw new EndOfStreamException();
+                    poff += n;
+                }
+                return (BridgeMsgType)BinaryPrimitives.ReadUInt16LittleEndian(hdr.AsSpan(4, 2));
+            }
+
+            if (ReadNextCmd(out var startCmd) != BridgeMsgType.CmdStartTrace ||
+                BinaryPrimitives.ReadUInt32LittleEndian(startCmd.AsSpan(0, 4)) != 5000 ||
+                BinaryPrimitives.ReadUInt64LittleEndian(startCmd.AsSpan(4, 8)) != 0x140005000UL ||
+                startCmd[12] != 1 || startCmd[13] != 1)
+            {
+                Console.WriteLine("  [FAIL] CmdStartTrace wire check failed");
+                return false;
+            }
+
+            if (ReadNextCmd(out var jumpCmd) != BridgeMsgType.CmdJumpDisasm ||
+                BinaryPrimitives.ReadUInt64LittleEndian(jumpCmd) != 0x140001234UL)
+            {
+                Console.WriteLine("  [FAIL] CmdJumpDisasm wire check failed");
+                return false;
+            }
+
+            if (ReadNextCmd(out var cmtCmd) != BridgeMsgType.CmdSetComment ||
+                BinaryPrimitives.ReadUInt64LittleEndian(cmtCmd.AsSpan(0, 8)) != 0x140001234UL)
+            {
+                Console.WriteLine("  [FAIL] CmdSetComment wire check failed");
+                return false;
+            }
+
+            // 3. Test TraceWriter -> TraceLoader round-trip
+            string exportedPath = Path.Combine(tmpDir, "exported_live.trace64");
+            TraceWriter.WriteX64dbgTrace(session.Document.TraceData, exportedPath);
+            var reloaded = TraceLoader.OpenX64dbgTrace(exportedPath);
+            if (reloaded.Trace.Count != 70 ||
+                reloaded.Trace[69].Ip != liveRows[69].Ip ||
+                BitConverter.ToUInt64(reloaded.Trace[69].Regs[0], 0) != rax69 ||
+                reloaded.Trace[5].Mem.Count != 1 ||
+                reloaded.Trace[5].Mem[0].Address != 0x7FEFFFF8UL)
+            {
+                Console.WriteLine("  [FAIL] TraceWriter -> TraceLoader round-trip mismatch");
+                return false;
+            }
+
+            // 4. Test saving a live trace (no Filename on disk) in v3 .tvproj
+            string projPath = Path.Combine(tmpDir, "live_proj.tvproj");
+            var proj = new Project
+            {
+                Version = 3,
+                ActiveTraceIndex = 0,
+                Traces =
+                [
+                    new ProjectTraceEntry
+                    {
+                        DisplayName = "live_test",
+                        TraceData = session.Document.TraceData, // Filename is ""
+                        Comments = [(5, liveRows[5].comments)]
+                    }
+                ]
+            };
+            ProjectWriter.SaveProject(proj, projPath);
+            var loadedProj = ProjectLoader.OpenProject(projPath);
+            if (loadedProj.Traces.Count != 1 ||
+                loadedProj.Traces[0].TraceData.Trace.Count != 70 ||
+                loadedProj.Traces[0].Comments.Count != 1)
+            {
+                Console.WriteLine("  [FAIL] Live trace v3 .tvproj save/reload failed");
+                return false;
+            }
+
+            session.Dispose();
+            Console.WriteLine("  [PASS] Named Pipe E2E + LiveTraceSession + TraceWriter + v3 .tvproj persistence verified.");
             return true;
         }
     }

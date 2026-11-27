@@ -275,13 +275,14 @@ namespace TraceViewer.Core
             }
         }
 
-        private readonly byte[][][] _checkpoints;
-        private readonly int[] _rowDeltaOffsets;
-        private readonly byte[] _deltaRegIndices;
-        private readonly byte[][] _deltaValues;
+        private readonly List<byte[][]> _checkpoints;
+        private readonly List<int> _rowDeltaOffsets;
+        private readonly List<byte> _deltaRegIndices;
+        private readonly List<byte[]> _deltaValues;
         private readonly string _ipRegName;
+        private byte[][]? _liveLastCommitted;
 
-        public int RowCount { get; }
+        public int RowCount { get; private set; }
 
         public TraceRegisterStore(
             int rowCount,
@@ -292,11 +293,66 @@ namespace TraceViewer.Core
             string ipRegName)
         {
             RowCount = rowCount;
-            _checkpoints = checkpoints;
-            _rowDeltaOffsets = rowDeltaOffsets;
-            _deltaRegIndices = deltaRegIndices;
-            _deltaValues = deltaValues;
+            _checkpoints = new List<byte[][]>(checkpoints);
+            _rowDeltaOffsets = new List<int>(rowDeltaOffsets);
+            _deltaRegIndices = new List<byte>(deltaRegIndices);
+            _deltaValues = new List<byte[]>(deltaValues);
             _ipRegName = ipRegName;
+        }
+
+        private TraceRegisterStore(string ipRegName)
+        {
+            RowCount = 0;
+            _checkpoints = new List<byte[][]>(capacity: 64);
+            _rowDeltaOffsets = new List<int>(capacity: 4096) { 0 };
+            _deltaRegIndices = new List<byte>(capacity: 16384);
+            _deltaValues = new List<byte[]>(capacity: 16384);
+            _ipRegName = ipRegName;
+            _liveLastCommitted = (byte[][])ZeroRegs.Clone();
+        }
+
+        public static TraceRegisterStore CreateLive(string ipRegName = "rip")
+            => new TraceRegisterStore(ipRegName);
+
+        public void AppendRow(IReadOnlyList<(byte RegIdx, byte[] Value)> changes)
+        {
+            if (_liveLastCommitted == null)
+                throw new InvalidOperationException("Cannot append rows to an immutable loaded TraceRegisterStore.");
+
+            int newRowId = RowCount;
+            if (changes != null)
+            {
+                for (int i = 0; i < changes.Count; i++)
+                {
+                    var (regIdx, rawVal) = changes[i];
+                    if (regIdx >= FinalRegCount || rawVal == null) continue;
+
+                    int expectedLen = RegSizes[regIdx];
+                    byte[] normalized;
+                    if (rawVal.Length == expectedLen)
+                    {
+                        normalized = rawVal;
+                    }
+                    else
+                    {
+                        normalized = new byte[expectedLen];
+                        Buffer.BlockCopy(rawVal, 0, normalized, 0, Math.Min(rawVal.Length, expectedLen));
+                    }
+
+                    if (!normalized.AsSpan().SequenceEqual(_liveLastCommitted[regIdx]))
+                    {
+                        _liveLastCommitted[regIdx] = normalized;
+                        _deltaRegIndices.Add(regIdx);
+                        _deltaValues.Add(normalized);
+                    }
+                }
+            }
+
+            if ((newRowId & (CheckpointInterval - 1)) == 0)
+                _checkpoints.Add((byte[][])_liveLastCommitted.Clone());
+
+            RowCount = newRowId + 1;
+            _rowDeltaOffsets.Add(_deltaRegIndices.Count);
         }
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -506,7 +562,41 @@ namespace TraceViewer.Core
     {
         private static readonly byte[] TracMagic = "TRAC"u8.ToArray();
 
-        private readonly record struct DisasmCacheKey(ulong Ip, ulong OpLo, ulong OpHi, byte OpLen);
+        internal readonly record struct DisasmCacheKey(ulong Ip, ulong OpLo, ulong OpHi, byte OpLen);
+
+        internal static string DisassembleWithCache(
+            CapstoneX86Disassembler dis,
+            ReadOnlySpan<byte> opcodesSpan,
+            ulong ip,
+            Dictionary<DisasmCacheKey, (string Disasm, string Opcodes)> disasmCache,
+            StringBuilder disasmSb,
+            out string opcodesHex,
+            int maxCacheEntries = 262144)
+        {
+            Span<byte> opPad = stackalloc byte[16];
+            opPad.Clear();
+            int copyLen = Math.Min(opcodesSpan.Length, 15);
+            opcodesSpan[..copyLen].CopyTo(opPad);
+
+            var cacheKey = new DisasmCacheKey(
+                ip,
+                BitConverter.ToUInt64(opPad[..8]),
+                BitConverter.ToUInt64(opPad[8..16]),
+                (byte)copyLen);
+
+            if (disasmCache.TryGetValue(cacheKey, out var cached))
+            {
+                opcodesHex = cached.Opcodes;
+                return cached.Disasm;
+            }
+
+            byte[] opArr = opcodesSpan[..copyLen].ToArray();
+            string disasm = DisassembleFormatted(dis, opArr, ip, disasmSb);
+            opcodesHex = HexUtils.BytesToHexNoDash(opArr);
+            if (disasmCache.Count < maxCacheEntries)
+                disasmCache[cacheKey] = (disasm, opcodesHex);
+            return disasm;
+        }
 
         /// <summary>
         /// High-throughput buffered reader over FileStream using a 256 KB buffer and zero per-field heap allocations.
@@ -997,6 +1087,15 @@ namespace TraceViewer.Core
         private static bool IsHexDigit(char c) =>
             c is (>= '0' and <= '9') or (>= 'A' and <= 'F') or (>= 'a' and <= 'f');
 
+        /// <summary>Create a configured Capstone x64 disassembler matching TraceLoader settings.</summary>
+        public static CapstoneX86Disassembler CreateX64Disassembler()
+        {
+            var dis = CapstoneDisassembler.CreateX86Disassembler(X86DisassembleMode.Bit64);
+            dis.EnableInstructionDetails = false;
+            dis.DisassembleSyntax = DisassembleSyntax.Intel;
+            return dis;
+        }
+
         /// <summary>Mask memory value by the size indicated in the disassembly.</summary>
         private static ulong MaskValueBySize(ulong value, string disasm)
         {
@@ -1006,5 +1105,159 @@ namespace TraceViewer.Core
             if (disasm.Contains("byte")) return value & 0xFF;
             return value;
         }
+    }
+
+    /// <summary>
+    /// Writes an in-memory x64 TraceData back into binary x64dbg .trace64 ('TRAC') format
+    /// so live streamed traces can be exported standalone or saved inside .tvproj archives.
+    /// </summary>
+    public static class TraceWriter
+    {
+        public static void WriteX64dbgTrace(TraceData trace, string path)
+        {
+            using var fs = new FileStream(path, FileMode.Create, FileAccess.Write, FileShare.None, 65536);
+            WriteX64dbgTraceToStream(trace, fs);
+        }
+
+        public static void WriteX64dbgTraceToStream(TraceData trace, Stream stream)
+        {
+            ArgumentNullException.ThrowIfNull(trace);
+            ArgumentNullException.ThrowIfNull(stream);
+
+            using var bw = new BinaryWriter(stream, Encoding.UTF8, leaveOpen: true);
+
+            bw.Write("TRAC"u8);
+            byte[] headerBytes = "{\"arch\":\"x64\"}"u8.ToArray();
+            bw.Write(headerBytes.Length);
+            bw.Write(headerBytes);
+
+            var parsingMap = TraceRegisterStore.ParsingToFinalMap;
+            var slots = new List<(int OrigIdx, int FinalIdx, int SubOffset, int CopyLen)>(64);
+            for (int orig = 0; orig < parsingMap.Length; orig++)
+            {
+                var m = parsingMap[orig];
+                if (m.FinalIdx >= 0)
+                    slots.Add((orig, m.FinalIdx, m.SubOffset, m.CopyLen));
+            }
+
+            int finalCount = TraceRegisterStore.FinalRegCount;
+            var prevRegs = new byte[finalCount][];
+            for (int f = 0; f < finalCount; f++)
+                prevRegs[f] = new byte[TraceRegisterStore.RegSizes[f]];
+
+            var changedPositions = new byte[slots.Count];
+            var changedValues = new ulong[slots.Count];
+            byte[] opBuf = new byte[16];
+
+            var rows = trace.Trace;
+            for (int r = 0; r < rows.Count; r++)
+            {
+                var row = rows[r];
+                var regs = row.Regs;
+                int prevOrig = -1;
+                int changeCount = 0;
+
+                for (int s = 0; s < slots.Count; s++)
+                {
+                    var (origIdx, finalIdx, subOff, copyLen) = slots[s];
+                    if (finalIdx >= regs.Count) continue;
+
+                    ulong curVal = ReadSliceU64(regs[finalIdx], subOff, copyLen);
+                    ulong prevVal = ReadSliceU64(prevRegs[finalIdx], subOff, copyLen);
+                    if (curVal != prevVal)
+                    {
+                        changedPositions[changeCount] = (byte)(origIdx - prevOrig - 1);
+                        changedValues[changeCount] = curVal;
+                        prevOrig = origIdx;
+                        changeCount++;
+                    }
+                }
+
+                // Update prevRegs after checking all sub-slices of modified final registers
+                for (int f = 0; f < finalCount && f < regs.Count; f++)
+                {
+                    byte[] src = regs[f];
+                    byte[] dst = prevRegs[f];
+                    int len = Math.Min(src.Length, dst.Length);
+                    Buffer.BlockCopy(src, 0, dst, 0, len);
+                }
+
+                int opLen = DecodeHexOpcodes(row.Opcodes, opBuf);
+                int memCount = Math.Min(row.Mem.Count, 255);
+
+                bw.Write((byte)0x00);
+                bw.Write((byte)changeCount);
+                bw.Write((byte)memCount);
+                bw.Write((byte)(opLen & 0x0F));
+
+                if (opLen > 0)
+                    bw.Write(opBuf, 0, opLen);
+
+                if (changeCount > 0)
+                {
+                    bw.Write(changedPositions, 0, changeCount);
+                    for (int c = 0; c < changeCount; c++)
+                        bw.Write(changedValues[c]);
+                }
+
+                if (memCount > 0)
+                {
+                    for (int m = 0; m < memCount; m++)
+                        bw.Write(row.Mem[m].IsWrite ? (byte)0 : (byte)1);
+                    for (int m = 0; m < memCount; m++)
+                        bw.Write(row.Mem[m].Address);
+                    for (int m = 0; m < memCount; m++)
+                        bw.Write(row.Mem[m].IsWrite ? 0UL : row.Mem[m].Value);
+                    for (int m = 0; m < memCount; m++)
+                    {
+                        if (row.Mem[m].IsWrite)
+                            bw.Write(row.Mem[m].Value);
+                    }
+                }
+            }
+            bw.Flush();
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private static ulong ReadSliceU64(byte[] buf, int subOffset, int copyLen)
+        {
+            if (buf == null || subOffset >= buf.Length) return 0;
+            int avail = Math.Min(Math.Min(copyLen, 8), buf.Length - subOffset);
+            ulong v = 0;
+            for (int i = 0; i < avail; i++)
+                v |= (ulong)buf[subOffset + i] << (i * 8);
+            return v;
+        }
+
+        private static int DecodeHexOpcodes(string? hex, byte[] dest)
+        {
+            if (string.IsNullOrWhiteSpace(hex)) return 0;
+            int count = 0;
+            int hi = -1;
+            for (int i = 0; i < hex.Length && count < 15; i++)
+            {
+                int v = HexNibble(hex[i]);
+                if (v < 0) continue;
+                if (hi < 0)
+                {
+                    hi = v;
+                }
+                else
+                {
+                    dest[count++] = (byte)((hi << 4) | v);
+                    hi = -1;
+                }
+            }
+            return count;
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private static int HexNibble(char c) => c switch
+        {
+            >= '0' and <= '9' => c - '0',
+            >= 'a' and <= 'f' => c - 'a' + 10,
+            >= 'A' and <= 'F' => c - 'A' + 10,
+            _ => -1
+        };
     }
 }

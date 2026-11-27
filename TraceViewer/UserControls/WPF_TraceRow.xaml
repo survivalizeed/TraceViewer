@@ -21,6 +21,10 @@
             <MenuItem Name="ForwardTaint" Header="Forward Taint (Track Data Flow)" Click="ForwardTaint_Click"/>
             <MenuItem Name="ClearSliceFilter" Header="Clear Slice / Taint Filter" Click="ClearSliceFilter_Click" Visibility="Collapsed"/>
             <MenuItem Name="DevirtualizeFunction" Header="Devirtualize Function..." Click="DevirtualizeFunction_Click"/>
+            <Separator Name="X64DbgSeparator" Visibility="Collapsed"/>
+            <MenuItem Name="X64DbgJumpMenuItem" Header="Jump in x64dbg" Click="X64DbgJump_Click" Visibility="Collapsed"/>
+            <MenuItem Name="X64DbgToggleBpMenuItem" Header="Toggle Breakpoint in x64dbg" Click="X64DbgToggleBp_Click" Visibility="Collapsed"/>
+            <MenuItem Name="X64DbgSyncCommentMenuItem" Header="Sync Comment to x64dbg" Click="X64DbgSyncComment_Click" Visibility="Collapsed"/>
         </ContextMenu>
     </UserControl.Resources>
     <Grid Margin="0,0,0,0" ContextMenu="{StaticResource ContextMenu}">

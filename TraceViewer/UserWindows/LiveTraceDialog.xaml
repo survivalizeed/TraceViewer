@@ -1,0 +1,87 @@
+<Window x:Class="TraceViewer.UserWindows.LiveTraceDialog"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        xmlns:d="http://schemas.microsoft.com/expression/blend/2008"
+        xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"
+        mc:Ignorable="d"
+        Title="Fast Live Trace (x64dbg)"
+        Height="340"
+        Width="540"
+        WindowStyle="None"
+        BorderBrush="White"
+        BorderThickness="0.5"
+        ResizeMode="NoResize"
+        WindowStartupLocation="CenterOwner"
+        Background="#0D0D0D"
+        Topmost="True"
+        PreviewKeyDown="Window_PreviewKeyDown">
+    <Grid Margin="16,12,16,14">
+        <Grid.RowDefinitions>
+            <RowDefinition Height="Auto"/>
+            <RowDefinition Height="*"/>
+            <RowDefinition Height="Auto"/>
+        </Grid.RowDefinitions>
+
+        <Label Style="{StaticResource InstructionsViewTitles}"
+               HorizontalContentAlignment="Center"
+               Padding="2,4,2,10"
+               BorderThickness="0"
+               Grid.Row="0"
+               Content="FAST LIVE TRACE (x64dbg)">
+            <Label.Effect>
+                <DropShadowEffect Color="White" ShadowDepth="0" BlurRadius="14" Opacity="0.7"/>
+            </Label.Effect>
+        </Label>
+
+        <StackPanel Grid.Row="1" Margin="4,6,4,6">
+            <Grid Margin="0,0,0,10">
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="180"/>
+                    <ColumnDefinition Width="*"/>
+                </Grid.ColumnDefinitions>
+                <TextBlock Grid.Column="0" Text="Max Steps (0=Unlim.):" Foreground="White" FontFamily="Consolas" FontSize="14" VerticalAlignment="Center"/>
+                <TextBox x:Name="MaxStepsBox" Grid.Column="1" Text="0"
+                         ToolTip="0 = Unlimited (runs until Stop, Breakpoint, or Stop Address)"
+                         Background="#181818" Foreground="White" CaretBrush="White"
+                         BorderBrush="#606060" BorderThickness="0.5" Padding="6,4" FontFamily="Consolas" FontSize="14"/>
+            </Grid>
+
+            <Grid Margin="0,0,0,14">
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="180"/>
+                    <ColumnDefinition Width="*"/>
+                </Grid.ColumnDefinitions>
+                <TextBlock Grid.Column="0" Text="Stop Address (hex):" Foreground="White" FontFamily="Consolas" FontSize="14" VerticalAlignment="Center"/>
+                <TextBox x:Name="StopAddressBox" Grid.Column="1" Text=""
+                         ToolTip="Optional hex address to halt tracing automatically (e.g. 0x140001234)"
+                         Background="#181818" Foreground="White" CaretBrush="White"
+                         BorderBrush="#606060" BorderThickness="0.5" Padding="6,4" FontFamily="Consolas" FontSize="14"/>
+            </Grid>
+
+            <CheckBox x:Name="SkipSystemCheck" IsChecked="True"
+                      Content="Skip System DLLs (log API name, args &amp; return value)"
+                      Foreground="White" FontFamily="Consolas" FontSize="13" Margin="0,4,0,8"/>
+
+            <CheckBox x:Name="SkipNonMainCheck" IsChecked="False"
+                      Content="Trace Main Module Only (skip all non-main DLLs)"
+                      Foreground="White" FontFamily="Consolas" FontSize="13" Margin="0,0,0,8"/>
+
+            <CheckBox x:Name="CaptureStringsCheck" IsChecked="True"
+                      Content="Preview ASCII / UTF-16 Strings in API Arguments"
+                      Foreground="White" FontFamily="Consolas" FontSize="13" Margin="0,0,0,8"/>
+
+            <CheckBox x:Name="CaptureXmmCheck" IsChecked="False"
+                      Content="Capture XMM0..XMM15 Registers (larger trace)"
+                      Foreground="#CCCCCC" FontFamily="Consolas" FontSize="13" Margin="0,0,0,4"/>
+        </StackPanel>
+
+        <StackPanel Grid.Row="2" Orientation="Horizontal" HorizontalAlignment="Right" Margin="0,8,0,0">
+            <Label Style="{StaticResource LabelButton}" Padding="14,5,14,5" Margin="0,0,12,0" Content="CANCEL" MouseDown="Cancel_MouseDown"/>
+            <Label Style="{StaticResource LabelButton}" Padding="16,5,16,5" Content="START TRACE" MouseDown="Start_MouseDown">
+                <Label.Effect>
+                    <DropShadowEffect Color="White" ShadowDepth="0" BlurRadius="14" Opacity="0.7"/>
+                </Label.Effect>
+            </Label>
+        </StackPanel>
+    </Grid>
+</Window>

@@ -322,6 +322,12 @@ namespace TraceViewer.Core
                     using var dest = traceEntry.Open();
                     src.CopyTo(dest);
                 }
+                else if (entry.TraceData?.Trace.Count > 0)
+                {
+                    var traceEntry = archive.CreateEntry(tabManifest.Trace.EntryPath, CompressionLevel.Fastest);
+                    using var dest = traceEntry.Open();
+                    TraceWriter.WriteX64dbgTraceToStream(entry.TraceData, dest);
+                }
 
                 if (entry.HasDump && !string.IsNullOrEmpty(entry.DumpFilePath) && File.Exists(entry.DumpFilePath))
                 {
@@ -394,6 +400,12 @@ namespace TraceViewer.Core
                 using var src = new FileStream(project.TraceData.Filename, FileMode.Open, FileAccess.Read, FileShare.ReadWrite, 65536);
                 using var dest = traceEntry.Open();
                 src.CopyTo(dest);
+            }
+            else if (project.TraceData?.Trace.Count > 0)
+            {
+                var traceEntry = archive.CreateEntry("trace.trace64", CompressionLevel.Fastest);
+                using var dest = traceEntry.Open();
+                TraceWriter.WriteX64dbgTraceToStream(project.TraceData, dest);
             }
 
             if (project.HasDump && !string.IsNullOrEmpty(project.DumpFilePath) && File.Exists(project.DumpFilePath))

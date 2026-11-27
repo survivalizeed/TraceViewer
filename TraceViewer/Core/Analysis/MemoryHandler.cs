@@ -22,6 +22,8 @@ namespace TraceViewer.Core.Analysis
 
         private readonly Dictionary<int, Dictionary<ulong, byte>> _stackSnapshots = [];
         private readonly Dictionary<int, Dictionary<ulong, byte>> _heapSnapshots = [];
+        private ulong _initRsp;
+        private bool _hasInitRsp;
 
         public bool HasMemory(bool stack) => stack ? StackWrites.Count > 0 : HeapWrites.Count > 0;
 
@@ -33,7 +35,48 @@ namespace TraceViewer.Core.Analysis
             InitialHeap.Clear();
             _stackSnapshots.Clear();
             _heapSnapshots.Clear();
+            _initRsp = 0;
+            _hasInitRsp = false;
             TotalSteps = 0;
+        }
+
+        public void AppendRow(TraceData traceData, int stepIndex)
+        {
+            if (traceData == null || (uint)stepIndex >= (uint)traceData.Trace.Count)
+                return;
+
+            TotalSteps = Math.Max(TotalSteps, stepIndex + 1);
+            if (!_hasInitRsp && traceData.Trace.Count > 0 && traceData.Trace[0].Regs.Count > 4)
+            {
+                _initRsp = BitConverter.ToUInt64(traceData.Trace[0].Regs[4], 0);
+                _hasInitRsp = true;
+            }
+
+            var row = traceData.Trace[stepIndex];
+            if (row.Mem.Count == 0 || row.Regs.Count <= 4)
+                return;
+
+            var nextRow = stepIndex + 1 < traceData.Trace.Count ? traceData.Trace[stepIndex + 1] : null;
+            ulong currentRsp = BitConverter.ToUInt64(row.Regs[4], 0);
+            ulong updatedRsp = nextRow is not null && nextRow.Regs.Count > 4
+                ? BitConverter.ToUInt64(nextRow.Regs[4], 0)
+                : currentRsp;
+
+            for (int j = 0; j < row.Mem.Count; j++)
+            {
+                var access = row.Mem[j];
+                bool isStackAccess = Math.Abs((long)(access.Address - _initRsp)) < (long)MemoryHandler.region_size
+                                  || Math.Abs((long)(access.Address - updatedRsp)) < (long)MemoryHandler.region_size;
+
+                int diff = access.size > 0
+                    ? Math.Clamp(access.size, 1, 8)
+                    : GetAccessSize(row, currentRsp, updatedRsp, isStackAccess);
+                access.size = diff;
+                if (diff == 0) continue;
+
+                var target = isStackAccess ? StackWrites : HeapWrites;
+                target.Add(new MemWrite(stepIndex, access.Address, access.Value, (byte)diff));
+            }
         }
 
         public static TraceMemoryState Compose(TraceData traceData)
@@ -43,7 +86,9 @@ namespace TraceViewer.Core.Analysis
                 return state;
 
             state.TotalSteps = traceData.Trace.Count;
-            ulong initRsp = BitConverter.ToUInt64(traceData.Trace[0].Regs[4], 0);
+            state._initRsp = BitConverter.ToUInt64(traceData.Trace[0].Regs[4], 0);
+            state._hasInitRsp = true;
+            ulong initRsp = state._initRsp;
 
             for (int i = 0; i < traceData.Trace.Count; i++)
             {
