@@ -209,15 +209,22 @@ namespace TraceViewer.Tests
 
             if (!only5)
             {
-            // Test 6: Native .text VM interpreter loop & diamond merges (UltimateVM.exe @ 0xB993)
+            // Test 6: Specialized Custom-VM Bytecode Devirtualization (UltimateVM.exe @ 0xB993)
             string ultimateVm = @"F:\Programming\Projects\C++\UltimateVM\x64\Release\UltimateVM.exe";
             if (File.Exists(ultimateVm))
             {
                 Console.WriteLine($"\n[TEST 6] StaticPeDevirtualizer on {ultimateVm} (RVA 0xB993)...");
                 var resU = StaticPeDevirtualizer.DevirtualizePe(ultimateVm, 0xB993);
                 Console.WriteLine($"  RVA 0xB993 => {resU.Summary}");
+                Console.WriteLine($"  Verification => {resU.Verification.Summary}");
+                if (!resU.Verification.Summary.Contains("Specialized dispatcher-loop VM"))
+                    Console.WriteLine("  Note => " + resU.SsaCfgReport.Split('\n')[0]);
                 if (!string.IsNullOrEmpty(resU.ErrorMessage))
                     Console.WriteLine($"  Error: {resU.ErrorMessage}");
+                Console.WriteLine("  --- NATIVE ASSEMBLY ---");
+                Console.WriteLine(resU.NativeAssemblyText);
+                Console.WriteLine("  --- PSEUDO-C ---");
+                Console.WriteLine(resU.PseudoCode);
                 int unresolvedCount = resU.Blocks.Count(b => b.Terminator.Kind == TerminatorKind.Unresolved);
                 if (unresolvedCount > 0)
                 {
@@ -228,9 +235,10 @@ namespace TraceViewer.Tests
                         Console.WriteLine($"    b{b.Id} @ 0x{b.EntryVa:X} preds=[{preds}] succs=[{succs}] insns={b.HostInstructionsExecuted} term={b.Terminator.Kind} {b.Terminator.UnresolvedReason}");
                     }
                 }
-                if (!resU.Success || resU.OptimizedBlockCount == 0 || resU.LoopCount < 1 || unresolvedCount > 0)
+                if (!resU.Success || resU.OptimizedBlockCount == 0 || resU.OptimizedBlockCount >= 60 ||
+                    unresolvedCount > 0 || !resU.Verification.Summary.Contains("Specialized dispatcher-loop VM"))
                 {
-                    Console.WriteLine("  [FAIL] UltimateVM @ 0xB993 had failures/unresolved blocks or 0 loops!");
+                    Console.WriteLine("  [FAIL] UltimateVM @ 0xB993 did not produce clean specialized bytecode devirtualization!");
                     failures++;
                 }
             }

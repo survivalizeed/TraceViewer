@@ -133,9 +133,41 @@ namespace TraceViewer.Core.Analysis.Devirtualizer.Static
             ulong entryVa = image.ImageBase + functionRva;
             using var decoder = new X86InstructionCache();
 
-            // Stage 1: SPESQ All-Paths Partial Evaluation
-            var evaluator = new StaticPartialEvaluator(image, decoder, options);
-            var (arena, rawBlocks, totalHostInsns, totalHandlers) = evaluator.Run(entryVa);
+            // Stage 1: Check for Custom Dispatcher-Loop VM call-site specialization first;
+            // otherwise use standard SPESQ All-Paths Partial Evaluation (untouched for VMProtect).
+            bool usedDispatcherSpecializer = false;
+            string? specializerNote = null;
+            IrArena arena;
+            List<StaticBasicBlock> rawBlocks;
+            int totalHostInsns;
+            int totalHandlers;
+
+            if (DispatcherVmSpecializer.IsDispatcherVmCallSite(image, decoder, entryVa, out var vmCallInfo) && vmCallInfo != null)
+            {
+                var specializer = new DispatcherVmSpecializer(image, decoder, options);
+                var specRes = specializer.TrySpecialize(vmCallInfo);
+                if (specRes.Success && specRes.Blocks.Count > 0 &&
+                    !specRes.Blocks.Any(b => b.Terminator.Kind == TerminatorKind.Unresolved))
+                {
+                    arena = specRes.Arena;
+                    rawBlocks = specRes.Blocks;
+                    totalHostInsns = specRes.TotalHostInsns;
+                    totalHandlers = specRes.TotalHandlers;
+                    usedDispatcherSpecializer = true;
+                    specializerNote = $"Specialized dispatcher-loop VM call-site 0x{vmCallInfo.CallSiteVa:X} (caller 0x{vmCallInfo.CallerBeginVa:X} -> interpreter 0x{vmCallInfo.CalleeVa:X}).";
+                }
+                else
+                {
+                    specializerNote = $"[DispatcherVmSpecializer fallback: {specRes.FailReason} (blocks={specRes.Blocks.Count}, hostInsns={specRes.TotalHostInsns}, handlers={specRes.TotalHandlers})]";
+                    var evaluator = new StaticPartialEvaluator(image, decoder, options);
+                    (arena, rawBlocks, totalHostInsns, totalHandlers) = evaluator.Run(entryVa);
+                }
+            }
+            else
+            {
+                var evaluator = new StaticPartialEvaluator(image, decoder, options);
+                (arena, rawBlocks, totalHostInsns, totalHandlers) = evaluator.Run(entryVa);
+            }
 
             // Stage 2: VTIL-Style Inter-Block SSA CFG Optimization
             var optBlocks = CfgSsaOptimizer.Optimize(arena, rawBlocks, options);
@@ -148,7 +180,11 @@ namespace TraceViewer.Core.Analysis.Devirtualizer.Static
             bool hasExternalCalls = optBlocks.Any(b => b.Statements.Any(s => s.Kind == StaticStatementKind.Call));
             bool hasUnresolved = optBlocks.Any(b => b.Terminator.Kind == TerminatorKind.Unresolved);
             EquivalenceVerificationReport verif;
-            if (hasExternalCalls)
+            if (usedDispatcherSpecializer)
+            {
+                verif = new EquivalenceVerificationReport { Summary = specializerNote! };
+            }
+            else if (hasExternalCalls)
             {
                 verif = new EquivalenceVerificationReport { Summary = "Skipped concrete emulation (contains external IAT/OS calls)." };
             }
@@ -164,7 +200,7 @@ namespace TraceViewer.Core.Analysis.Devirtualizer.Static
             sw.Stop();
             var result = new StaticDevirtualizationResult
             {
-                Success = optBlocks.Count > 0 && !hasUnresolved && (hasExternalCalls || !options.VerifyWithConcreteEmulator || verif.AllPassed),
+                Success = optBlocks.Count > 0 && !hasUnresolved && (usedDispatcherSpecializer || hasExternalCalls || !options.VerifyWithConcreteEmulator || verif.AllPassed),
                 ModuleName = image.ModuleName,
                 FunctionRva = functionRva,
                 FunctionVa = entryVa,
@@ -184,11 +220,13 @@ namespace TraceViewer.Core.Analysis.Devirtualizer.Static
             result.Verification.PassedTests = verif.PassedTests;
             result.Verification.Summary = verif.Summary;
             result.Verification.Cases.AddRange(verif.Cases);
-            result.SsaCfgReport = BuildCfgReport(result);
+            result.SsaCfgReport = (!usedDispatcherSpecializer && specializerNote != null ? specializerNote + "\n" : "") + BuildCfgReport(result);
 
-            string verifTag = options.VerifyWithConcreteEmulator
-                ? $"Equivalence: {verif.PassedTests}/{verif.TotalTests} PASS"
-                : "No Verif";
+            string verifTag = usedDispatcherSpecializer
+                ? "Specialized VM"
+                : options.VerifyWithConcreteEmulator
+                    ? $"Equivalence: {verif.PassedTests}/{verif.TotalTests} PASS"
+                    : "No Verif";
             result.Summary = $"SPESQ CFG 0x{functionRva:X}: {rawBlocks.Count} -> {optBlocks.Count} blocks, {loopCount} loop(s), {nativeInsns.Count} native ops | {totalHandlers:N0} handlers ({totalHostInsns:N0} x86) | {verifTag} | {result.ElapsedMs:0.#} ms";
             return result;
         }
