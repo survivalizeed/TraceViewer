@@ -158,9 +158,9 @@ namespace TraceViewer.Core.Analysis.Devirtualizer.Static
 
     public sealed class StaticDevirtualizationOptions
     {
-        public int MaxBlocks { get; set; } = 256;
-        public int MaxInstructionsPerBlock { get; set; } = 80_000;
-        public int MaxTotalHostInstructions { get; set; } = 2_000_000;
+        public int MaxBlocks { get; set; } = 768;
+        public int MaxInstructionsPerBlock { get; set; } = 750_000;
+        public int MaxTotalHostInstructions { get; set; } = 20_000_000;
         public bool HideShadowSpaceSpills { get; set; } = true;
         public bool VerifyWithConcreteEmulator { get; set; } = true;
         public int VerificationTestCount { get; set; } = 16;

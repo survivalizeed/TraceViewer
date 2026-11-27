@@ -1334,6 +1334,12 @@ namespace TraceViewer.Core.Analysis.Devirtualizer
             if (a.Op == IrOp.And && a.A != null && a.B != null && a.B.IsConst && b.IsConst)
                 return And(a.A, Const(a.B.ConcreteValue & b.ConcreteValue, bits, rowId), rowId);
 
+            // (x | c1) & (x | c2) -> x | (c1 & c2)
+            if (a.Op == IrOp.Or && b.Op == IrOp.Or &&
+                a.A != null && a.B != null && b.A != null && b.B != null &&
+                a.A.Id == b.A.Id && a.B.IsConst && b.B.IsConst)
+                return Or(a.A, Const(a.B.ConcreteValue & b.B.ConcreteValue, bits, rowId), rowId);
+
             if (a.Op == IrOp.Select && a.A != null && a.B != null && a.C != null &&
                 b.IsConst && a.B.IsConst && a.C.IsConst)
                 return Select(a.A, And(a.B, b, rowId), And(a.C, b, rowId), rowId);
@@ -1392,6 +1398,12 @@ namespace TraceViewer.Core.Analysis.Devirtualizer
             // (x | c1) | c2 -> x | (c1 | c2)
             if (a.Op == IrOp.Or && a.A != null && a.B != null && a.B.IsConst && b.IsConst)
                 return Or(a.A, Const(a.B.ConcreteValue | b.ConcreteValue, bits, rowId), rowId);
+
+            // (x & c1) | (x & c2) -> x & (c1 | c2)
+            if (a.Op == IrOp.And && b.Op == IrOp.And &&
+                a.A != null && a.B != null && b.A != null && b.B != null &&
+                a.A.Id == b.A.Id && a.B.IsConst && b.B.IsConst)
+                return And(a.A, Const(a.B.ConcreteValue | b.B.ConcreteValue, bits, rowId), rowId);
 
             // (~a | ~b) in VMProtect NOR: if both operands are Not, ~(a & b)
             if (a.Op == IrOp.Not && b.Op == IrOp.Not && a.A != null && b.A != null)

@@ -248,10 +248,6 @@
     <Style TargetType="ScrollBar">
         <Setter Property="Background" Value="{StaticResource ScrollBarBackgroundBrush}" />
         <Setter Property="BorderBrush" Value="Transparent" />
-        <Setter Property="MinWidth" Value="8" />
-        <Setter Property="Width" Value="8" />
-        <Setter Property="MaxWidth" Value="8" />
-        <Setter Property="Height" Value="Auto" />
         <Setter Property="Template">
             <Setter.Value>
                 <ControlTemplate TargetType="ScrollBar">
@@ -287,9 +283,28 @@
                             </Track.Thumb>
                         </Track>
                     </Grid>
+                    <ControlTemplate.Triggers>
+                        <Trigger Property="Orientation" Value="Horizontal">
+                            <Setter TargetName="PART_Track" Property="IsDirectionReversed" Value="False" />
+                        </Trigger>
+                    </ControlTemplate.Triggers>
                 </ControlTemplate>
             </Setter.Value>
         </Setter>
+        <Style.Triggers>
+            <Trigger Property="Orientation" Value="Vertical">
+                <Setter Property="MinWidth" Value="8" />
+                <Setter Property="Width" Value="8" />
+                <Setter Property="MaxWidth" Value="8" />
+                <Setter Property="Height" Value="Auto" />
+            </Trigger>
+            <Trigger Property="Orientation" Value="Horizontal">
+                <Setter Property="MinHeight" Value="8" />
+                <Setter Property="Height" Value="8" />
+                <Setter Property="MaxHeight" Value="8" />
+                <Setter Property="Width" Value="Auto" />
+            </Trigger>
+        </Style.Triggers>
     </Style>
     <Style TargetType="RepeatButton">
         <Setter Property="Template">

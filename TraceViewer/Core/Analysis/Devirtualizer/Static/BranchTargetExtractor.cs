@@ -63,19 +63,104 @@ namespace TraceViewer.Core.Analysis.Devirtualizer.Static
 
             arms = [];
 
-            // General path: collect 1-bit decision roots inside simp and enumerate 2^k combinations
-            var candidates = CollectDecisionRoots(simp, maxCandidates: 6);
-            if (candidates.Count == 0)
+            // General path: collect canonical 1-bit decision groups (merging x, !x, Eq/Ne pairs) and enumerate 2^k combinations
+            var groups = CollectDecisionGroups(arena, simp, maxGroups: 8);
+            if (groups.Count == 0)
                 return false;
 
-            int maxK = Math.Min(maxDecisions, candidates.Count);
+            int maxK = Math.Min(maxDecisions, groups.Count);
             for (int k = 1; k <= maxK; k++)
             {
-                if (TrySplitWithKDecisions(arena, simp, candidates, k, out arms))
+                if (TrySplitWithKDecisions(arena, simp, groups, k, out arms))
                     return true;
             }
 
             return false;
+        }
+
+        private sealed class DecisionGroup
+        {
+            public IrExpr Canonical { get; init; } = null!;
+            public List<IrExpr> TrueNodes { get; } = [];
+            public List<IrExpr> FalseNodes { get; } = [];
+        }
+
+        private static bool TrySplitWithKDecisions(
+            IrArena arena,
+            IrExpr expr,
+            List<DecisionGroup> groups,
+            int k,
+            out List<TargetArm> arms)
+        {
+            var foundArms = new List<TargetArm>();
+            var chosen = new DecisionGroup[k];
+
+            bool SearchCombo(int startIdx, int depth)
+            {
+                if (depth == k)
+                    return EvaluateAssignments(arena, expr, chosen, out foundArms);
+
+                int limit = groups.Count - (k - depth);
+                for (int i = startIdx; i <= limit; i++)
+                {
+                    chosen[depth] = groups[i];
+                    if (SearchCombo(i + 1, depth + 1))
+                        return true;
+                }
+                return false;
+            }
+
+            bool ok = SearchCombo(0, 0);
+            arms = foundArms;
+            return ok;
+        }
+
+        private static bool EvaluateAssignments(
+            IrArena arena,
+            IrExpr expr,
+            DecisionGroup[] decisions,
+            out List<TargetArm> arms)
+        {
+            int k = decisions.Length;
+            int total = 1 << k;
+            var raw = new List<TargetArm>(total);
+            var c1 = arena.Const(1, 1);
+            var c0 = arena.Const(0, 1);
+
+            for (int mask = 0; mask < total; mask++)
+            {
+                var subs = new Dictionary<int, IrExpr>(k * 2);
+                IrExpr guard = arena.Const(1, 1);
+
+                for (int i = 0; i < k; i++)
+                {
+                    bool bit = ((mask >> i) & 1) != 0;
+                    var grp = decisions[i];
+                    IrExpr tVal = bit ? c1 : c0;
+                    IrExpr fVal = bit ? c0 : c1;
+                    foreach (var tn in grp.TrueNodes)
+                        subs[tn.Id] = tn.Bits == 1 ? tVal : arena.Const(bit ? 1UL : 0UL, tn.Bits);
+                    foreach (var fn in grp.FalseNodes)
+                        subs[fn.Id] = fn.Bits == 1 ? fVal : arena.Const(bit ? 0UL : 1UL, fn.Bits);
+                    guard = arena.And(guard, bit ? grp.Canonical : arena.Not(grp.Canonical));
+                }
+
+                var subbed = arena.Substitute(expr, subs, new Dictionary<int, IrExpr>());
+                var simp = MbaSimplifier.Simplify(arena, subbed);
+                if (!simp.IsConst)
+                {
+                    arms = [];
+                    return false;
+                }
+
+                raw.Add(new TargetArm(
+                    MbaSimplifier.Simplify(arena, guard),
+                    simp.ConcreteValue,
+                    subs));
+            }
+
+            arms = MergeIdenticalTargets(arena, raw);
+            return arms.Count > 0;
         }
 
         private static bool TrySplitSelectTree(
@@ -131,79 +216,6 @@ namespace TraceViewer.Core.Analysis.Devirtualizer.Static
             return arms.Count > 0;
         }
 
-        private static bool TrySplitWithKDecisions(
-            IrArena arena,
-            IrExpr expr,
-            List<IrExpr> candidates,
-            int k,
-            out List<TargetArm> arms)
-        {
-            var foundArms = new List<TargetArm>();
-            var chosen = new IrExpr[k];
-
-            bool SearchCombo(int startIdx, int depth)
-            {
-                if (depth == k)
-                    return EvaluateAssignments(arena, expr, chosen, out foundArms);
-
-                int limit = candidates.Count - (k - depth);
-                for (int i = startIdx; i <= limit; i++)
-                {
-                    chosen[depth] = candidates[i];
-                    if (SearchCombo(i + 1, depth + 1))
-                        return true;
-                }
-                return false;
-            }
-
-            bool ok = SearchCombo(0, 0);
-            arms = foundArms;
-            return ok;
-        }
-
-        private static bool EvaluateAssignments(
-            IrArena arena,
-            IrExpr expr,
-            IrExpr[] decisions,
-            out List<TargetArm> arms)
-        {
-            int k = decisions.Length;
-            int total = 1 << k;
-            var raw = new List<TargetArm>(total);
-            var c1 = arena.Const(1, 1);
-            var c0 = arena.Const(0, 1);
-
-            for (int mask = 0; mask < total; mask++)
-            {
-                var subs = new Dictionary<int, IrExpr>(k);
-                IrExpr guard = arena.Const(1, 1);
-
-                for (int i = 0; i < k; i++)
-                {
-                    bool bit = ((mask >> i) & 1) != 0;
-                    var dec = decisions[i];
-                    subs[dec.Id] = bit ? c1 : c0;
-                    guard = arena.And(guard, bit ? dec : arena.Not(dec));
-                }
-
-                var subbed = arena.Substitute(expr, subs, new Dictionary<int, IrExpr>());
-                var simp = MbaSimplifier.Simplify(arena, subbed);
-                if (!simp.IsConst)
-                {
-                    arms = [];
-                    return false;
-                }
-
-                raw.Add(new TargetArm(
-                    MbaSimplifier.Simplify(arena, guard),
-                    simp.ConcreteValue,
-                    subs));
-            }
-
-            arms = MergeIdenticalTargets(arena, raw);
-            return arms.Count > 0;
-        }
-
         private static List<TargetArm> MergeIdenticalTargets(IrArena arena, List<TargetArm> raw)
         {
             var grouped = new Dictionary<ulong, List<TargetArm>>();
@@ -228,7 +240,6 @@ namespace TraceViewer.Core.Analysis.Devirtualizer.Static
                     guard = arena.Or(guard, list[i].Guard);
                 guard = MbaSimplifier.Simplify(arena, guard);
 
-                // Intersect decision substitutions that agree across all merged sub-arms
                 var commonSubs = new Dictionary<int, IrExpr>();
                 foreach (var kv in list[0].DecisionSubs)
                 {
@@ -236,7 +247,6 @@ namespace TraceViewer.Core.Analysis.Devirtualizer.Static
                         commonSubs[kv.Key] = kv.Value;
                 }
 
-                // If guard is itself a single 1-bit decision root (or Not(root)), record it directly!
                 if (guard.Bits == 1 && guard.HasSymbolicInput)
                 {
                     if (guard.Op == IrOp.Not && guard.A != null)
@@ -251,21 +261,110 @@ namespace TraceViewer.Core.Analysis.Devirtualizer.Static
             return merged;
         }
 
-        private static List<IrExpr> CollectDecisionRoots(IrExpr root, int maxCandidates)
+        private static List<DecisionGroup> CollectDecisionGroups(IrArena arena, IrExpr root, int maxGroups)
         {
-            var result = new List<IrExpr>();
-            var seenResult = new HashSet<int>();
+            var groups = new List<DecisionGroup>();
+            var groupByKey = new Dictionary<(IrOp Op, int A, int B), DecisionGroup>();
             var visited = new HashSet<int>();
             var queue = new Queue<IrExpr>();
             queue.Enqueue(root);
 
-            void AddCandidate(IrExpr? c)
+            void AddCandidate(IrExpr? c, IrExpr? extraZeroOneNode = null)
             {
-                if (c != null && c.Bits == 1 && c.HasSymbolicInput && seenResult.Add(c.Id))
-                    result.Add(c);
+                if (c == null || c.Bits != 1 || !c.HasSymbolicInput)
+                    return;
+
+                bool inverted = false;
+                var inner = c;
+                while (inner.Op == IrOp.Not && inner.A != null)
+                {
+                    inverted = !inverted;
+                    inner = inner.A;
+                }
+
+                (IrOp Op, int A, int B) key;
+                if (inner.Op == IrOp.Eq && inner.A != null && inner.B != null)
+                {
+                    key = (IrOp.Eq, Math.Min(inner.A.Id, inner.B.Id), Math.Max(inner.A.Id, inner.B.Id));
+                }
+                else if (inner.Op == IrOp.Ne && inner.A != null && inner.B != null)
+                {
+                    key = (IrOp.Eq, Math.Min(inner.A.Id, inner.B.Id), Math.Max(inner.A.Id, inner.B.Id));
+                    inverted = !inverted;
+                }
+                else if (inner.Op == IrOp.Ule && inner.A != null && inner.B != null)
+                {
+                    if (inner.B.IsZero)
+                    {
+                        // (x <=u 0) === (x == 0)
+                        key = (IrOp.Eq, Math.Min(inner.A.Id, inner.B.Id), Math.Max(inner.A.Id, inner.B.Id));
+                    }
+                    else
+                    {
+                        // (a <=u b) === !(b <u a)
+                        key = (IrOp.Ult, inner.B.Id, inner.A.Id);
+                        inverted = !inverted;
+                    }
+                }
+                else if (inner.Op == IrOp.Ult && inner.A != null && inner.B != null)
+                {
+                    if (inner.A.IsZero)
+                    {
+                        // (0 <u x) === (x != 0)
+                        key = (IrOp.Eq, Math.Min(inner.A.Id, inner.B.Id), Math.Max(inner.A.Id, inner.B.Id));
+                        inverted = !inverted;
+                    }
+                    else
+                    {
+                        key = (IrOp.Ult, inner.A.Id, inner.B.Id);
+                    }
+                }
+                else if (inner.Op == IrOp.Sle && inner.A != null && inner.B != null)
+                {
+                    // (a <=s b) === !(b <s a)
+                    key = (IrOp.Slt, inner.B.Id, inner.A.Id);
+                    inverted = !inverted;
+                }
+                else if (inner.Op == IrOp.Slt && inner.A != null && inner.B != null)
+                {
+                    key = (IrOp.Slt, inner.A.Id, inner.B.Id);
+                }
+                else
+                {
+                    key = (inner.Op, inner.Id, 0);
+                }
+
+                if (!groupByKey.TryGetValue(key, out var grp))
+                {
+                    if (groups.Count >= maxGroups)
+                        return;
+                    grp = new DecisionGroup { Canonical = inverted ? c : inner };
+                    // Prefer non-inverted inner expression as canonical when first seen via inner
+                    if (inverted && inner.Op == IrOp.Ne)
+                        grp = new DecisionGroup { Canonical = inner };
+                    groupByKey[key] = grp;
+                    groups.Add(grp);
+                }
+
+                if (inverted)
+                {
+                    if (!grp.FalseNodes.Any(x => x.Id == c.Id)) grp.FalseNodes.Add(c);
+                    if (!grp.TrueNodes.Any(x => x.Id == inner.Id))
+                    {
+                        if (c.Op == IrOp.Not) grp.TrueNodes.Add(inner);
+                    }
+                    if (extraZeroOneNode != null && !grp.FalseNodes.Any(x => x.Id == extraZeroOneNode.Id))
+                        grp.FalseNodes.Add(extraZeroOneNode);
+                }
+                else
+                {
+                    if (!grp.TrueNodes.Any(x => x.Id == c.Id)) grp.TrueNodes.Add(c);
+                    if (extraZeroOneNode != null && !grp.TrueNodes.Any(x => x.Id == extraZeroOneNode.Id))
+                        grp.TrueNodes.Add(extraZeroOneNode);
+                }
             }
 
-            while (queue.Count > 0 && visited.Count < 512 && result.Count < maxCandidates)
+            while (queue.Count > 0 && visited.Count < 8192)
             {
                 var n = queue.Dequeue();
                 if (!visited.Add(n.Id)) continue;
@@ -278,13 +377,20 @@ namespace TraceViewer.Core.Analysis.Devirtualizer.Static
                     AddCandidate(n);
                 else if (n.Bits == 1 && n.Op == IrOp.Extract && n.HasSymbolicInput)
                     AddCandidate(n);
+                else if (n.Bits > 1 && n.HasSymbolicInput &&
+                         n.Op != IrOp.ZExt &&
+                         (~n.KnownZero & IrBitMath.Mask(n.Bits)) == 1UL)
+                {
+                    var bit1 = MbaSimplifier.Simplify(arena, arena.Extract(n, 0, 1));
+                    AddCandidate(bit1, n);
+                }
 
                 if (n.A != null) queue.Enqueue(n.A);
                 if (n.B != null) queue.Enqueue(n.B);
                 if (n.C != null) queue.Enqueue(n.C);
             }
 
-            return result;
+            return groups;
         }
     }
 }

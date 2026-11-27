@@ -54,7 +54,12 @@ namespace TraceViewer.Core.Analysis.Devirtualizer.Static
         bool IsImmutableReadOnlyAddress(ulong va);
         bool IsWritableGlobalAddress(ulong va);
         bool IsExecutableAddress(ulong va);
+        bool IsPrimaryCodeAddress(ulong va);
+        bool IsSecondaryExecutableAddress(ulong va);
+        bool TryGetFunctionBounds(ulong va, out ulong beginVa, out ulong endVa);
+        bool IsNoReturnFunction(ulong va);
         bool TryResolveImportAddress(ulong va, out string? importName);
+        string? TryResolveImportThunk(ulong va);
         string? DescribeAddress(ulong va);
         IReadOnlyList<CandidateFunction> FindCandidateVirtualizedFunctions();
     }
@@ -321,9 +326,105 @@ namespace TraceViewer.Core.Analysis.Devirtualizer.Static
             return sec != null && sec.IsExecutable;
         }
 
+        public bool IsPrimaryCodeAddress(ulong va)
+        {
+            var sec = FindSectionForVa(va);
+            return sec != null && sec == PrimaryCodeSection;
+        }
+
+        public bool IsSecondaryExecutableAddress(ulong va)
+        {
+            var sec = FindSectionForVa(va);
+            var primary = PrimaryCodeSection;
+            return sec != null && sec.IsExecutable && primary != null && sec != primary;
+        }
+
+        public bool TryGetFunctionBounds(ulong va, out ulong beginVa, out ulong endVa)
+        {
+            beginVa = 0;
+            endVa = 0;
+            if (va < ImageBase || va >= ImageEnd)
+                return false;
+
+            if (TryFindPdataFunction(va - ImageBase, out uint b, out uint e))
+            {
+                beginVa = ImageBase + b;
+                endVa = ImageBase + e;
+                return true;
+            }
+            return false;
+        }
+
+        public bool IsNoReturnFunction(ulong va)
+        {
+            if (!TryGetFunctionBounds(va, out ulong wBeg, out ulong wEnd) ||
+                va != wBeg || wEnd - wBeg > 0x200)
+            {
+                return false;
+            }
+
+            using var dec = new X86InstructionCache();
+            Span<byte> buf = stackalloc byte[16];
+            ulong cur = wBeg;
+            string lastMnem = "";
+            for (int step = 0; step < 96 && cur < wEnd; step++)
+            {
+                if (!TryReadBytes(cur, buf))
+                    return false;
+                var insn = dec.DecodeBytesNoCache(cur, buf);
+                if (insn.ByteLength <= 0)
+                    return false;
+
+                lastMnem = insn.Mnemonic;
+                if (lastMnem is "ret" or "retn" or "retf")
+                    return false;
+                if ((lastMnem.StartsWith('j') || lastMnem == "call") &&
+                    insn.Operands.Length > 0 && insn.Operands[0].Type == X86OperandType.Immediate &&
+                    IsSecondaryExecutableAddress(unchecked((ulong)insn.Operands[0].Immediate)))
+                {
+                    return false;
+                }
+                if (lastMnem is "int3" or "ud2")
+                    return true;
+
+                cur += (ulong)insn.ByteLength;
+            }
+
+            // Also check immediate post-end byte for MSVC `call throw; int3` right at wEnd
+            if (lastMnem == "call" && TryReadUInt8(wEnd, out byte postByte) && postByte == 0xCC)
+                return true;
+
+            return false;
+        }
+
         public bool TryResolveImportAddress(ulong va, out string? importName)
         {
             return _syntheticImportNames.TryGetValue(va, out importName);
+        }
+
+        public string? TryResolveImportThunk(ulong va)
+        {
+            if (_syntheticImportNames.TryGetValue(va, out string? synth))
+                return synth;
+
+            Span<byte> buf = stackalloc byte[7];
+            if (!TryReadBytes(va, buf[..6]))
+                return null;
+
+            if (buf[0] == 0xFF && buf[1] == 0x25)
+            {
+                ulong slotVa = unchecked(va + 6 + (ulong)(long)BitConverter.ToInt32(buf[2..6]));
+                if (_iatNames.TryGetValue(slotVa, out string? name))
+                    return name;
+            }
+            else if (TryReadBytes(va, buf) && buf[0] == 0x48 && buf[1] == 0xFF && buf[2] == 0x25)
+            {
+                ulong slotVa = unchecked(va + 7 + (ulong)(long)BitConverter.ToInt32(buf[3..7]));
+                if (_iatNames.TryGetValue(slotVa, out string? name))
+                    return name;
+            }
+
+            return null;
         }
 
         public string? DescribeAddress(ulong va)
@@ -375,7 +476,7 @@ namespace TraceViewer.Core.Analysis.Devirtualizer.Static
                     if (insn.ByteLength <= 0)
                         break;
 
-                    if (insn.Mnemonic.StartsWith('j') && insn.Operands.Length > 0 &&
+                    if ((insn.Mnemonic.StartsWith('j') || insn.Mnemonic == "call") && insn.Operands.Length > 0 &&
                         insn.Operands[0].Type == X86OperandType.Immediate)
                     {
                         ulong target = unchecked((ulong)insn.Operands[0].Immediate);
@@ -621,11 +722,26 @@ namespace TraceViewer.Core.Analysis.Devirtualizer.Static
 
         public bool IsExecutableAddress(ulong va) => _codeAndReadOnlyBytes.ContainsKey(va);
 
+        public bool IsPrimaryCodeAddress(ulong va) => _codeAndReadOnlyBytes.ContainsKey(va);
+
+        public bool IsSecondaryExecutableAddress(ulong va) => false;
+
+        public bool TryGetFunctionBounds(ulong va, out ulong beginVa, out ulong endVa)
+        {
+            beginVa = 0;
+            endVa = 0;
+            return false;
+        }
+
+        public bool IsNoReturnFunction(ulong va) => false;
+
         public bool TryResolveImportAddress(ulong va, out string? importName)
         {
             importName = null;
             return false;
         }
+
+        public string? TryResolveImportThunk(ulong va) => null;
 
         public string? DescribeAddress(ulong va) => $"0x{va:X}";
 

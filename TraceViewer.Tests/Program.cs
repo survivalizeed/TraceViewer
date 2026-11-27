@@ -8,14 +8,18 @@ namespace TraceViewer.Tests
 {
     internal static class Program
     {
-        private static int Main()
+        private static int Main(string[] args)
         {
             int failures = 0;
+            bool only5 = args.Any(a => a.Equals("--only5", StringComparison.OrdinalIgnoreCase));
+            bool only6 = args.Any(a => a.Equals("--only6", StringComparison.OrdinalIgnoreCase));
 
             Console.WriteLine("=================================================================");
             Console.WriteLine("  SPESQ BREAKTHROUGH DEVIRT & DIFFERENTIAL EQUIVALENCE TEST SUITE");
             Console.WriteLine("=================================================================\n");
 
+            if (!only5 && !only6)
+            {
             // Test 1: Testing.vmp.exe @ 0x1000 (trace-free complete CFG + loop + if/else)
             string vmp1 = @"F:\Programming\Projects\C++\Testing\x64\Release\Testing.vmp.exe";
             if (File.Exists(vmp1))
@@ -163,6 +167,77 @@ namespace TraceViewer.Tests
             else
             {
                 Console.WriteLine($"[SKIP] Missing {loopTracePath}");
+            }
+            }
+
+            if (!only6)
+            {
+            // Test 5: Real-world C++ binary with SSE/XMM, CRT call-site unwrapping, internal .text calls & IAT thunks
+            string hgineVmp = @"F:\Programming\Projects\C++\hgine_minigame\x64\Release\hgine_minigame.vmp.exe";
+            if (File.Exists(hgineVmp))
+            {
+                Console.WriteLine($"\n[TEST 5] StaticPeDevirtualizer on {hgineVmp} (0x12810 & call-site 0x14E2B)...");
+                foreach (ulong rva in new ulong[] { 0x12810, 0x14E2B })
+                {
+                    var resH = StaticPeDevirtualizer.DevirtualizePe(hgineVmp, rva);
+                    Console.WriteLine($"  RVA 0x{rva:X} => {resH.Summary}");
+                    if (!string.IsNullOrEmpty(resH.ErrorMessage))
+                        Console.WriteLine($"  Error: {resH.ErrorMessage}");
+                    int unresolvedCount = resH.Blocks.Count(b => b.Terminator.Kind == TerminatorKind.Unresolved);
+                    if (unresolvedCount > 0)
+                    {
+                        foreach (var b in resH.Blocks)
+                        {
+                            string preds = string.Join(",", b.Predecessors);
+                            string succs = string.Join(",", b.Successors);
+                            string calls = string.Join(", ", b.Statements.Where(s => s.Kind == StaticStatementKind.Call).Select(s => s.TargetName ?? $"0x{s.TargetVa:X}"));
+                            Console.WriteLine($"    b{b.Id} @ 0x{b.EntryVa:X} preds=[{preds}] succs=[{succs}] insns={b.HostInstructionsExecuted} calls=[{calls}] term={b.Terminator.Kind} {b.Terminator.UnresolvedReason}");
+                        }
+                    }
+                    if (!resH.Success || resH.OptimizedBlockCount == 0 || unresolvedCount > 0)
+                    {
+                        Console.WriteLine($"  [FAIL] hgine_minigame @ 0x{rva:X} had failures/unresolved blocks!");
+                        failures++;
+                    }
+                }
+            }
+            else
+            {
+                Console.WriteLine($"[SKIP] Missing {hgineVmp}");
+            }
+            }
+
+            if (!only5)
+            {
+            // Test 6: Native .text VM interpreter loop & diamond merges (UltimateVM.exe @ 0xB993)
+            string ultimateVm = @"F:\Programming\Projects\C++\UltimateVM\x64\Release\UltimateVM.exe";
+            if (File.Exists(ultimateVm))
+            {
+                Console.WriteLine($"\n[TEST 6] StaticPeDevirtualizer on {ultimateVm} (RVA 0xB993)...");
+                var resU = StaticPeDevirtualizer.DevirtualizePe(ultimateVm, 0xB993);
+                Console.WriteLine($"  RVA 0xB993 => {resU.Summary}");
+                if (!string.IsNullOrEmpty(resU.ErrorMessage))
+                    Console.WriteLine($"  Error: {resU.ErrorMessage}");
+                int unresolvedCount = resU.Blocks.Count(b => b.Terminator.Kind == TerminatorKind.Unresolved);
+                if (unresolvedCount > 0)
+                {
+                    foreach (var b in resU.Blocks.Where(b => b.Terminator.Kind == TerminatorKind.Unresolved).Take(30))
+                    {
+                        string preds = string.Join(",", b.Predecessors);
+                        string succs = string.Join(",", b.Successors);
+                        Console.WriteLine($"    b{b.Id} @ 0x{b.EntryVa:X} preds=[{preds}] succs=[{succs}] insns={b.HostInstructionsExecuted} term={b.Terminator.Kind} {b.Terminator.UnresolvedReason}");
+                    }
+                }
+                if (!resU.Success || resU.OptimizedBlockCount == 0 || resU.LoopCount < 1 || unresolvedCount > 0)
+                {
+                    Console.WriteLine("  [FAIL] UltimateVM @ 0xB993 had failures/unresolved blocks or 0 loops!");
+                    failures++;
+                }
+            }
+            else
+            {
+                Console.WriteLine($"[SKIP] Missing {ultimateVm}");
+            }
             }
 
             Console.WriteLine($"\nTOTAL FAILURES: {failures}");

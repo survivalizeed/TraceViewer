@@ -20,6 +20,8 @@ namespace TraceViewer.Core.Analysis.Devirtualizer.Static
         public const ulong CallerStackHigh = SyntheticRsp0 + 0x4000UL;
         private const uint GprDepsMask = 0xFFFFu;
         private const uint DepFromVmMem = 1u << 16;
+        private const uint DepFromPeMem = 1u << 17;
+        private const ulong NativeCheckpointMask = 0x8000_0000UL;
 
         [Flags]
         private enum FlagMask
@@ -40,6 +42,8 @@ namespace TraceViewer.Core.Analysis.Devirtualizer.Static
         {
             public ulong Rip;
             public IrExpr[] Gprs = new IrExpr[16];
+            public IrExpr[] XmmLo = new IrExpr[16];
+            public IrExpr[] XmmHi = new IrExpr[16];
             public IrExpr CF = null!;
             public IrExpr PF = null!;
             public IrExpr AF = null!;
@@ -71,6 +75,7 @@ namespace TraceViewer.Core.Analysis.Devirtualizer.Static
             public ulong HandlerEntryVsp;
             public uint HandlerEntryConcreteMask;
             public ulong[] HandlerEntryConcreteGprs = new ulong[16];
+            public bool CheckExternalOnEntry;
 
             public ExecState Clone()
             {
@@ -102,9 +107,12 @@ namespace TraceViewer.Core.Analysis.Devirtualizer.Static
                     CurrentVspReg = CurrentVspReg,
                     HandlerEntryRsp = HandlerEntryRsp,
                     HandlerEntryVsp = HandlerEntryVsp,
-                    HandlerEntryConcreteMask = HandlerEntryConcreteMask
+                    HandlerEntryConcreteMask = HandlerEntryConcreteMask,
+                    CheckExternalOnEntry = CheckExternalOnEntry
                 };
                 Array.Copy(Gprs, c.Gprs, 16);
+                Array.Copy(XmmLo, c.XmmLo, 16);
+                Array.Copy(XmmHi, c.XmmHi, 16);
                 Array.Copy(GprDeps, c.GprDeps, 16);
                 Array.Copy(HandlerEntryConcreteGprs, c.HandlerEntryConcreteGprs, 16);
                 return c;
@@ -213,14 +221,19 @@ namespace TraceViewer.Core.Analysis.Devirtualizer.Static
         private readonly Dictionary<ControlCheckpointKey, int> _checkpointToBlockId = new();
         private readonly Dictionary<ulong, HandlerProfile> _handlerProfiles = new();
         private readonly Dictionary<ControlCheckpointKey, (int BlockId, int Step)> _activeCheckpoints = new();
+        private readonly Dictionary<int, List<ControlCheckpointKey>> _blockOwnedCheckpoints = new();
         private readonly HashSet<ControlCheckpointKey> _mandatorySplitPoints = [];
         private readonly Dictionary<int, ExecState> _blockEntrySeeds = new();
         private readonly HashSet<int> _deadBlocks = [];
         private readonly Dictionary<int, List<int>> _ownedForkChildren = new();
-        private readonly Queue<int> _worklist = new();
+        private readonly PriorityQueue<int, int> _worklist = new();
         private readonly HashSet<int> _inWorklist = [];
         private int _totalHostInsns;
         private int _totalHandlers;
+        private ulong _targetEntryVa;
+        private bool _hasTargetBounds;
+        private ulong _targetFuncBeginVa;
+        private ulong _targetFuncEndVa;
 
         public StaticPartialEvaluator(
             IStaticMemoryImage image,
@@ -236,6 +249,10 @@ namespace TraceViewer.Core.Analysis.Devirtualizer.Static
 
         public (IrArena Arena, List<StaticBasicBlock> Blocks, int TotalHostInsns, int TotalHandlers) Run(ulong entryVa)
         {
+            entryVa = TryUnwrapCallSiteEntry(entryVa);
+            _targetEntryVa = entryVa;
+            _hasTargetBounds = _image.TryGetFunctionBounds(entryVa, out _targetFuncBeginVa, out _targetFuncEndVa);
+
             var initState = CreateInitialEntryState(entryVa);
             var entryBlock = new StaticBasicBlock
             {
@@ -260,6 +277,150 @@ namespace TraceViewer.Core.Analysis.Devirtualizer.Static
             return (_arena, _blocks, _totalHostInsns, _totalHandlers);
         }
 
+        private ulong TryUnwrapCallSiteEntry(ulong va)
+        {
+            Span<byte> buf = stackalloc byte[16];
+            if (!_image.TryReadBytes(va, buf))
+                return va;
+
+            var insn = _decoder.DecodeBytes(va, buf);
+            if (insn.ByteLength <= 0 || insn.Mnemonic != "call" ||
+                insn.Operands.Length == 0 || insn.Operands[0].Type != X86OperandType.Immediate)
+            {
+                return va;
+            }
+
+            ulong calleeVa = unchecked((ulong)insn.Operands[0].Immediate);
+            if (!_image.IsPrimaryCodeAddress(calleeVa) || _image.TryResolveImportThunk(calleeVa) != null)
+                return va;
+
+            // Condition A: callee enters secondary VM section early in its prologue
+            ulong probeVa = calleeVa;
+            for (int step = 0; step < 16; step++)
+            {
+                if (!_image.TryReadBytes(probeVa, buf))
+                    break;
+                var subInsn = _decoder.DecodeBytes(probeVa, buf);
+                if (subInsn.ByteLength <= 0)
+                    break;
+                if ((subInsn.Mnemonic.StartsWith('j') || subInsn.Mnemonic == "call") &&
+                    subInsn.Operands.Length > 0 && subInsn.Operands[0].Type == X86OperandType.Immediate)
+                {
+                    ulong tgt = unchecked((ulong)subInsn.Operands[0].Immediate);
+                    if (_image.IsSecondaryExecutableAddress(tgt))
+                        return calleeVa;
+                }
+                if (subInsn.Mnemonic is "ret" or "retn" or "int3")
+                    break;
+                probeVa += (ulong)subInsn.ByteLength;
+            }
+
+            // Condition B: entryVa is mid-function inside a caller while calleeVa starts its own .pdata entry
+            if (_image.TryGetFunctionBounds(va, out ulong callerBeg, out _) && va > callerBeg &&
+                _image.TryGetFunctionBounds(calleeVa, out ulong calleeBeg, out _) && calleeVa == calleeBeg)
+            {
+                return calleeVa;
+            }
+
+            return va;
+        }
+
+        private bool IsExternalCallTarget(ulong targetVa, out string calleeName)
+        {
+            if (_image.TryResolveImportAddress(targetVa, out string? imp) && !string.IsNullOrEmpty(imp))
+            {
+                calleeName = imp;
+                return true;
+            }
+
+            string? thunkName = _image.TryResolveImportThunk(targetVa);
+            if (!string.IsNullOrEmpty(thunkName))
+            {
+                calleeName = thunkName;
+                return true;
+            }
+
+            if (_image.TryReadUInt8(targetVa, out byte firstOp) && firstOp == 0xCC)
+            {
+                calleeName = "";
+                return false;
+            }
+
+            if (_image.IsPrimaryCodeAddress(targetVa) && targetVa != _targetEntryVa)
+            {
+                bool outside = _hasTargetBounds
+                    ? (targetVa < _targetFuncBeginVa || targetVa >= _targetFuncEndVa)
+                    : (targetVa < _targetEntryVa || targetVa >= _targetEntryVa + 0x80);
+                if (outside)
+                {
+                    if (IsSmallLeafIatWrapper(targetVa))
+                    {
+                        calleeName = "";
+                        return false;
+                    }
+                    calleeName = $"sub_{targetVa:X}";
+                    return true;
+                }
+            }
+
+            calleeName = "";
+            return false;
+        }
+
+        private bool IsSmallLeafIatWrapper(ulong targetVa)
+        {
+            if (!_image.TryGetFunctionBounds(targetVa, out ulong wBeg, out ulong wEnd) ||
+                targetVa != wBeg || wEnd - wBeg > 0x30)
+            {
+                return false;
+            }
+
+            Span<byte> buf = stackalloc byte[16];
+            ulong cur = wBeg;
+            bool hasIatCall = false;
+            bool hasRet = false;
+            for (int step = 0; step < 16 && cur < wEnd; step++)
+            {
+                if (!_image.TryReadBytes(cur, buf))
+                    return false;
+                var insn = _decoder.DecodeBytes(cur, buf);
+                if (insn.ByteLength <= 0)
+                    return false;
+                if (insn.Mnemonic == "call")
+                {
+                    if (insn.Operands.Length > 0 && insn.Operands[0].Type == X86OperandType.Memory &&
+                        insn.Operands[0].Mem.Base is { IsRip: true })
+                    {
+                        hasIatCall = true;
+                    }
+                    else
+                    {
+                        return false;
+                    }
+                }
+                else if (insn.Mnemonic.StartsWith('j') || insn.Mnemonic.StartsWith("loop", StringComparison.Ordinal))
+                {
+                    return false;
+                }
+                else if (insn.Mnemonic is "ret" or "retn")
+                {
+                    hasRet = true;
+                    break;
+                }
+                cur += (ulong)insn.ByteLength;
+            }
+            return hasIatCall && hasRet;
+        }
+
+        private string? ResolveCallDisplayName(ulong targetVa)
+        {
+            if (_image.TryResolveImportThunk(targetVa) is { } thunk)
+                return thunk;
+            if (_image.IsPrimaryCodeAddress(targetVa))
+                return $"sub_{targetVa:X}";
+            return _image.DescribeAddress(targetVa);
+        }
+
         private ExecState CreateInitialEntryState(ulong entryVa)
         {
             var st = new ExecState { Rip = entryVa };
@@ -269,6 +430,8 @@ namespace TraceViewer.Core.Analysis.Devirtualizer.Static
                     ? _arena.Const(SyntheticRsp0, 64)
                     : _arena.SymInput(X86InstructionCache.Gpr64Names[i], 64);
                 st.GprDeps[i] = 1u << i;
+                st.XmmLo[i] = _arena.SymInput($"xmm{i}_lo", 64);
+                st.XmmHi[i] = _arena.SymInput($"xmm{i}_hi", 64);
             }
 
             var initFlags = _arena.SymInput("rflags_init", 64);
@@ -286,7 +449,33 @@ namespace TraceViewer.Core.Analysis.Devirtualizer.Static
         private void Enqueue(int blockId)
         {
             if (_inWorklist.Add(blockId))
-                _worklist.Enqueue(blockId);
+                _worklist.Enqueue(blockId, blockId);
+        }
+
+        private void RegisterActiveCheckpoint(ControlCheckpointKey key, int blockId, int step, bool overwrite)
+        {
+            if (!overwrite && _activeCheckpoints.ContainsKey(key))
+                return;
+            _activeCheckpoints[key] = (blockId, step);
+            if (!_blockOwnedCheckpoints.TryGetValue(blockId, out var list))
+            {
+                list = [];
+                _blockOwnedCheckpoints[blockId] = list;
+            }
+            list.Add(key);
+        }
+
+        private void ClearBlockActiveCheckpoints(int blockId)
+        {
+            if (_blockOwnedCheckpoints.TryGetValue(blockId, out var list))
+            {
+                foreach (var k in list)
+                {
+                    if (_activeCheckpoints.TryGetValue(k, out var owner) && owner.BlockId == blockId)
+                        _activeCheckpoints.Remove(k);
+                }
+                list.Clear();
+            }
         }
 
         private int GetOrCreateBlockForEdge(
@@ -379,8 +568,7 @@ namespace TraceViewer.Core.Analysis.Devirtualizer.Static
                         stack.Push(ch);
                     children.Clear();
                 }
-                foreach (var kv in _activeCheckpoints.Where(x => x.Value.BlockId == id).ToList())
-                    _activeCheckpoints.Remove(kv.Key);
+                ClearBlockActiveCheckpoints(id);
             }
         }
 
@@ -421,6 +609,16 @@ namespace TraceViewer.Core.Analysis.Devirtualizer.Static
                     blk.InputGprs[r] = sym;
                     seed.Gprs[r] = sym;
                 }
+            }
+
+            for (int x = 0; x < 16; x++)
+            {
+                seed.XmmLo[x] = incoming.XmmLo[x].IsConst
+                    ? incoming.XmmLo[x]
+                    : _arena.SymInput($"xmm{x}_lo", 64);
+                seed.XmmHi[x] = incoming.XmmHi[x].IsConst
+                    ? incoming.XmmHi[x]
+                    : _arena.SymInput($"xmm{x}_hi", 64);
             }
 
             var packedFlags = SimplifyFast(incoming.PackRflags(_arena));
@@ -597,8 +795,7 @@ namespace TraceViewer.Core.Analysis.Devirtualizer.Static
             }
 
             // Clear stale activeCheckpoints owned by this block before re-executing
-            foreach (var kv in _activeCheckpoints.Where(x => x.Value.BlockId == blk.Id).ToList())
-                _activeCheckpoints.Remove(kv.Key);
+            ClearBlockActiveCheckpoints(blk.Id);
 
             blk.Statements.Clear();
             blk.OutputVmSlots.Clear();
@@ -631,9 +828,14 @@ namespace TraceViewer.Core.Analysis.Devirtualizer.Static
                     return;
                 }
 
-                if (_image.TryResolveImportAddress(st.Rip, out string? importName) && importName != null)
+                bool checkExt = st.CheckExternalOnEntry;
+                st.CheckExternalOnEntry = false;
+
+                if ((_image.TryResolveImportAddress(st.Rip, out string? extCallee) ||
+                     (checkExt && IsExternalCallTarget(st.Rip, out extCallee))) &&
+                    !string.IsNullOrEmpty(extCallee))
                 {
-                    if (HandleExternalImportCall(blk, st, st.Rip, importName))
+                    if (HandleExternalImportCall(blk, st, st.Rip, extCallee))
                     {
                         if (blk.Terminator.Kind != TerminatorKind.Exit)
                             FinalizeBlockOutputs(blk, st);
@@ -642,8 +844,38 @@ namespace TraceViewer.Core.Analysis.Devirtualizer.Static
                     continue;
                 }
 
+                if (!st.InHandler && _handlerProfiles.Count == 0 && st.CallStack.Count == 0 && st.Gprs[4].IsConst && _image.IsPrimaryCodeAddress(st.Rip))
+                {
+                    var nativeKey = new ControlCheckpointKey(st.Rip, st.Gprs[4].ConcreteValue, 0, NativeCheckpointMask, Array.Empty<ulong>());
+                    if (step == 0)
+                    {
+                        if (blk.EntryCheckpoint == null)
+                            RegisterActiveCheckpoint(nativeKey, blk.Id, handlerStep, overwrite: false);
+                    }
+                    else if (TryMergeOrSplitAtCheckpoint(blk, st, nativeKey, st.Rip, handlerStep))
+                    {
+                        FinalizeBlockOutputs(blk, st);
+                        return;
+                    }
+                }
+
                 if (!_image.TryReadBytes(st.Rip, insnBuf))
                 {
+                    if (TryHandleProtectedExternalCall(blk, st, st.Rip, st.Rip, st.Rip == 0 ? "vmp_imp_null" : $"vmp_imp_{st.Rip:X}", out bool extTerm))
+                    {
+                        if (extTerm)
+                        {
+                            if (blk.Terminator.Kind != TerminatorKind.Exit)
+                                FinalizeBlockOutputs(blk, st);
+                            return;
+                        }
+                        continue;
+                    }
+                    if (st.Rip == 0)
+                    {
+                        FinalizeExitBlock(blk, st);
+                        return;
+                    }
                     blk.Terminator = new StaticBlockTerminator
                     {
                         Kind = TerminatorKind.Unresolved,
@@ -816,6 +1048,7 @@ namespace TraceViewer.Core.Analysis.Devirtualizer.Static
                             st.HandlerCtrlMask |= gprAddrDeps;
                         }
                         value = ReadImmutablePeBytes(cAddr, byteSize);
+                        memDeps = addrDeps | DepFromPeMem;
                         return true;
                     }
                     // Writable PE global or caller stack
@@ -975,6 +1208,86 @@ namespace TraceViewer.Core.Analysis.Devirtualizer.Static
                     var (addrExpr, addrDeps, _) = EvalAddr(op.Mem);
                     WriteMem(addrExpr, addrDeps, Math.Max(1, op.ByteSize), val, srcDeps);
                 }
+            }
+
+            int GetXmmIdx(int opIdx)
+            {
+                if (opIdx < 0 || opIdx >= ops.Length) return -1;
+                var op = ops[opIdx];
+                if (op.Type != X86OperandType.Register || !op.Reg.HasValue) return -1;
+                int bi = op.Reg.Value.BaseIdx;
+                if (bi is >= 24 and < 40) return bi - 24;
+                if (bi is >= 40 and < 56) return bi - 40;
+                return -1;
+            }
+
+            bool TryReadMemExpr(int opIdx, int byteSize, out IrExpr val, out bool forked)
+            {
+                var (addrExpr, addrDeps, seg) = EvalAddr(ops[opIdx].Mem);
+                return TryReadMemOrSplit(addrExpr, addrDeps, byteSize, seg, ops[opIdx].Mem, out val, out _, out forked);
+            }
+
+            void WriteMemExpr(int opIdx, int byteSize, IrExpr val)
+            {
+                var (addrExpr, addrDeps, _) = EvalAddr(ops[opIdx].Mem);
+                WriteMem(addrExpr, addrDeps, byteSize, val, 0);
+            }
+
+            bool TryReadXmm128(int opIdx, out IrExpr lo, out IrExpr hi, out bool forked)
+            {
+                forked = false;
+                int x = GetXmmIdx(opIdx);
+                if (x >= 0)
+                {
+                    lo = st.XmmLo[x];
+                    hi = st.XmmHi[x];
+                    return true;
+                }
+                if (ops[opIdx].Type == X86OperandType.Memory)
+                {
+                    var (addrExpr, addrDeps, seg) = EvalAddr(ops[opIdx].Mem);
+                    if (!TryReadMemOrSplit(addrExpr, addrDeps, 8, seg, ops[opIdx].Mem, out lo, out _, out forked))
+                    {
+                        hi = _arena.Const(0, 64);
+                        return false;
+                    }
+                    var addrHi = _arena.Add(addrExpr, _arena.Const(8, 64));
+                    if (!TryReadMemOrSplit(addrHi, addrDeps, 8, seg, null, out hi, out _, out forked))
+                        return false;
+                    return true;
+                }
+                lo = _arena.Const(0, 64);
+                hi = _arena.Const(0, 64);
+                return true;
+            }
+
+            void WriteXmm128(int opIdx, IrExpr lo, IrExpr hi)
+            {
+                int x = GetXmmIdx(opIdx);
+                if (x >= 0)
+                {
+                    st.XmmLo[x] = lo;
+                    st.XmmHi[x] = hi;
+                    return;
+                }
+                if (ops[opIdx].Type == X86OperandType.Memory)
+                {
+                    var (addrExpr, addrDeps, _) = EvalAddr(ops[opIdx].Mem);
+                    WriteMem(addrExpr, addrDeps, 8, lo, 0);
+                    WriteMem(_arena.Add(addrExpr, _arena.Const(8, 64)), addrDeps, 8, hi, 0);
+                }
+            }
+
+            bool TryReadScalarSse(int opIdx, int scalarBits, out IrExpr val, out bool forked)
+            {
+                forked = false;
+                int x = GetXmmIdx(opIdx);
+                if (x >= 0)
+                {
+                    val = scalarBits == 32 ? _arena.Extract(st.XmmLo[x], 0, 32) : st.XmmLo[x];
+                    return true;
+                }
+                return TryReadMemExpr(opIdx, scalarBits / 8, out val, out forked);
             }
 
             // ==================== EXECUTION SWITCH ====================
@@ -1621,9 +1934,71 @@ namespace TraceViewer.Core.Analysis.Devirtualizer.Static
                     return false;
                 }
 
-                case "movsb" or "movsw" or "movsd" or "movsq":
+                case "movsb" or "movsw" or "movsq":
                 {
-                    int w = m[^1] switch { 'b' => 1, 'w' => 2, 'd' => 4, _ => 8 };
+                    int w = m[^1] switch { 'b' => 1, 'w' => 2, _ => 8 };
+                    ulong count = insn.HasRepPrefix ? (st.Gprs[1].IsConst ? st.Gprs[1].ConcreteValue : 1) : 1;
+                    if (insn.HasRepPrefix && !st.Gprs[1].IsConst)
+                    {
+                        blk.Terminator = new StaticBlockTerminator
+                        {
+                            Kind = TerminatorKind.Unresolved,
+                            UnresolvedReason = $"Symbolic REP {m} count at 0x{curIp:X}",
+                            AtVa = curIp
+                        };
+                        return true;
+                    }
+                    bool backward = st.DF.IsConst && st.DF.IsOne;
+                    for (ulong iter = 0; iter < count && iter < 4096; iter++)
+                    {
+                        if (!TryReadMemOrSplit(st.Gprs[6], st.GprDeps[6], w, null, null, out var val, out uint mvDeps, out bool fk))
+                            return fk;
+                        WriteMem(st.Gprs[7], st.GprDeps[7], w, val, mvDeps);
+                        var step = _arena.Const((ulong)w, 64);
+                        st.Gprs[6] = backward ? _arena.Sub(st.Gprs[6], step) : _arena.Add(st.Gprs[6], step);
+                        st.Gprs[7] = backward ? _arena.Sub(st.Gprs[7], step) : _arena.Add(st.Gprs[7], step);
+                    }
+                    if (insn.HasRepPrefix)
+                    {
+                        st.Gprs[1] = _arena.Const(0, 64);
+                        st.GprDeps[1] = 0;
+                    }
+                    st.Rip = fallthroughIp;
+                    return false;
+                }
+
+                case "movsd" or "vmovsd":
+                {
+                    if (ops.Length >= 2)
+                    {
+                        bool zeroUpper = m == "vmovsd" || ops[1].Type == X86OperandType.Memory;
+                        if (ops.Length >= 3)
+                        {
+                            if (!TryReadScalarSse(1, 64, out var hiSrc, out bool fk1)) return fk1;
+                            if (!TryReadScalarSse(2, 64, out var loSrc, out bool fk2)) return fk2;
+                            WriteXmm128(0, loSrc, _arena.Const(0, 64));
+                        }
+                        else if (ops[0].Type == X86OperandType.Memory)
+                        {
+                            if (!TryReadScalarSse(1, 64, out var s64, out bool fk)) return fk;
+                            WriteMemExpr(0, 8, s64);
+                        }
+                        else
+                        {
+                            if (!TryReadScalarSse(1, 64, out var s64, out bool fk)) return fk;
+                            int dx = GetXmmIdx(0);
+                            if (dx >= 0)
+                            {
+                                st.XmmLo[dx] = s64;
+                                if (zeroUpper) st.XmmHi[dx] = _arena.Const(0, 64);
+                            }
+                        }
+                        st.Rip = fallthroughIp;
+                        return false;
+                    }
+
+                    // 0-operand string movsd (dword copy)
+                    int w = 4;
                     ulong count = insn.HasRepPrefix ? (st.Gprs[1].IsConst ? st.Gprs[1].ConcreteValue : 1) : 1;
                     if (insn.HasRepPrefix && !st.Gprs[1].IsConst)
                     {
@@ -1680,6 +2055,7 @@ namespace TraceViewer.Core.Analysis.Devirtualizer.Static
                     if (ops.Length > 0 && ops[0].Type == X86OperandType.Immediate)
                     {
                         st.Rip = unchecked((ulong)ops[0].Immediate);
+                        st.CheckExternalOnEntry = true;
                         return false;
                     }
 
@@ -1697,14 +2073,21 @@ namespace TraceViewer.Core.Analysis.Devirtualizer.Static
                             FinalizeExitBlock(blk, st);
                             return true;
                         }
-                        if (st.InHandler && (tDeps & GprDepsMask & ~(1u << 4)) == 0 && (tDeps & DepFromVmMem) == 0)
+                        if (st.InHandler && (tDeps & GprDepsMask & ~(1u << 4)) == 0 && (tDeps & (DepFromVmMem | DepFromPeMem)) == 0)
                         {
                             st.Rip = target;
+                            st.CheckExternalOnEntry = true;
                             return false;
                         }
                         if ((tDeps & DepFromVmMem) != 0)
                             st.HandlerLoadsVipFromVmMem = true;
                         st.HandlerCtrlMask |= (tDeps & GprDepsMask);
+                        st.CheckExternalOnEntry = true;
+                        if (_image.TryResolveImportAddress(target, out _) || IsExternalCallTarget(target, out _))
+                        {
+                            st.Rip = target;
+                            return false;
+                        }
                         return HandleDispatchTransition(blk, st, target, ref handlerStep);
                     }
 
@@ -1712,6 +2095,19 @@ namespace TraceViewer.Core.Analysis.Devirtualizer.Static
                     if (BranchTargetExtractor.TrySplitControlTargets(_arena, simpTarget, _image, SyntheticRetAddr, 3, out var arms))
                     {
                         ForkSymbolicBranch(blk, st, curIp, arms, directTargetsOverride: true);
+                        return true;
+                    }
+
+                    if (ContainsDynamicPointerSource(simpTarget) &&
+                        TryHandleProtectedExternalCall(blk, st, 0, curIp, $"imp_dyn_{curIp:X}", out bool extTerm))
+                    {
+                        return extTerm;
+                    }
+
+                    if (ContainsDynamicPointerSource(simpTarget) &&
+                        !ContainsPeCodeAddress(simpTarget))
+                    {
+                        EmitDynamicTailExit(blk, st, curIp, $"imp_tail_{curIp:X}");
                         return true;
                     }
 
@@ -1747,8 +2143,23 @@ namespace TraceViewer.Core.Analysis.Devirtualizer.Static
                     fState.Rip = fallthroughIp;
                     ApplyConditionTruth(fState, cond, isTrue: false);
 
-                    int tId = GetOrCreateBlockForEdge(null, targetIp, tState, forceNewBlock: true, parentBlockId: blk.Id);
-                    int fId = GetOrCreateBlockForEdge(null, fallthroughIp, fState, forceNewBlock: true, parentBlockId: blk.Id);
+                    int tId, fId;
+                    if (!st.InHandler && _handlerProfiles.Count == 0 && st.CallStack.Count == 0 && st.Gprs[4].IsConst &&
+                        _image.IsPrimaryCodeAddress(curIp) &&
+                        _image.IsPrimaryCodeAddress(targetIp) &&
+                        _image.IsPrimaryCodeAddress(fallthroughIp))
+                    {
+                        ulong rspC = st.Gprs[4].ConcreteValue;
+                        var tKey = new ControlCheckpointKey(targetIp, rspC, 0, NativeCheckpointMask, Array.Empty<ulong>());
+                        var fKey = new ControlCheckpointKey(fallthroughIp, rspC, 0, NativeCheckpointMask, Array.Empty<ulong>());
+                        tId = GetOrCreateNativeEdgeTarget(tKey, targetIp, tState);
+                        fId = GetOrCreateNativeEdgeTarget(fKey, fallthroughIp, fState);
+                    }
+                    else
+                    {
+                        tId = GetOrCreateBlockForEdge(null, targetIp, tState, forceNewBlock: true, parentBlockId: blk.Id);
+                        fId = GetOrCreateBlockForEdge(null, fallthroughIp, fState, forceNewBlock: true, parentBlockId: blk.Id);
+                    }
 
                     blk.Terminator = new StaticBlockTerminator
                     {
@@ -1770,9 +2181,9 @@ namespace TraceViewer.Core.Analysis.Devirtualizer.Static
                         ? unchecked((ulong)ops[0].Immediate)
                         : null;
 
-                    if (immTarget.HasValue && _image.IsExecutableAddress(immTarget.Value))
+                    if (immTarget.HasValue && immTarget.Value != _targetEntryVa && _image.IsExecutableAddress(immTarget.Value) && !IsExternalCallTarget(immTarget.Value, out _))
                     {
-                        // Internal call into binary code (e.g. VM_ENTER stub): push return address and step into!
+                        // Internal call into target function or VM stub: push return address and step into!
                         var newRsp = _arena.Sub(st.Gprs[4], _arena.Const(8, 64));
                         st.Gprs[4] = newRsp;
                         WriteMem(newRsp, st.GprDeps[4], 8, _arena.Const(fallthroughIp, 64), 0);
@@ -1785,7 +2196,7 @@ namespace TraceViewer.Core.Analysis.Devirtualizer.Static
                     if (!immTarget.HasValue && ops.Length > 0 && ops[0].Type == X86OperandType.Register && ops[0].Reg is { } callReg)
                     {
                         var regTarget = SimplifyFast(st.ReadSlice(_arena, callReg));
-                        if (regTarget.IsConst && _image.IsExecutableAddress(regTarget.ConcreteValue))
+                        if (regTarget.IsConst && regTarget.ConcreteValue != _targetEntryVa && _image.IsExecutableAddress(regTarget.ConcreteValue) && !IsExternalCallTarget(regTarget.ConcreteValue, out _))
                         {
                             var newRsp = _arena.Sub(st.Gprs[4], _arena.Const(8, 64));
                             st.Gprs[4] = newRsp;
@@ -1794,7 +2205,7 @@ namespace TraceViewer.Core.Analysis.Devirtualizer.Static
                             st.Rip = regTarget.ConcreteValue;
                             return false;
                         }
-                        if (regTarget.IsConst && _image.TryResolveImportAddress(regTarget.ConcreteValue, out _))
+                        if (regTarget.IsConst)
                             targetVa = regTarget.ConcreteValue;
                         else if (regTarget.Op == IrOp.Load && regTarget.A != null && regTarget.A.IsConst)
                             targetVa = regTarget.A.ConcreteValue;
@@ -1806,13 +2217,13 @@ namespace TraceViewer.Core.Analysis.Devirtualizer.Static
                         if (simpCallAddr.IsConst) targetVa = simpCallAddr.ConcreteValue;
                     }
 
-                    // External API / IAT call: emit Call statement, invalidate volatile GPRs & ExtBytes
+                    string? resolvedName = ResolveCallDisplayName(targetVa);
                     var callStmt = new StaticBlockStatement
                     {
                         Kind = StaticStatementKind.Call,
                         OriginVa = curIp,
                         TargetVa = targetVa,
-                        TargetName = _image.DescribeAddress(targetVa),
+                        TargetName = resolvedName,
                         IsSyscall = false
                     };
                     foreach (int argReg in new[] { 1, 2, 8, 9 })
@@ -1822,14 +2233,17 @@ namespace TraceViewer.Core.Analysis.Devirtualizer.Static
                     }
                     blk.Statements.Add(callStmt);
 
-                    // Clobber volatile registers per Windows x64 ABI (rax, rcx, rdx, r8, r9, r10, r11)
-                    foreach (int vReg in new[] { 0, 1, 2, 8, 9, 10, 11 })
-                    {
-                        st.Gprs[vReg] = _arena.SymInput($"call_{targetVa:X}_{X86InstructionCache.Gpr64Names[vReg]}_0x{curIp:X}", 64);
-                        st.GprDeps[vReg] = 0;
-                    }
+                    string shortName = ShortenCalleeName(resolvedName, targetVa);
+                    int callSeq = blk.Statements.Count;
+                    SymbolizeLocalStackOutArgs(st, st.Gprs[4].IsConst ? st.Gprs[4].ConcreteValue + 0x20 : SyntheticRsp0, shortName, callSeq);
+                    ClobberVolatileAbiRegisters(st, shortName, callSeq);
                     st.ExtBytes.Clear();
                     WriteExternalBytes(st, SyntheticRsp0, _arena.Const(SyntheticRetAddr, 64), 8);
+                    if (_image.IsNoReturnFunction(targetVa))
+                    {
+                        FinalizeExitBlock(blk, st);
+                        return true;
+                    }
                     st.Rip = fallthroughIp;
                     return false;
                 }
@@ -1859,15 +2273,22 @@ namespace TraceViewer.Core.Analysis.Devirtualizer.Static
                             st.Rip = target;
                             return false;
                         }
-                        if (st.InHandler && (retDeps & GprDepsMask & ~(1u << 4)) == 0 && (retDeps & DepFromVmMem) == 0)
+                        if (st.InHandler && (retDeps & GprDepsMask & ~(1u << 4)) == 0 && (retDeps & (DepFromVmMem | DepFromPeMem)) == 0)
                         {
                             st.Rip = target;
+                            st.CheckExternalOnEntry = true;
                             return false;
                         }
                         if ((retDeps & DepFromVmMem) != 0)
                             st.HandlerLoadsVipFromVmMem = true;
                         st.HandlerCtrlMask |= (retDeps & GprDepsMask);
                         // VMProtect trampoline RET!
+                        st.CheckExternalOnEntry = true;
+                        if (_image.TryResolveImportAddress(target, out _) || IsExternalCallTarget(target, out _))
+                        {
+                            st.Rip = target;
+                            return false;
+                        }
                         return HandleDispatchTransition(blk, st, target, ref handlerStep);
                     }
 
@@ -1875,6 +2296,19 @@ namespace TraceViewer.Core.Analysis.Devirtualizer.Static
                     if (BranchTargetExtractor.TrySplitControlTargets(_arena, simpRet, _image, SyntheticRetAddr, 3, out var arms))
                     {
                         ForkSymbolicBranch(blk, st, curIp, arms, directTargetsOverride: true);
+                        return true;
+                    }
+
+                    if (ContainsDynamicPointerSource(simpRet) &&
+                        TryHandleProtectedExternalCall(blk, st, 0, curIp, $"imp_dyn_{curIp:X}", out bool extTerm))
+                    {
+                        return extTerm;
+                    }
+
+                    if (ContainsDynamicPointerSource(simpRet) &&
+                        !ContainsPeCodeAddress(simpRet))
+                    {
+                        EmitDynamicTailExit(blk, st, curIp, $"imp_tail_{curIp:X}");
                         return true;
                     }
 
@@ -1887,15 +2321,472 @@ namespace TraceViewer.Core.Analysis.Devirtualizer.Static
                     return true;
                 }
 
+                case "movaps" or "movups" or "movapd" or "movupd" or "movdqa" or "movdqu" or "lddqu" or "movntps" or "movntpd" or "movntdq"
+                  or "vmovaps" or "vmovups" or "vmovapd" or "vmovupd" or "vmovdqa" or "vmovdqu":
+                {
+                    if (!TryReadXmm128(1, out var lo, out var hi, out bool fk)) return fk;
+                    WriteXmm128(0, lo, hi);
+                    st.Rip = fallthroughIp;
+                    return false;
+                }
+
+                case "movss" or "vmovss":
+                {
+                    if (ops.Length >= 3)
+                    {
+                        if (!TryReadXmm128(1, out var dstLo, out _, out bool fk1)) return fk1;
+                        if (!TryReadScalarSse(2, 32, out var src32, out bool fk2)) return fk2;
+                        IrExpr newLo = _arena.Concat(_arena.Extract(dstLo, 32, 32), src32);
+                        WriteXmm128(0, newLo, _arena.Const(0, 64));
+                    }
+                    else if (ops[0].Type == X86OperandType.Memory)
+                    {
+                        if (!TryReadScalarSse(1, 32, out var src32, out bool fk)) return fk;
+                        WriteMemExpr(0, 4, src32);
+                    }
+                    else
+                    {
+                        if (!TryReadScalarSse(1, 32, out var src32, out bool fk)) return fk;
+                        int dx = GetXmmIdx(0);
+                        if (dx >= 0)
+                        {
+                            if (ops[1].Type == X86OperandType.Memory)
+                            {
+                                st.XmmLo[dx] = _arena.ZExt(src32, 64);
+                                st.XmmHi[dx] = _arena.Const(0, 64);
+                            }
+                            else
+                            {
+                                st.XmmLo[dx] = _arena.Concat(_arena.Extract(st.XmmLo[dx], 32, 32), src32);
+                            }
+                        }
+                    }
+                    st.Rip = fallthroughIp;
+                    return false;
+                }
+
+                case "movd" or "vmovd" or "movq" or "vmovq":
+                {
+                    int w = m.EndsWith('q') ? 64 : 32;
+                    int x0 = GetXmmIdx(0);
+                    int x1 = GetXmmIdx(1);
+                    if (x0 >= 0 && x1 < 0)
+                    {
+                        if (!TryReadOp(1, w, out var src, out _, out bool fk)) return fk;
+                        st.XmmLo[x0] = w == 32 ? _arena.ZExt(src, 64) : src;
+                        st.XmmHi[x0] = _arena.Const(0, 64);
+                    }
+                    else if (x1 >= 0 && x0 < 0)
+                    {
+                        IrExpr src = w == 32 ? _arena.Extract(st.XmmLo[x1], 0, 32) : st.XmmLo[x1];
+                        WriteOp(0, src, 0);
+                    }
+                    else if (x0 >= 0 && x1 >= 0)
+                    {
+                        st.XmmLo[x0] = st.XmmLo[x1];
+                        st.XmmHi[x0] = _arena.Const(0, 64);
+                    }
+                    st.Rip = fallthroughIp;
+                    return false;
+                }
+
+                case "movlps" or "movlpd":
+                {
+                    if (ops[0].Type == X86OperandType.Memory)
+                    {
+                        if (!TryReadScalarSse(1, 64, out var lo, out bool fk)) return fk;
+                        WriteMemExpr(0, 8, lo);
+                    }
+                    else
+                    {
+                        if (!TryReadScalarSse(1, 64, out var lo, out bool fk)) return fk;
+                        int dx = GetXmmIdx(0);
+                        if (dx >= 0) st.XmmLo[dx] = lo;
+                    }
+                    st.Rip = fallthroughIp;
+                    return false;
+                }
+
+                case "movhps" or "movhpd":
+                {
+                    if (ops[0].Type == X86OperandType.Memory)
+                    {
+                        int x1 = GetXmmIdx(1);
+                        if (x1 >= 0) WriteMemExpr(0, 8, st.XmmHi[x1]);
+                    }
+                    else
+                    {
+                        if (!TryReadMemExpr(1, 8, out var hi, out bool fk)) return fk;
+                        int dx = GetXmmIdx(0);
+                        if (dx >= 0) st.XmmHi[dx] = hi;
+                    }
+                    st.Rip = fallthroughIp;
+                    return false;
+                }
+
+                case "movlhps":
+                {
+                    int dx = GetXmmIdx(0);
+                    int sx = GetXmmIdx(1);
+                    if (dx >= 0 && sx >= 0)
+                        st.XmmHi[dx] = st.XmmLo[sx];
+                    st.Rip = fallthroughIp;
+                    return false;
+                }
+
+                case "movhlps":
+                {
+                    int dx = GetXmmIdx(0);
+                    int sx = GetXmmIdx(1);
+                    if (dx >= 0 && sx >= 0)
+                        st.XmmLo[dx] = st.XmmHi[sx];
+                    st.Rip = fallthroughIp;
+                    return false;
+                }
+
+                case "xorps" or "xorpd" or "pxor" or "vxorps" or "vxorpd" or "vpxor"
+                  or "orps" or "orpd" or "por" or "vorps" or "vorpd" or "vpor"
+                  or "andps" or "andpd" or "pand" or "vandps" or "vandpd" or "vpand"
+                  or "andnps" or "andnpd" or "pandn" or "vandnps" or "vandnpd" or "vpandn":
+                {
+                    int lhsIdx = ops.Length >= 3 ? 1 : 0;
+                    int rhsIdx = ops.Length >= 3 ? 2 : 1;
+                    if (!TryReadXmm128(lhsIdx, out var aLo, out var aHi, out bool fk0)) return fk0;
+                    if (!TryReadXmm128(rhsIdx, out var bLo, out var bHi, out bool fk1)) return fk1;
+
+                    IrExpr Combine64(IrExpr x, IrExpr y) => m switch
+                    {
+                        var k when k.Contains("xor") => _arena.Xor(x, y),
+                        var k when k.Contains("andn") => _arena.And(_arena.Not(x), y),
+                        var k when k.Contains("and") => _arena.And(x, y),
+                        _ => _arena.Or(x, y)
+                    };
+                    WriteXmm128(0, Combine64(aLo, bLo), Combine64(aHi, bHi));
+                    st.Rip = fallthroughIp;
+                    return false;
+                }
+
+                case "unpcklps" or "vunpcklps":
+                {
+                    int lhsIdx = ops.Length >= 3 ? 1 : 0;
+                    int rhsIdx = ops.Length >= 3 ? 2 : 1;
+                    if (!TryReadXmm128(lhsIdx, out var aLo, out _, out bool fk0)) return fk0;
+                    if (!TryReadXmm128(rhsIdx, out var bLo, out _, out bool fk1)) return fk1;
+                    var a0 = _arena.Extract(aLo, 0, 32);
+                    var a1 = _arena.Extract(aLo, 32, 32);
+                    var b0 = _arena.Extract(bLo, 0, 32);
+                    var b1 = _arena.Extract(bLo, 32, 32);
+                    WriteXmm128(0, _arena.Concat(b0, a0), _arena.Concat(b1, a1));
+                    st.Rip = fallthroughIp;
+                    return false;
+                }
+
+                case "unpckhps" or "vunpckhps":
+                {
+                    int lhsIdx = ops.Length >= 3 ? 1 : 0;
+                    int rhsIdx = ops.Length >= 3 ? 2 : 1;
+                    if (!TryReadXmm128(lhsIdx, out _, out var aHi, out bool fk0)) return fk0;
+                    if (!TryReadXmm128(rhsIdx, out _, out var bHi, out bool fk1)) return fk1;
+                    var a2 = _arena.Extract(aHi, 0, 32);
+                    var a3 = _arena.Extract(aHi, 32, 32);
+                    var b2 = _arena.Extract(bHi, 0, 32);
+                    var b3 = _arena.Extract(bHi, 32, 32);
+                    WriteXmm128(0, _arena.Concat(b2, a2), _arena.Concat(b3, a3));
+                    st.Rip = fallthroughIp;
+                    return false;
+                }
+
+                case "unpcklpd" or "punpcklqdq" or "vunpcklpd" or "vpunpcklqdq":
+                {
+                    int lhsIdx = ops.Length >= 3 ? 1 : 0;
+                    int rhsIdx = ops.Length >= 3 ? 2 : 1;
+                    if (!TryReadXmm128(lhsIdx, out var aLo, out _, out bool fk0)) return fk0;
+                    if (!TryReadXmm128(rhsIdx, out var bLo, out _, out bool fk1)) return fk1;
+                    WriteXmm128(0, aLo, bLo);
+                    st.Rip = fallthroughIp;
+                    return false;
+                }
+
+                case "unpckhpd" or "punpckhqdq" or "vunpckhpd" or "vpunpckhqdq":
+                {
+                    int lhsIdx = ops.Length >= 3 ? 1 : 0;
+                    int rhsIdx = ops.Length >= 3 ? 2 : 1;
+                    if (!TryReadXmm128(lhsIdx, out _, out var aHi, out bool fk0)) return fk0;
+                    if (!TryReadXmm128(rhsIdx, out _, out var bHi, out bool fk1)) return fk1;
+                    WriteXmm128(0, aHi, bHi);
+                    st.Rip = fallthroughIp;
+                    return false;
+                }
+
+                case "addss" or "subss" or "mulss" or "divss" or "minss" or "maxss"
+                  or "vaddss" or "vsubss" or "vmulss" or "vdivss" or "vminss" or "vmaxss"
+                  or "addsd" or "subsd" or "mulsd" or "divsd" or "minsd" or "maxsd"
+                  or "vaddsd" or "vsubsd" or "vmulsd" or "vdivsd" or "vminsd" or "vmaxsd":
+                {
+                    bool isDouble = m.EndsWith("sd", StringComparison.Ordinal);
+                    int bits = isDouble ? 64 : 32;
+                    int lhsIdx = ops.Length >= 3 ? 1 : 0;
+                    int rhsIdx = ops.Length >= 3 ? 2 : 1;
+                    if (!TryReadScalarSse(lhsIdx, bits, out var lhsVal, out bool fk0)) return fk0;
+                    if (!TryReadScalarSse(rhsIdx, bits, out var rhsVal, out bool fk1)) return fk1;
+
+                    var sLhs = SimplifyFast(lhsVal);
+                    var sRhs = SimplifyFast(rhsVal);
+                    IrExpr fpRes;
+                    if (sLhs.IsConst && sRhs.IsConst)
+                    {
+                        fpRes = _arena.Const(EvalScalarFpBinOp(m, isDouble, sLhs.ConcreteValue, sRhs.ConcreteValue), bits);
+                    }
+                    else
+                    {
+                        fpRes = _arena.Opaque(m, bits, 0, -1, [sLhs, sRhs]);
+                    }
+
+                    int dx = GetXmmIdx(0);
+                    if (dx >= 0)
+                    {
+                        st.XmmLo[dx] = isDouble ? fpRes : _arena.Concat(_arena.Extract(st.XmmLo[dx], 32, 32), fpRes);
+                        if (ops.Length >= 3) st.XmmHi[dx] = _arena.Const(0, 64);
+                    }
+                    st.Rip = fallthroughIp;
+                    return false;
+                }
+
+                case "sqrtss" or "sqrtsd" or "vsqrtss" or "vsqrtsd":
+                {
+                    bool isDouble = m.EndsWith("sd", StringComparison.Ordinal);
+                    int bits = isDouble ? 64 : 32;
+                    int srcIdx = ops.Length >= 3 ? 2 : 1;
+                    if (!TryReadScalarSse(srcIdx, bits, out var srcVal, out bool fk)) return fk;
+                    var sSrc = SimplifyFast(srcVal);
+                    IrExpr fpRes = sSrc.IsConst
+                        ? _arena.Const(isDouble
+                            ? (ulong)BitConverter.DoubleToInt64Bits(Math.Sqrt(BitConverter.Int64BitsToDouble(unchecked((long)sSrc.ConcreteValue))))
+                            : unchecked((uint)BitConverter.SingleToInt32Bits(MathF.Sqrt(BitConverter.Int32BitsToSingle(unchecked((int)sSrc.ConcreteValue))))), bits)
+                        : _arena.Opaque(m, bits, 0, -1, [sSrc]);
+                    int dx = GetXmmIdx(0);
+                    if (dx >= 0)
+                        st.XmmLo[dx] = isDouble ? fpRes : _arena.Concat(_arena.Extract(st.XmmLo[dx], 32, 32), fpRes);
+                    st.Rip = fallthroughIp;
+                    return false;
+                }
+
+                case "cvtsi2ss" or "cvtsi2sd" or "vcvtsi2ss" or "vcvtsi2sd":
+                {
+                    bool isDouble = m.EndsWith("sd", StringComparison.Ordinal);
+                    int outBits = isDouble ? 64 : 32;
+                    int srcIdx = ops.Length >= 3 ? 2 : 1;
+                    if (!TryReadOp(srcIdx, 0, out var srcInt, out _, out bool fk)) return fk;
+                    var sInt = SimplifyFast(srcInt);
+                    IrExpr fpRes;
+                    if (sInt.IsConst)
+                    {
+                        long sv = sInt.Bits == 32 ? unchecked((int)sInt.ConcreteValue) : unchecked((long)sInt.ConcreteValue);
+                        fpRes = isDouble
+                            ? _arena.Const(unchecked((ulong)BitConverter.DoubleToInt64Bits((double)sv)), 64)
+                            : _arena.Const(unchecked((uint)BitConverter.SingleToInt32Bits((float)sv)), 32);
+                    }
+                    else
+                    {
+                        fpRes = _arena.Opaque(m, outBits, 0, -1, [sInt]);
+                    }
+                    int dx = GetXmmIdx(0);
+                    if (dx >= 0)
+                    {
+                        st.XmmLo[dx] = isDouble ? fpRes : _arena.Concat(_arena.Extract(st.XmmLo[dx], 32, 32), fpRes);
+                        if (ops.Length >= 3) st.XmmHi[dx] = _arena.Const(0, 64);
+                    }
+                    st.Rip = fallthroughIp;
+                    return false;
+                }
+
+                case "cvtss2si" or "cvttss2si" or "cvtsd2si" or "cvttsd2si"
+                  or "vcvtss2si" or "vcvttss2si" or "vcvtsd2si" or "vcvttsd2si":
+                {
+                    bool fromDouble = m.Contains("sd", StringComparison.Ordinal);
+                    int inBits = fromDouble ? 64 : 32;
+                    int dstBits = Math.Max(32, ops[0].ByteSize * 8);
+                    if (!TryReadScalarSse(1, inBits, out var srcFp, out bool fk)) return fk;
+                    var sFp = SimplifyFast(srcFp);
+                    IrExpr intRes;
+                    if (sFp.IsConst)
+                    {
+                        double dv = fromDouble
+                            ? BitConverter.Int64BitsToDouble(unchecked((long)sFp.ConcreteValue))
+                            : BitConverter.Int32BitsToSingle(unchecked((int)sFp.ConcreteValue));
+                        double rounded = m.Contains("tt", StringComparison.Ordinal) ? Math.Truncate(dv) : Math.Round(dv, MidpointRounding.ToEven);
+                        ulong bitsOut = dstBits == 32 ? unchecked((ulong)(uint)(int)rounded) : unchecked((ulong)(long)rounded);
+                        intRes = _arena.Const(bitsOut, dstBits);
+                    }
+                    else
+                    {
+                        intRes = _arena.Opaque(m, dstBits, 0, -1, [sFp]);
+                    }
+                    WriteOp(0, intRes, 0);
+                    st.Rip = fallthroughIp;
+                    return false;
+                }
+
+                case "cvtss2sd" or "cvtsd2ss" or "vcvtss2sd" or "vcvtsd2ss":
+                {
+                    bool toDouble = m.EndsWith("sd", StringComparison.Ordinal);
+                    int inBits = toDouble ? 32 : 64;
+                    int outBits = toDouble ? 64 : 32;
+                    int srcIdx = ops.Length >= 3 ? 2 : 1;
+                    if (!TryReadScalarSse(srcIdx, inBits, out var srcFp, out bool fk)) return fk;
+                    var sFp = SimplifyFast(srcFp);
+                    IrExpr fpRes;
+                    if (sFp.IsConst)
+                    {
+                        fpRes = toDouble
+                            ? _arena.Const(unchecked((ulong)BitConverter.DoubleToInt64Bits((double)BitConverter.Int32BitsToSingle(unchecked((int)sFp.ConcreteValue)))), 64)
+                            : _arena.Const(unchecked((uint)BitConverter.SingleToInt32Bits((float)BitConverter.Int64BitsToDouble(unchecked((long)sFp.ConcreteValue)))), 32);
+                    }
+                    else
+                    {
+                        fpRes = _arena.Opaque(m, outBits, 0, -1, [sFp]);
+                    }
+                    int dx = GetXmmIdx(0);
+                    if (dx >= 0)
+                        st.XmmLo[dx] = toDouble ? fpRes : _arena.Concat(_arena.Extract(st.XmmLo[dx], 32, 32), fpRes);
+                    st.Rip = fallthroughIp;
+                    return false;
+                }
+
+                case "ucomiss" or "comiss" or "ucomisd" or "comisd"
+                  or "vucomiss" or "vcomiss" or "vucomisd" or "vcomisd":
+                {
+                    bool isDouble = m.EndsWith("sd", StringComparison.Ordinal);
+                    int bits = isDouble ? 64 : 32;
+                    if (!TryReadScalarSse(0, bits, out var aFp, out bool fk0)) return fk0;
+                    if (!TryReadScalarSse(1, bits, out var bFp, out bool fk1)) return fk1;
+                    var sA = SimplifyFast(aFp);
+                    var sB = SimplifyFast(bFp);
+                    st.OF = _arena.Const(0, 1);
+                    st.SF = _arena.Const(0, 1);
+                    st.AF = _arena.Const(0, 1);
+                    if (sA.IsConst && sB.IsConst)
+                    {
+                        double da = isDouble ? BitConverter.Int64BitsToDouble(unchecked((long)sA.ConcreteValue)) : BitConverter.Int32BitsToSingle(unchecked((int)sA.ConcreteValue));
+                        double db = isDouble ? BitConverter.Int64BitsToDouble(unchecked((long)sB.ConcreteValue)) : BitConverter.Int32BitsToSingle(unchecked((int)sB.ConcreteValue));
+                        bool unordered = double.IsNaN(da) || double.IsNaN(db);
+                        st.ZF = _arena.Const((unordered || da == db) ? 1UL : 0UL, 1);
+                        st.PF = _arena.Const(unordered ? 1UL : 0UL, 1);
+                        st.CF = _arena.Const((unordered || da < db) ? 1UL : 0UL, 1);
+                        st.FlagDeps = 0;
+                    }
+                    else
+                    {
+                        st.ZF = _arena.Opaque($"{m}_zf", 1, 0, -1, [sA, sB]);
+                        st.PF = _arena.Opaque($"{m}_pf", 1, 0, -1, [sA, sB]);
+                        st.CF = _arena.Opaque($"{m}_cf", 1, 0, -1, [sA, sB]);
+                        st.FlagDeps = 0;
+                    }
+                    st.Rip = fallthroughIp;
+                    return false;
+                }
+
+                case "pshufd" or "cvtdq2ps" or "cvtps2dq" or "cvttps2dq" or "shufps" or "addps" or "subps" or "mulps" or "divps"
+                  or "vpshufd" or "vcvtdq2ps" or "vcvtps2dq" or "vcvttps2dq" or "vshufps" or "vaddps" or "vsubps" or "vmulps" or "vdivps":
+                {
+                    int x0 = GetXmmIdx(0);
+                    if (x0 >= 0)
+                    {
+                        st.XmmLo[x0] = _arena.Opaque($"{m}_lo", 64, 0, -1, [st.XmmLo[x0]]);
+                        st.XmmHi[x0] = _arena.Opaque($"{m}_hi", 64, 0, -1, [st.XmmHi[x0]]);
+                    }
+                    st.Rip = fallthroughIp;
+                    return false;
+                }
+
+                case "cmpxchg":
+                {
+                    if (!TryReadOp(0, 0, out var dst, out uint dd, out bool fk0)) return fk0;
+                    if (!TryReadOp(1, 0, out var src, out uint ds, out bool fk1)) return fk1;
+                    int w = dst.Bits;
+                    var acc = _arena.Extract(st.Gprs[0], 0, w);
+                    var eq = _arena.Eq(acc, dst);
+                    st.ZF = eq;
+                    SetSubFlags(st, acc, dst, _arena.Sub(acc, dst));
+                    st.ZF = eq;
+                    st.FlagDeps = dd | st.GprDeps[0];
+                    WriteOp(0, _arena.Select(eq, src, dst), dd | ds);
+                    st.WriteSlice(_arena, X86InstructionCache.RegSlices[w switch { 8 => "al", 16 => "ax", 32 => "eax", _ => "rax" }],
+                        _arena.Select(eq, acc, dst));
+                    st.Rip = fallthroughIp;
+                    return false;
+                }
+
+                case "tzcnt" or "lzcnt":
+                {
+                    if (!TryReadOp(1, 0, out var src, out uint ds, out bool fk)) return fk;
+                    var res = m == "tzcnt" ? _arena.Bsf(src) : _arena.Opaque(m, src.Bits, 0, -1, [src]);
+                    WriteOp(0, res, ds);
+                    st.ZF = _arena.Eq(res, _arena.Const(0, src.Bits));
+                    st.CF = _arena.Eq(src, _arena.Const(0, src.Bits));
+                    st.FlagDeps = ds;
+                    st.Rip = fallthroughIp;
+                    return false;
+                }
+
+                case "stmxcsr" or "ldmxcsr" or "vzeroupper" or "vzeroall" or "xgetbv"
+                  or "prefetch" or "prefetcht0" or "prefetcht1" or "prefetcht2" or "prefetchnta" or "prefetchw"
+                  or "clflush" or "clflushopt":
+                {
+                    if (m == "stmxcsr" && ops.Length > 0 && ops[0].Type == X86OperandType.Memory)
+                        WriteMemExpr(0, 4, _arena.Const(0x1F80, 32));
+                    else if (m == "xgetbv")
+                    {
+                        st.Gprs[0] = _arena.Opaque("xgetbv_eax", 64, 0, -1);
+                        st.Gprs[2] = _arena.Opaque("xgetbv_edx", 64, 0, -1);
+                    }
+                    st.Rip = fallthroughIp;
+                    return false;
+                }
+
+                case "int3" or "ud2":
+                {
+                    FinalizeExitBlock(blk, st);
+                    return true;
+                }
+
                 default:
                 {
-                    blk.Terminator = new StaticBlockTerminator
+                    if (m.StartsWith('j') || m.StartsWith("loop", StringComparison.Ordinal) ||
+                        m is "call" or "ret" or "retn" or "retf" or "iret" or "iretd" or "iretq" or "syscall" or "sysenter" or "int" or "into")
                     {
-                        Kind = TerminatorKind.Unresolved,
-                        UnresolvedReason = $"Unsupported mnemonic '{m}' at 0x{curIp:X}",
-                        AtVa = curIp
-                    };
-                    return true;
+                        blk.Terminator = new StaticBlockTerminator
+                        {
+                            Kind = TerminatorKind.Unresolved,
+                            UnresolvedReason = $"Unsupported control-flow mnemonic '{m}' at 0x{curIp:X}",
+                            AtVa = curIp
+                        };
+                        return true;
+                    }
+
+                    // Safe over-approximation for unrecognized non-control-flow instruction:
+                    // symbolize destination operand and continue cleanly.
+                    if (ops.Length > 0)
+                    {
+                        int x0 = GetXmmIdx(0);
+                        if (x0 >= 0)
+                        {
+                            st.XmmLo[x0] = _arena.Opaque($"{m}_lo", 64, 0, -1, [st.XmmLo[x0]]);
+                            st.XmmHi[x0] = _arena.Opaque($"{m}_hi", 64, 0, -1, [st.XmmHi[x0]]);
+                        }
+                        else if (ops[0].Type == X86OperandType.Register && ops[0].Reg is { IsGpr: true } reg0 && reg0.BaseIdx != 4)
+                        {
+                            int bits = Math.Max(8, reg0.BitWidth);
+                            WriteOp(0, _arena.Opaque(m, bits, 0, -1, [st.ReadSlice(_arena, reg0)]), 0);
+                        }
+                        else if (ops[0].Type == X86OperandType.Memory)
+                        {
+                            int sz = Math.Clamp(ops[0].ByteSize, 1, 8);
+                            WriteMemExpr(0, sz, _arena.Opaque(m, sz * 8, 0, -1, [_arena.Const(curIp, 64)]));
+                        }
+                    }
+                    st.Rip = fallthroughIp;
+                    return false;
                 }
             }
         }
@@ -1934,24 +2825,21 @@ namespace TraceViewer.Core.Analysis.Devirtualizer.Static
                 : ReadExternalBytes(st, rspVal, 8, null);
             st.Gprs[4] = _arena.Add(st.Gprs[4], _arena.Const(8, 64));
 
-            int bangIdx = importName.IndexOf('!');
-            string shortName = bangIdx >= 0 && bangIdx + 1 < importName.Length
-                ? importName[(bangIdx + 1)..]
-                : importName;
+            string shortName = ShortenCalleeName(importName, importVa);
             int callSeq = blk.Statements.Count;
 
-            foreach (int vReg in new[] { 0, 1, 2, 8, 9, 10, 11 })
-            {
-                string symName = vReg == 0
-                    ? $"ret_{shortName}_{callSeq}"
-                    : $"call_{shortName}_{X86InstructionCache.Gpr64Names[vReg]}_{callSeq}";
-                st.Gprs[vReg] = _arena.SymInput(symName, 64);
-                st.GprDeps[vReg] = 0;
-            }
+            SymbolizeLocalStackOutArgs(st, rspVal + 0x20, shortName, callSeq);
+            ClobberVolatileAbiRegisters(st, shortName, callSeq);
             st.ExtBytes.Clear();
             WriteExternalBytes(st, SyntheticRsp0, _arena.Const(SyntheticRetAddr, 64), 8);
             st.InHandler = false;
             st.HandlerEntryRip = 0;
+
+            if (_image.IsNoReturnFunction(importVa))
+            {
+                FinalizeExitBlock(blk, st);
+                return true;
+            }
 
             var simpRet = SimplifyFast(retExpr);
             if (!simpRet.IsConst)
@@ -1978,6 +2866,181 @@ namespace TraceViewer.Core.Analysis.Devirtualizer.Static
 
             st.Rip = retVa;
             return false;
+        }
+
+        private bool TryHandleProtectedExternalCall(
+            StaticBasicBlock blk,
+            ExecState st,
+            ulong callTargetVa,
+            ulong originVa,
+            string calleeName,
+            out bool terminated)
+        {
+            terminated = false;
+            if (!st.Gprs[4].IsConst)
+                return false;
+
+            ulong rspVal = st.Gprs[4].ConcreteValue;
+            IrExpr retExpr = IsVmFrameAddr(rspVal)
+                ? ReadVmBytes(st, rspVal, 8)
+                : ReadExternalBytes(st, rspVal, 8, null);
+            var simpRet = SimplifyFast(retExpr);
+            if (!simpRet.IsConst)
+                return false;
+
+            ulong retVa = simpRet.ConcreteValue;
+            if (retVa != SyntheticRetAddr && !_image.IsExecutableAddress(retVa))
+                return false;
+
+            terminated = HandleExternalImportCall(blk, st, callTargetVa != 0 ? callTargetVa : originVa, calleeName);
+            return true;
+        }
+
+        private static bool ContainsDynamicPointerSource(IrExpr root)
+        {
+            var stack = new Stack<IrExpr>();
+            var visited = new HashSet<int>();
+            stack.Push(root);
+            while (stack.Count > 0 && visited.Count < 256)
+            {
+                var cur = stack.Pop();
+                if (!visited.Add(cur.Id))
+                    continue;
+                if (cur.Op is IrOp.Load or IrOp.CallResult or IrOp.Opaque or IrOp.SymReg)
+                    return true;
+                if (cur.A != null) stack.Push(cur.A);
+                if (cur.B != null) stack.Push(cur.B);
+                if (cur.C != null) stack.Push(cur.C);
+            }
+            return false;
+        }
+
+        private bool ContainsPeCodeAddress(IrExpr root)
+        {
+            var stack = new Stack<IrExpr>();
+            var visited = new HashSet<int>();
+            stack.Push(root);
+            while (stack.Count > 0 && visited.Count < 256)
+            {
+                var cur = stack.Pop();
+                if (!visited.Add(cur.Id))
+                    continue;
+                if (cur.Op == IrOp.Const && _image.IsExecutableAddress(cur.ConcreteValue))
+                    return true;
+                if (cur.A != null) stack.Push(cur.A);
+                if (cur.B != null) stack.Push(cur.B);
+                if (cur.C != null) stack.Push(cur.C);
+            }
+            return false;
+        }
+
+        private void EmitDynamicTailExit(StaticBasicBlock blk, ExecState st, ulong originVa, string name)
+        {
+            var callStmt = new StaticBlockStatement
+            {
+                Kind = StaticStatementKind.Call,
+                OriginVa = originVa,
+                TargetVa = originVa,
+                TargetName = name,
+                IsSyscall = false
+            };
+            foreach (int argReg in new[] { 1, 2, 8, 9 })
+                callStmt.CallArgs.Add((X86InstructionCache.Gpr64Names[argReg], SimplifyFast(st.Gprs[argReg])));
+            blk.Statements.Add(callStmt);
+            FinalizeExitBlock(blk, st);
+        }
+
+        private static string ShortenCalleeName(string? name, ulong targetVa)
+        {
+            if (string.IsNullOrWhiteSpace(name))
+                return $"sub_{targetVa:X}";
+            int bangIdx = name.IndexOf('!');
+            return bangIdx >= 0 && bangIdx + 1 < name.Length
+                ? name[(bangIdx + 1)..]
+                : name;
+        }
+
+        private void ClobberVolatileAbiRegisters(ExecState st, string shortName, int callSeq)
+        {
+            foreach (int vReg in new[] { 0, 1, 2, 8, 9, 10, 11 })
+            {
+                string symName = vReg == 0
+                    ? $"ret_{shortName}_{callSeq}"
+                    : $"call_{shortName}_{X86InstructionCache.Gpr64Names[vReg]}_{callSeq}";
+                st.Gprs[vReg] = _arena.SymInput(symName, 64);
+                st.GprDeps[vReg] = 0;
+            }
+            for (int vx = 0; vx < 6; vx++)
+            {
+                st.XmmLo[vx] = _arena.SymInput($"call_{shortName}_xmm{vx}_lo_{callSeq}", 64);
+                st.XmmHi[vx] = _arena.SymInput($"call_{shortName}_xmm{vx}_hi_{callSeq}", 64);
+            }
+        }
+
+        private void SymbolizeLocalStackOutArgs(ExecState st, ulong minLocalAddr, string shortName, int callSeq)
+        {
+            void SymbolizePtr(ulong ptrAddr)
+            {
+                if (ptrAddr >= minLocalAddr && ptrAddr + 8 <= SyntheticRsp0 && IsVmFrameAddr(ptrAddr))
+                {
+                    WriteVmBytes(st, ptrAddr, _arena.SymInput($"out_{shortName}_{ptrAddr:X}_{callSeq}", 64), 8);
+                }
+            }
+
+            foreach (int argReg in new[] { 1, 2, 8, 9 })
+            {
+                if (st.Gprs[argReg].IsConst)
+                    SymbolizePtr(st.Gprs[argReg].ConcreteValue);
+            }
+
+            if (st.Gprs[4].IsConst)
+            {
+                ulong curRsp = st.Gprs[4].ConcreteValue;
+                foreach (ulong off in new ulong[] { 0x20, 0x28 })
+                {
+                    ulong slotAddr = curRsp + off;
+                    if (IsVmFrameAddr(slotAddr))
+                    {
+                        var val = ReadVmBytes(st, slotAddr, 8);
+                        if (val.IsConst)
+                            SymbolizePtr(val.ConcreteValue);
+                    }
+                }
+            }
+        }
+
+        private static ulong EvalScalarFpBinOp(string m, bool isDouble, ulong lhsBits, ulong rhsBits)
+        {
+            if (isDouble)
+            {
+                double a = BitConverter.Int64BitsToDouble(unchecked((long)lhsBits));
+                double b = BitConverter.Int64BitsToDouble(unchecked((long)rhsBits));
+                double r = m switch
+                {
+                    "addsd" or "vaddsd" => a + b,
+                    "subsd" or "vsubsd" => a - b,
+                    "mulsd" or "vmulsd" => a * b,
+                    "divsd" or "vdivsd" => a / b,
+                    "minsd" or "vminsd" => Math.Min(a, b),
+                    _ => Math.Max(a, b)
+                };
+                return unchecked((ulong)BitConverter.DoubleToInt64Bits(r));
+            }
+            else
+            {
+                float a = BitConverter.Int32BitsToSingle(unchecked((int)lhsBits));
+                float b = BitConverter.Int32BitsToSingle(unchecked((int)rhsBits));
+                float r = m switch
+                {
+                    "addss" or "vaddss" => a + b,
+                    "subss" or "vsubss" => a - b,
+                    "mulss" or "vmulss" => a * b,
+                    "divss" or "vdivss" => a / b,
+                    "minss" or "vminss" => MathF.Min(a, b),
+                    _ => MathF.Max(a, b)
+                };
+                return unchecked((uint)BitConverter.SingleToInt32Bits(r));
+            }
         }
 
         private void CaptureHandlerEntrySnapshot(ExecState st, ulong rip)
@@ -2049,7 +3112,7 @@ namespace TraceViewer.Core.Analysis.Devirtualizer.Static
                         !_checkpointToBlockId.ContainsKey(finishedKey) &&
                         !_mandatorySplitPoints.Contains(finishedKey))
                     {
-                        _activeCheckpoints.TryAdd(finishedKey, (blk.Id, handlerStep));
+                        RegisterActiveCheckpoint(finishedKey, blk.Id, handlerStep, overwrite: false);
                     }
                 }
             }
@@ -2075,54 +3138,80 @@ namespace TraceViewer.Core.Analysis.Devirtualizer.Static
                 knownProf.ControlMask != 0)
             {
                 var key = BuildControlCheckpoint(nextHandlerRip, st, knownProf.ControlMask);
-                if (key.MaskedRegValues.Length > 0)
+                if (key.MaskedRegValues.Length > 0 &&
+                    TryMergeOrSplitAtCheckpoint(blk, st, key, nextHandlerRip, handlerStep))
                 {
-                    // Case 1: Known block start or mandatory split point -> terminate this block and jump!
-                    if (_checkpointToBlockId.ContainsKey(key) || _mandatorySplitPoints.Contains(key))
-                    {
-                        int targetId = GetOrCreateBlockForEdge(key, nextHandlerRip, st);
-                        blk.Terminator = new StaticBlockTerminator
-                        {
-                            Kind = TerminatorKind.Jump,
-                            TargetBlockId = targetId,
-                            TargetVa = nextHandlerRip
-                        };
-                        blk.Successors.Add(targetId);
-                        return true;
-                    }
-
-                    // Case 2: Checkpoint was previously seen in the middle of a live block -> split on the fly!
-                    if (_activeCheckpoints.TryGetValue(key, out var owner))
-                    {
-                        if (_deadBlocks.Contains(owner.BlockId))
-                        {
-                            _activeCheckpoints[key] = (blk.Id, handlerStep);
-                        }
-                        else
-                        {
-                            _mandatorySplitPoints.Add(key);
-                            int splitBlockId = GetOrCreateBlockForEdge(key, nextHandlerRip, st);
-
-                            blk.Terminator = new StaticBlockTerminator
-                            {
-                                Kind = TerminatorKind.Jump,
-                                TargetBlockId = splitBlockId,
-                                TargetVa = nextHandlerRip
-                            };
-                            blk.Successors.Add(splitBlockId);
-
-                            // Re-run owner block so it terminates cleanly at `key` and jumps to `splitBlockId`
-                            Enqueue(owner.BlockId);
-                            return true;
-                        }
-                    }
-
-                    // Record this checkpoint inside the current block
-                    _activeCheckpoints[key] = (blk.Id, handlerStep);
+                    return true;
                 }
             }
 
             return false;
+        }
+
+        private bool TryMergeOrSplitAtCheckpoint(
+            StaticBasicBlock blk,
+            ExecState st,
+            ControlCheckpointKey key,
+            ulong targetRip,
+            int handlerStep)
+        {
+            // Case 1: Known block start or mandatory split point -> terminate this block and jump!
+            if (_checkpointToBlockId.ContainsKey(key) || _mandatorySplitPoints.Contains(key))
+            {
+                int targetId = GetOrCreateBlockForEdge(key, targetRip, st);
+                blk.Terminator = new StaticBlockTerminator
+                {
+                    Kind = TerminatorKind.Jump,
+                    TargetBlockId = targetId,
+                    TargetVa = targetRip
+                };
+                blk.Successors.Add(targetId);
+                return true;
+            }
+
+            // Case 2: Checkpoint was previously seen in the middle of a live block -> split on the fly!
+            if (_activeCheckpoints.TryGetValue(key, out var owner))
+            {
+                if (_deadBlocks.Contains(owner.BlockId))
+                {
+                    RegisterActiveCheckpoint(key, blk.Id, handlerStep, overwrite: true);
+                }
+                else
+                {
+                    _mandatorySplitPoints.Add(key);
+                    int splitBlockId = GetOrCreateBlockForEdge(key, targetRip, st);
+
+                    blk.Terminator = new StaticBlockTerminator
+                    {
+                        Kind = TerminatorKind.Jump,
+                        TargetBlockId = splitBlockId,
+                        TargetVa = targetRip
+                    };
+                    blk.Successors.Add(splitBlockId);
+
+                    // Re-run owner block so it terminates cleanly at `key` and jumps to `splitBlockId`
+                    Enqueue(owner.BlockId);
+                    return true;
+                }
+            }
+
+            // Case 3: Record this checkpoint inside the current block
+            RegisterActiveCheckpoint(key, blk.Id, handlerStep, overwrite: true);
+            return false;
+        }
+
+        private int GetOrCreateNativeEdgeTarget(ControlCheckpointKey key, ulong targetVa, ExecState edgeState)
+        {
+            if (!_checkpointToBlockId.ContainsKey(key) &&
+                _activeCheckpoints.TryGetValue(key, out var owner) &&
+                !_deadBlocks.Contains(owner.BlockId))
+            {
+                _mandatorySplitPoints.Add(key);
+                int splitId = GetOrCreateBlockForEdge(key, targetVa, edgeState, forceNewBlock: false);
+                Enqueue(owner.BlockId);
+                return splitId;
+            }
+            return GetOrCreateBlockForEdge(key, targetVa, edgeState, forceNewBlock: false);
         }
 
         private static ControlCheckpointKey BuildControlCheckpoint(ulong handlerRip, ExecState st, uint ctrlMask)
@@ -2187,11 +3276,13 @@ namespace TraceViewer.Core.Analysis.Devirtualizer.Static
                 // Keep arm 0 as True and arm 1 as False
                 var tState = preState.Clone();
                 tState.Rip = directTargetsOverride ? arms[0].ConcreteValue : branchAtIp;
+                tState.CheckExternalOnEntry = directTargetsOverride;
                 ApplyArmDecisions(tState, arms[0]);
                 ForceSplitRegIfSymbolic(tState, arms[0].ConcreteValue);
 
                 var fState = preState.Clone();
                 fState.Rip = directTargetsOverride ? arms[1].ConcreteValue : branchAtIp;
+                fState.CheckExternalOnEntry = directTargetsOverride;
                 ApplyArmDecisions(fState, arms[1]);
                 ForceSplitRegIfSymbolic(fState, arms[1].ConcreteValue);
 
@@ -2217,6 +3308,7 @@ namespace TraceViewer.Core.Analysis.Devirtualizer.Static
             {
                 var aState = preState.Clone();
                 aState.Rip = directTargetsOverride ? arm.ConcreteValue : branchAtIp;
+                aState.CheckExternalOnEntry = directTargetsOverride;
                 ApplyArmDecisions(aState, arm);
                 ForceSplitRegIfSymbolic(aState, arm.ConcreteValue);
                 int aId = GetOrCreateBlockForEdge(null, aState.Rip, aState, forceNewBlock: true, parentBlockId: blk.Id);
@@ -2242,11 +3334,11 @@ namespace TraceViewer.Core.Analysis.Devirtualizer.Static
                 if (FindOrIgnore(kv.Key) is { } origNode)
                 {
                     var simpKey = SimplifyFast(origNode);
-                    if (simpKey.Id != kv.Key)
+                    if (simpKey.Id != kv.Key && simpKey.Bits == kv.Value.Bits)
                         expanded.TryAdd(simpKey.Id, kv.Value);
-                    if (origNode.Op == IrOp.Not && origNode.A != null)
+                    if (origNode.Bits == 1 && origNode.Op == IrOp.Not && origNode.A != null)
                         expanded.TryAdd(origNode.A.Id, _arena.Const(kv.Value.IsOne ? 0UL : 1UL, 1));
-                    if (simpKey.Op == IrOp.Not && simpKey.A != null)
+                    if (simpKey.Bits == 1 && simpKey.Op == IrOp.Not && simpKey.A != null)
                         expanded.TryAdd(simpKey.A.Id, _arena.Const(kv.Value.IsOne ? 0UL : 1UL, 1));
                 }
             }
@@ -2291,6 +3383,11 @@ namespace TraceViewer.Core.Analysis.Devirtualizer.Static
 
             for (int r = 0; r < 16; r++)
                 st.Gprs[r] = SubAndSimplify(st.Gprs[r]);
+            for (int x = 0; x < 16; x++)
+            {
+                st.XmmLo[x] = SubAndSimplify(st.XmmLo[x]);
+                st.XmmHi[x] = SubAndSimplify(st.XmmHi[x]);
+            }
 
             st.CF = SubAndSimplify(st.CF);
             st.PF = SubAndSimplify(st.PF);
