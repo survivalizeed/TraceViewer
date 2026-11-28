@@ -36,14 +36,21 @@ Trace Viewer is a modern C# WPF reverse-engineering environment paired with a na
   - String & Crypto constant detection (e.g. SHA-256, AES)
   - Anti-Debug, PEB/TEB, Syscall & External-Call annotation
 - **Backward Slicing & Forward Taint Analysis:** Track register and memory dependencies backward from a target instruction or taint-propagate forward across registers, flags, and memory.
-- **VM Devirtualizer & Dumpulator Integration:** Built-in trace-based and static PE devirtualization tooling alongside Dumpulator support.
+- **Dumpulator Integration:** Emulate and inspect memory/register states directly inside the workspace.
 
-### 4. Multi-Tab Workspace & Project Persistence
+### 4. Built-in VMProtect Devirtualizer (Trace-Based & Trace-Free Static PE)
+- **Full VMProtect Lifting & Devirtualization:** Automatically lifts virtualized VMProtect x64 functions out of obfuscated VM handler dispatch loops back into clean, human-readable control flow and semantics.
+- **Two Modes — Static PE & Trace-Driven:**
+  - **Trace-Free Static PE Devirtualizer:** Load a protected `.exe`/`.dll` directly — auto-discovers candidate virtualized functions, reconstructs complete CFGs including **loops** and **`if`/`else` branches**, and resolves terminators without even needing a recorded trace.
+  - **Trace-Based Devirtualization & ASLR RVA Resolution:** Jump straight from any trace row (even under ASLR) to the exact underlying function RVA and devirtualize directly from execution traces.
+- **Differential Equivalence Verification:** Automatically validates devirtualized output against the original VM execution oracle (`0` mismatches) so you can trust the lifted logic before patching or rewriting.
+
+### 5. Multi-Tab Workspace & Project Persistence
 - **Multi-Tab Traces:** Open multiple `.trace64` files and live-streamed sessions simultaneously with independent scroll state, bookmarks, notes, and analysis state.
 - **`.tvproj` v3 Archives:** Save and reload entire multi-trace workspaces (including live traces without an external `.trace64` file), comments, basic blocks, hidden rows, and alignment settings.
 - **Trace Renew Engine:** Automatically transfer comments, blocks, bookmarks, and hidden rows from an older trace onto a newly recorded trace across ASLR base shifts and shifted row IDs.
 
-### 5. High-Performance Inspection UI
+### 6. High-Performance Inspection UI
 - **Memory-Efficient Storage:** Checkpoint + copy-on-write delta `TraceRegisterStore` and snapshot-indexed `TraceMemoryState` for instant Stack & Heap inspection at any step.
 - **Multiple Views:** Disassembly view, interactive Control-Flow Graph view, Basic Blocks view, Diff view, Notes, Bookmarks, and QWORD/XMM/YMM register visualizers.
 - **Built-in x86/x64 Reference:** Inline mnemonic briefs and full instruction documentation.
@@ -108,10 +115,6 @@ cmake -S TraceViewerPlugin -B TraceViewerPlugin/build -A x64 `
 
 cmake --build TraceViewerPlugin/build --config Release
 ```
-
-### Creating a Release (GitHub Actions)
-Go to **Actions → Manual Release → Run workflow**, enter a version tag (e.g. `v2.0.0`), and click **Run workflow**. The pipeline automatically builds both `TraceViewer` and `TraceViewerPlugin` (`TraceViewerPlugin.dp64` + `TraceAgent64.dll`), runs `AgentSelfTest.exe`, generates `SHA256SUMS.txt`, and publishes a GitHub Release with all ZIP packages attached.
-
 ---
 
 ## Contributing
