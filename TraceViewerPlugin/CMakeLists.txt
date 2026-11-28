@@ -44,13 +44,11 @@ target_include_directories(TraceViewerPlugin PRIVATE
 
 target_link_directories(TraceViewerPlugin PRIVATE
     "${X64DBG_SDK_DIR}"
-    "${X64DBG_SDK_DIR}/TitanEngine"
 )
 
 target_link_libraries(TraceViewerPlugin PRIVATE
     x64dbg
     x64bridge
-    TitanEngine_x64
     kernel32
     user32
 )

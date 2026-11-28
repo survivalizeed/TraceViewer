@@ -1,6 +1,5 @@
 #include "FastTracer.h"
 #include "_scriptapi_debug.h"
-#include "TitanEngine/TitanEngine.h"
 #include <algorithm>
 #include <cctype>
 #include <cstdio>
@@ -11,6 +10,41 @@ namespace tvbridge
 
     namespace
     {
+        constexpr DWORD kUeSingleShoot = 1;
+        using TitanStepFn = void(__stdcall*)(void(*traceCallBack)());
+        using TitanSetBpxFn = bool(__stdcall*)(ULONG_PTR bpxAddress, DWORD bpxType, void(*bpxCallBack)());
+        using TitanDeleteBpxFn = bool(__stdcall*)(ULONG_PTR bpxAddress);
+        using TitanGetDebugDataFn = void*(__stdcall*)();
+
+        struct TitanApi
+        {
+            TitanStepFn StepInto = nullptr;
+            TitanSetBpxFn SetBPX = nullptr;
+            TitanDeleteBpxFn DeleteBPX = nullptr;
+            TitanGetDebugDataFn GetDebugData = nullptr;
+            bool loaded = false;
+
+            bool EnsureLoaded()
+            {
+                if (loaded)
+                    return StepInto && SetBPX && DeleteBPX && GetDebugData;
+                loaded = true;
+                HMODULE hTitan = GetModuleHandleW(L"TitanEngine.dll");
+                if (!hTitan)
+                    return false;
+                StepInto = reinterpret_cast<TitanStepFn>(GetProcAddress(hTitan, "StepInto"));
+                SetBPX = reinterpret_cast<TitanSetBpxFn>(GetProcAddress(hTitan, "SetBPX"));
+                DeleteBPX = reinterpret_cast<TitanDeleteBpxFn>(GetProcAddress(hTitan, "DeleteBPX"));
+                GetDebugData = reinterpret_cast<TitanGetDebugDataFn>(GetProcAddress(hTitan, "GetDebugData"));
+                return StepInto && SetBPX && DeleteBPX && GetDebugData;
+            }
+        };
+
+        TitanApi& GetTitanApi()
+        {
+            static TitanApi api;
+            return api;
+        }
         inline uint64_t ReadGprByIdx(const CONTEXT& ctx, uint8_t idx)
         {
             switch (idx)
@@ -1142,7 +1176,7 @@ namespace tvbridge
 
         if (DbgGetThreadId() != self->m_traceThreadId)
         {
-            StepInto(&FastTracer::TitanStepCallback);
+            GetTitanApi().StepInto(&FastTracer::TitanStepCallback);
             return;
         }
 
@@ -1168,14 +1202,14 @@ namespace tvbridge
             bool hadUserBp = (DbgGetBpxTypeAt(retAddr) & bp_normal) != 0;
             if (!hadUserBp)
             {
-                if (SetBPX(retAddr, UE_SINGLESHOOT, reinterpret_cast<TITANCBSOFTBP>(&FastTracer::TitanApiRetCallback)))
+                if (GetTitanApi().SetBPX(retAddr, kUeSingleShoot, &FastTracer::TitanApiRetCallback))
                 {
                     self->m_titanSkipRetAddr = retAddr;
                     // Return WITHOUT StepInto -> runs natively through system DLL until retAddr hits!
                     return;
                 }
                 // If SetBPX failed (e.g. non-writable page), fall back to single-stepping cleanly
-                StepInto(&FastTracer::TitanStepCallback);
+                GetTitanApi().StepInto(&FastTracer::TitanStepCallback);
                 return;
             }
             // User already has a BP at retAddr: let TitanEngine run straight to it (CB_BREAKPOINT will close cleanly)
@@ -1195,7 +1229,7 @@ namespace tvbridge
             return;
         }
 
-        StepInto(&FastTracer::TitanStepCallback);
+        GetTitanApi().StepInto(&FastTracer::TitanStepCallback);
     }
 
     void FastTracer::TitanApiRetCallback()
@@ -1204,7 +1238,7 @@ namespace tvbridge
         if (!self || !self->m_titanActive.load(std::memory_order_acquire))
             return;
 
-        auto* de = static_cast<DEBUG_EVENT*>(GetDebugData());
+        auto* de = static_cast<DEBUG_EVENT*>(GetTitanApi().GetDebugData());
         if (de && de->dwThreadId != self->m_traceThreadId)
             return; // Wrong thread: keep BP armed and resume
 
@@ -1249,12 +1283,12 @@ namespace tvbridge
             bool hadUserBp = (DbgGetBpxTypeAt(nextRet) & bp_normal) != 0;
             if (!hadUserBp)
             {
-                if (SetBPX(nextRet, UE_SINGLESHOOT, reinterpret_cast<TITANCBSOFTBP>(&FastTracer::TitanApiRetCallback)))
+                if (GetTitanApi().SetBPX(nextRet, kUeSingleShoot, &FastTracer::TitanApiRetCallback))
                 {
                     self->m_titanSkipRetAddr = nextRet;
                     return;
                 }
-                StepInto(&FastTracer::TitanStepCallback);
+                GetTitanApi().StepInto(&FastTracer::TitanStepCallback);
                 return;
             }
             return;
@@ -1268,7 +1302,7 @@ namespace tvbridge
             return;
         }
 
-        StepInto(&FastTracer::TitanStepCallback);
+        GetTitanApi().StepInto(&FastTracer::TitanStepCallback);
     }
 
     void FastTracer::OnExternalPauseOrStop(const char* reason)
@@ -1278,7 +1312,7 @@ namespace tvbridge
 
         if (m_titanSkipRetAddr != 0)
         {
-            DeleteBPX(m_titanSkipRetAddr);
+            GetTitanApi().DeleteBPX(m_titanSkipRetAddr);
             m_titanSkipRetAddr = 0;
         }
 
@@ -1359,7 +1393,7 @@ namespace tvbridge
         }
 
         // Fast Path: Direct TitanEngine callback stepping (10x-30x faster than ticnd 0)
-        if (DbgGetDebugEngine() == DebugEngineTitanEngine && m_hProc && m_hThread)
+        if (DbgGetDebugEngine() == DebugEngineTitanEngine && m_hProc && m_hThread && GetTitanApi().EnsureLoaded())
         {
             // If RIP sits on a user software BP, execute one x64dbg step cleanly so TitanEngine steps past INT3 safely
             if ((DbgGetBpxTypeAt(startRip) & bp_normal) != 0)
@@ -1378,7 +1412,7 @@ namespace tvbridge
                     if (!hadUserBp)
                     {
                         m_titanSkipRetAddr = retAddr;
-                        SetBPX(retAddr, UE_SINGLESHOOT, reinterpret_cast<TITANCBSOFTBP>(&FastTracer::TitanApiRetCallback));
+                        GetTitanApi().SetBPX(retAddr, kUeSingleShoot, &FastTracer::TitanApiRetCallback);
                     }
                     Script::Debug::Run();
                     return;
@@ -1409,7 +1443,7 @@ namespace tvbridge
                 if (!hadUserBp)
                 {
                     m_titanSkipRetAddr = retAddr;
-                    SetBPX(retAddr, UE_SINGLESHOOT, reinterpret_cast<TITANCBSOFTBP>(&FastTracer::TitanApiRetCallback));
+                    GetTitanApi().SetBPX(retAddr, kUeSingleShoot, &FastTracer::TitanApiRetCallback);
                 }
                 Script::Debug::Run();
                 return;
@@ -1424,7 +1458,7 @@ namespace tvbridge
 
             s_activeInstance = this;
             m_titanActive.store(true, std::memory_order_release);
-            StepInto(&FastTracer::TitanStepCallback);
+            GetTitanApi().StepInto(&FastTracer::TitanStepCallback);
             Script::Debug::Run();
             return;
         }
