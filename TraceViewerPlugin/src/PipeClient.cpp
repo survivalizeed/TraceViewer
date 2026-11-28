@@ -1,5 +1,4 @@
 #include "PipeClient.h"
-#include <algorithm>
 
 namespace tvbridge
 {
@@ -8,16 +7,14 @@ namespace tvbridge
         Stop();
     }
 
-    void PipeClient::Start(MessageHandler onMessage, ConnectCallback onConnected)
+    void PipeClient::Start(ConnectCallback onConnected)
     {
         Stop();
-        m_onMessage = std::move(onMessage);
         m_onConnected = std::move(onConnected);
         m_stop.store(false, std::memory_order_release);
         m_reconnectRequested.store(false, std::memory_order_release);
         m_hStopEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
 
-        m_readerThread = std::thread(&PipeClient::ReaderThreadProc, this);
         m_writerThread = std::thread(&PipeClient::WriterThreadProc, this);
     }
 
@@ -30,8 +27,6 @@ namespace tvbridge
         ClosePipeHandle();
         m_queueCv.notify_all();
 
-        if (m_readerThread.joinable())
-            m_readerThread.join();
         if (m_writerThread.joinable())
             m_writerThread.join();
 
@@ -49,6 +44,7 @@ namespace tvbridge
     {
         m_reconnectRequested.store(true, std::memory_order_release);
         ClosePipeHandle();
+        m_queueCv.notify_all();
     }
 
     void PipeClient::ClosePipeHandle()
@@ -107,45 +103,6 @@ namespace tvbridge
         return true;
     }
 
-    bool PipeClient::ReadExactOverlapped(HANDLE hPipe, uint8_t* dst, size_t len, HANDLE hEvent)
-    {
-        size_t total = 0;
-        while (total < len && !m_stop.load(std::memory_order_acquire))
-        {
-            ResetEvent(hEvent);
-            OVERLAPPED ov{};
-            ov.hEvent = hEvent;
-
-            DWORD toRead = static_cast<DWORD>(len - total);
-            DWORD readNow = 0;
-            BOOL ok = ReadFile(hPipe, dst + total, toRead, &readNow, &ov);
-            if (!ok)
-            {
-                DWORD err = GetLastError();
-                if (err == ERROR_IO_PENDING)
-                {
-                    HANDLE handles[2] = { m_hStopEvent, hEvent };
-                    DWORD waitRes = WaitForMultipleObjects(2, handles, FALSE, INFINITE);
-                    if (waitRes != WAIT_OBJECT_0 + 1)
-                    {
-                        CancelIoEx(hPipe, &ov);
-                        return false;
-                    }
-                    if (!GetOverlappedResult(hPipe, &ov, &readNow, FALSE))
-                        return false;
-                }
-                else
-                {
-                    return false;
-                }
-            }
-            if (readNow == 0)
-                return false;
-            total += readNow;
-        }
-        return total == len;
-    }
-
     bool PipeClient::WriteAllOverlapped(HANDLE hPipe, const uint8_t* src, size_t len, HANDLE hEvent)
     {
         size_t total = 0;
@@ -185,10 +142,9 @@ namespace tvbridge
         return total == len;
     }
 
-    void PipeClient::ReaderThreadProc()
+    void PipeClient::WriterThreadProc()
     {
-        HANDLE hReadEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
-        std::vector<uint8_t> payloadBuf;
+        HANDLE hWriteEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
 
         while (!m_stop.load(std::memory_order_acquire))
         {
@@ -196,7 +152,7 @@ namespace tvbridge
 
             HANDLE hPipe = CreateFileW(
                 kPipeName,
-                GENERIC_READ | GENERIC_WRITE,
+                GENERIC_WRITE,
                 0,
                 nullptr,
                 OPEN_EXISTING,
@@ -208,9 +164,6 @@ namespace tvbridge
                 WaitForSingleObject(m_hStopEvent, 900);
                 continue;
             }
-
-            DWORD mode = PIPE_READMODE_BYTE;
-            SetNamedPipeHandleState(hPipe, &mode, nullptr, nullptr);
 
             {
                 std::lock_guard lock(m_pipeMutex);
@@ -228,79 +181,48 @@ namespace tvbridge
             }
 
             m_connected.store(true, std::memory_order_release);
-            m_queueCv.notify_all();
 
             if (m_onConnected)
                 m_onConnected();
 
-            while (!m_stop.load(std::memory_order_acquire) && !m_reconnectRequested.load(std::memory_order_acquire))
+            while (!m_stop.load(std::memory_order_acquire) &&
+                   !m_reconnectRequested.load(std::memory_order_acquire) &&
+                   m_connected.load(std::memory_order_acquire))
             {
-                FrameHeader hdr{};
-                if (!ReadExactOverlapped(hPipe, reinterpret_cast<uint8_t*>(&hdr), sizeof(hdr), hReadEvent))
-                    break;
-
-                if (hdr.magic != kBridgeMagic || hdr.payloadLen > (16u * 1024u * 1024u))
-                    break;
-
-                payloadBuf.resize(hdr.payloadLen);
-                if (hdr.payloadLen > 0)
+                std::vector<uint8_t> packet;
                 {
-                    if (!ReadExactOverlapped(hPipe, payloadBuf.data(), hdr.payloadLen, hReadEvent))
-                        break;
-                }
+                    std::unique_lock lock(m_queueMutex);
+                    m_queueCv.wait_for(lock, std::chrono::milliseconds(500), [this]() {
+                        return m_stop.load(std::memory_order_acquire) ||
+                               m_reconnectRequested.load(std::memory_order_acquire) ||
+                               !m_connected.load(std::memory_order_acquire) ||
+                               !m_sendQueue.empty();
+                    });
 
-                if (m_onMessage)
-                    m_onMessage(static_cast<MsgType>(hdr.type), payloadBuf.data(), hdr.payloadLen);
+                    if (m_stop.load(std::memory_order_acquire) ||
+                        m_reconnectRequested.load(std::memory_order_acquire) ||
+                        !m_connected.load(std::memory_order_acquire))
+                    {
+                        break;
+                    }
+                    if (m_sendQueue.empty())
+                        continue;
+
+                    packet = std::move(m_sendQueue.front());
+                    m_sendQueue.pop_front();
+                }
+                m_queueCv.notify_all();
+
+                if (!WriteAllOverlapped(hPipe, packet.data(), packet.size(), hWriteEvent))
+                {
+                    ClosePipeHandle();
+                    break;
+                }
             }
 
             ClosePipeHandle();
-            m_queueCv.notify_all();
-
             if (!m_stop.load(std::memory_order_acquire))
                 WaitForSingleObject(m_hStopEvent, 400);
-        }
-
-        if (hReadEvent)
-            CloseHandle(hReadEvent);
-    }
-
-    void PipeClient::WriterThreadProc()
-    {
-        HANDLE hWriteEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
-
-        while (!m_stop.load(std::memory_order_acquire))
-        {
-            std::vector<uint8_t> packet;
-            {
-                std::unique_lock lock(m_queueMutex);
-                m_queueCv.wait(lock, [this]() {
-                    return m_stop.load(std::memory_order_acquire) ||
-                           (m_connected.load(std::memory_order_acquire) && !m_sendQueue.empty());
-                });
-
-                if (m_stop.load(std::memory_order_acquire))
-                    break;
-                if (!m_connected.load(std::memory_order_acquire) || m_sendQueue.empty())
-                    continue;
-
-                packet = std::move(m_sendQueue.front());
-                m_sendQueue.pop_front();
-            }
-            m_queueCv.notify_all();
-
-            HANDLE hPipe = INVALID_HANDLE_VALUE;
-            {
-                std::lock_guard lock(m_pipeMutex);
-                hPipe = m_hPipe;
-            }
-            if (hPipe == INVALID_HANDLE_VALUE)
-                continue;
-
-            if (!WriteAllOverlapped(hPipe, packet.data(), packet.size(), hWriteEvent))
-            {
-                ClosePipeHandle();
-                m_queueCv.notify_all();
-            }
         }
 
         if (hWriteEvent)

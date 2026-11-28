@@ -15,7 +15,6 @@ namespace tvbridge
     class PipeClient
     {
     public:
-        using MessageHandler = std::function<void(MsgType type, const uint8_t* payload, size_t len)>;
         using ConnectCallback = std::function<void()>;
 
         PipeClient() = default;
@@ -24,7 +23,7 @@ namespace tvbridge
         PipeClient(const PipeClient&) = delete;
         PipeClient& operator=(const PipeClient&) = delete;
 
-        void Start(MessageHandler onMessage, ConnectCallback onConnected = nullptr);
+        void Start(ConnectCallback onConnected = nullptr);
         void Stop();
 
         bool IsConnected() const { return m_connected.load(std::memory_order_acquire); }
@@ -34,15 +33,12 @@ namespace tvbridge
         bool EnqueueRawFrame(std::vector<uint8_t>&& framedPacket, bool blockIfFull = false);
 
     private:
-        void ReaderThreadProc();
         void WriterThreadProc();
         void ClosePipeHandle();
-        bool ReadExactOverlapped(HANDLE hPipe, uint8_t* dst, size_t len, HANDLE hEvent);
         bool WriteAllOverlapped(HANDLE hPipe, const uint8_t* src, size_t len, HANDLE hEvent);
 
-        static constexpr size_t kMaxQueuePackets = 4096;
+        static constexpr size_t kMaxQueuePackets = 2048;
 
-        MessageHandler m_onMessage;
         ConnectCallback m_onConnected;
 
         std::atomic<bool> m_stop{ false };
@@ -57,7 +53,6 @@ namespace tvbridge
         std::condition_variable m_queueCv;
         std::deque<std::vector<uint8_t>> m_sendQueue;
 
-        std::thread m_readerThread;
         std::thread m_writerThread;
     };
 }

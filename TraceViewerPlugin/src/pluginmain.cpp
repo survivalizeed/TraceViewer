@@ -1,5 +1,6 @@
 #include "_plugins.h"
 #include "_scriptapi_debug.h"
+#include "AgentHost.h"
 #include "BridgeProtocol.h"
 #include "FastTracer.h"
 #include "ModuleCache.h"
@@ -12,7 +13,7 @@
 #include <string>
 
 #define PLUGIN_NAME "TraceViewer Bridge"
-#define PLUGIN_VERSION 1
+#define PLUGIN_VERSION 2
 #define SETTING_SECTION "TraceViewerBridge"
 
 namespace
@@ -23,21 +24,21 @@ namespace
 
     enum MenuItemId : int
     {
-        MENU_TRACE_START = 1,
-        MENU_TRACE_STOP = 2,
-        MENU_SET_MAX_STEPS = 3,
-        MENU_SET_STOP_ADDR = 4,
-        MENU_TOGGLE_SKIP_SYS = 5,
-        MENU_TOGGLE_MAIN_ONLY = 6,
-        MENU_TOGGLE_STRINGS = 7,
-        MENU_TOGGLE_XMM = 8,
-        MENU_TRACE_TO_SELECTION = 9,
-        MENU_SYNC_RIP = 10,
-        MENU_RECONNECT = 11,
+        MENU_TRACE_START_JIT = 1,
+        MENU_TRACE_START_SAFE = 2,
+        MENU_TRACE_STOP = 3,
+        MENU_SET_MAX_STEPS = 4,
+        MENU_SET_STOP_ADDR = 5,
+        MENU_TOGGLE_SKIP_SYS = 6,
+        MENU_TOGGLE_MAIN_ONLY = 7,
+        MENU_TOGGLE_STRINGS = 8,
+        MENU_TOGGLE_XMM = 9,
+        MENU_TRACE_TO_SELECTION = 10,
+        MENU_SYNC_RIP = 11,
+        MENU_RECONNECT = 12,
     };
 
-    // Persistent x64dbg-side tracer configuration (0 maxSteps = Unlimited!)
-    uint32_t g_cfgMaxSteps = 0;
+    uint32_t g_cfgMaxSteps = 0; // 0 = Unlimited
     uint64_t g_cfgStopAddr = 0;
     bool g_cfgSkipSystemDlls = true;
     bool g_cfgSkipNonMain = false;
@@ -46,7 +47,8 @@ namespace
 
     tvbridge::ModuleCache g_moduleCache;
     tvbridge::PipeClient g_pipeClient;
-    std::unique_ptr<tvbridge::FastTracer> g_tracer;
+    std::unique_ptr<tvbridge::FastTracer> g_fastTracer;
+    std::unique_ptr<tvbridge::AgentHost> g_agentHost;
 
     void LoadSettings()
     {
@@ -93,13 +95,19 @@ namespace
         _plugin_menuentrysetchecked(g_pluginHandle, MENU_TOGGLE_XMM, g_cfgCaptureXmm);
     }
 
+    bool IsAnyTraceActive()
+    {
+        return (g_agentHost && g_agentHost->IsTracing()) ||
+               (g_fastTracer && g_fastTracer->IsTracing());
+    }
+
     void SendDebugStatePacket(tvbridge::MsgType msgType = tvbridge::MsgType::DebugState)
     {
         if (!g_pipeClient.IsConnected()) return;
 
         bool debugging = DbgIsDebugging();
         bool running = debugging && DbgIsRunning();
-        bool tracing = g_tracer && g_tracer->IsTracing();
+        bool tracing = IsAnyTraceActive();
         uint32_t pid = debugging ? DbgGetProcessId() : 0;
         uint32_t tid = debugging ? DbgGetThreadId() : 0;
         uint64_t rip = (debugging && !running) ? DbgValFromString("cip") : 0;
@@ -149,8 +157,8 @@ namespace
         g_pipeClient.EnqueuePacket(tvbridge::MsgType::StatusLog, payload, false);
     }
 
-    void StartFastTraceWithConfig(bool skipSystemDlls, uint32_t maxSteps, uint64_t stopAddr,
-                                  bool skipNonMain, bool captureXmm, bool captureStrings)
+    void StartUltraFastJitTrace(bool skipSystemDlls, uint32_t maxSteps, uint64_t stopAddr,
+                                bool skipNonMain, bool captureXmm, bool captureStrings)
     {
         if (!DbgIsDebugging())
         {
@@ -164,151 +172,79 @@ namespace
             SendStatusLog("Cannot start trace while debuggee is running. Pause first.");
             return;
         }
-        if (!g_tracer) return;
-
-        tvbridge::TraceStartConfig cfg{};
-        cfg.maxSteps = maxSteps; // 0 = Unlimited!
-        cfg.stopAddress = stopAddr;
-        cfg.skipSystemDlls = skipSystemDlls;
-        cfg.skipNonMainModule = skipNonMain;
-        cfg.captureXmm = captureXmm;
-        cfg.captureApiStrings = captureStrings;
-
-        if (!g_tracer->StartTrace(cfg))
+        if (IsAnyTraceActive())
         {
             _plugin_logputs("[TraceViewerPlugin] A trace is already running.");
-            SendStatusLog("A trace is already running.");
+            return;
         }
-        else
+
+        tvbridge::AgentTraceConfig acfg{};
+        acfg.maxSteps = maxSteps;
+        acfg.stopAddress = stopAddr;
+        acfg.skipSystemDlls = skipSystemDlls;
+        acfg.skipNonMainModule = skipNonMain;
+        acfg.captureXmm = captureXmm;
+        acfg.captureApiStrings = captureStrings;
+
+        if (g_agentHost && g_agentHost->StartTrace(acfg))
         {
-            if (cfg.maxSteps == 0)
-                _plugin_logprintf("[TraceViewerPlugin] Fast live trace started (max=Unlimited, stop=0x%llX, skipSys=%d, mainOnly=%d).\n",
-                    static_cast<unsigned long long>(cfg.stopAddress), cfg.skipSystemDlls ? 1 : 0, cfg.skipNonMainModule ? 1 : 0);
-            else
-                _plugin_logprintf("[TraceViewerPlugin] Fast live trace started (max=%u, stop=0x%llX, skipSys=%d, mainOnly=%d).\n",
-                    cfg.maxSteps, static_cast<unsigned long long>(cfg.stopAddress), cfg.skipSystemDlls ? 1 : 0, cfg.skipNonMainModule ? 1 : 0);
+            DEBUG_ENGINE eng = DbgGetDebugEngine();
+            const char* engName = (eng == DebugEngineTitanEngine) ? "TitanEngine" : (eng == DebugEngineGleeBug ? "GleeBug" : "Unknown");
+            _plugin_logprintf("[TraceViewerPlugin] Ultra-Fast In-Process JIT trace started (engine=%s, max=%u [0=Unlim], stop=0x%llX, skipSys=%d).\n",
+                engName, acfg.maxSteps, static_cast<unsigned long long>(acfg.stopAddress), acfg.skipSystemDlls ? 1 : 0);
+            SendDebugStatePacket();
+            return;
+        }
+
+        _plugin_logputs("[TraceViewerPlugin] In-Process JIT start unavailable; falling back to Safe Debugger trace.");
+        SendStatusLog("In-Process JIT start unavailable; falling back to Safe Debugger trace.");
+
+        // Auto-fallback to Safe TitanEngine trace
+        tvbridge::TraceStartConfig fcfg{};
+        fcfg.maxSteps = maxSteps;
+        fcfg.stopAddress = stopAddr;
+        fcfg.skipSystemDlls = skipSystemDlls;
+        fcfg.skipNonMainModule = skipNonMain;
+        fcfg.captureXmm = captureXmm;
+        fcfg.captureApiStrings = captureStrings;
+        if (g_fastTracer && g_fastTracer->StartTrace(fcfg))
+        {
+            _plugin_logputs("[TraceViewerPlugin] Falling back to Safe TitanEngine trace.");
             SendDebugStatePacket();
         }
     }
 
-    void HandleIncomingMessage(tvbridge::MsgType type, const uint8_t* payload, size_t len)
+    void StartSafeDebuggerTrace(bool skipSystemDlls, uint32_t maxSteps, uint64_t stopAddr,
+                                bool skipNonMain, bool captureXmm, bool captureStrings)
     {
-        using tvbridge::MsgType;
+        if (!DbgIsDebugging() || DbgIsRunning() || IsAnyTraceActive())
+            return;
 
-        switch (type)
+        tvbridge::TraceStartConfig fcfg{};
+        fcfg.maxSteps = maxSteps;
+        fcfg.stopAddress = stopAddr;
+        fcfg.skipSystemDlls = skipSystemDlls;
+        fcfg.skipNonMainModule = skipNonMain;
+        fcfg.captureXmm = captureXmm;
+        fcfg.captureApiStrings = captureStrings;
+
+        if (g_fastTracer && g_fastTracer->StartTrace(fcfg))
         {
-            case MsgType::CmdStartTrace:
-            {
-                if (len < sizeof(tvbridge::CmdStartTracePayload)) break;
-                tvbridge::CmdStartTracePayload req{};
-                std::memcpy(&req, payload, sizeof(req));
-                StartFastTraceWithConfig(
-                    req.skipSystemDlls != 0,
-                    req.maxSteps,
-                    req.stopAddress,
-                    req.skipNonMainModule != 0,
-                    req.captureXmm != 0,
-                    req.captureApiStrings != 0);
-                break;
-            }
-            case MsgType::CmdStopTrace:
-            {
-                if (g_tracer)
-                {
-                    g_tracer->RequestStop();
-                    _plugin_logputs("[TraceViewerPlugin] Stop requested from TraceViewer.");
-                }
-                break;
-            }
-            case MsgType::CmdJumpDisasm:
-            {
-                size_t off = 0;
-                uint64_t addr = 0;
-                if (tvbridge::ReadU64(payload, len, off, addr) && DbgIsDebugging())
-                {
-                    GuiExecuteOnGuiThreadEx([](void* ud) {
-                        duint va = reinterpret_cast<duint>(ud);
-                        GuiDisasmAt(va, DbgValFromString("cip"));
-                        GuiShowCpu();
-                    }, reinterpret_cast<void*>(static_cast<uintptr_t>(addr)));
-                }
-                break;
-            }
-            case MsgType::CmdToggleBp:
-            {
-                size_t off = 0;
-                uint64_t addr = 0;
-                if (tvbridge::ReadU64(payload, len, off, addr) && DbgIsDebugging())
-                {
-                    duint va = static_cast<duint>(addr);
-                    if ((DbgGetBpxTypeAt(va) & bp_normal) != 0)
-                        Script::Debug::DeleteBreakpoint(va);
-                    else
-                        Script::Debug::SetBreakpoint(va);
-
-                    GuiUpdateBreakpointsView();
-                    GuiUpdateDisassemblyView();
-                }
-                break;
-            }
-            case MsgType::CmdSetComment:
-            {
-                size_t off = 0;
-                uint64_t addr = 0;
-                std::string text;
-                if (tvbridge::ReadU64(payload, len, off, addr) &&
-                    tvbridge::ReadStr16(payload, len, off, text) &&
-                    DbgIsDebugging())
-                {
-                    DbgSetCommentAt(static_cast<duint>(addr), text.c_str());
-                    GuiUpdateDisassemblyView();
-                }
-                break;
-            }
-            case MsgType::CmdSyncRequest:
-            {
-                g_moduleCache.Refresh();
-                SendDebugStatePacket(MsgType::DebugState);
-                break;
-            }
-            case MsgType::CmdStepInto:
-            {
-                if (DbgIsDebugging() && !DbgIsRunning() && !(g_tracer && g_tracer->IsTracing()))
-                    DbgCmdExec("sti");
-                break;
-            }
-            case MsgType::CmdStepOver:
-            {
-                if (DbgIsDebugging() && !DbgIsRunning() && !(g_tracer && g_tracer->IsTracing()))
-                    DbgCmdExec("sto");
-                break;
-            }
-            case MsgType::CmdRun:
-            {
-                if (DbgIsDebugging() && !DbgIsRunning() && !(g_tracer && g_tracer->IsTracing()))
-                    DbgCmdExec("run");
-                break;
-            }
-            case MsgType::CmdPause:
-            {
-                if (DbgIsDebugging())
-                {
-                    if (g_tracer && g_tracer->IsTracing())
-                        g_tracer->RequestStop();
-                    else if (DbgIsRunning())
-                        DbgCmdExec("pause");
-                }
-                break;
-            }
-            default:
-                break;
+            _plugin_logputs("[TraceViewerPlugin] Safe TitanEngine trace started.");
+            SendDebugStatePacket();
         }
+    }
+
+    void StopAllTraces()
+    {
+        if (g_agentHost) g_agentHost->RequestStop();
+        if (g_fastTracer) g_fastTracer->RequestStop();
     }
 
     void cbTraceExecute(CBTYPE, void* callbackInfo)
     {
-        if (g_tracer)
-            g_tracer->OnTraceExecute(static_cast<PLUG_CB_TRACEEXECUTE*>(callbackInfo));
+        if (g_fastTracer)
+            g_fastTracer->OnTraceExecute(static_cast<PLUG_CB_TRACEEXECUTE*>(callbackInfo));
     }
 
     void cbInitDebug(CBTYPE, void*)
@@ -319,26 +255,56 @@ namespace
 
     void cbStopDebug(CBTYPE, void*)
     {
-        if (g_tracer) g_tracer->RequestStop();
+        if (g_agentHost && g_agentHost->IsTracing())
+            g_agentHost->ForceStopOnDebugEnd("Debug stopped");
+        if (g_fastTracer && g_fastTracer->IsTracing())
+        {
+            g_fastTracer->RequestStop();
+            g_fastTracer->OnExternalPauseOrStop("Debug stopped");
+        }
         g_moduleCache.Clear();
         SendDebugStatePacket();
     }
 
+    void cbExitProcess(CBTYPE, void*)
+    {
+        if (g_agentHost && g_agentHost->IsTracing())
+            g_agentHost->ForceStopOnDebugEnd("Process exited");
+        if (g_fastTracer && g_fastTracer->IsTracing())
+        {
+            g_fastTracer->RequestStop();
+            g_fastTracer->OnExternalPauseOrStop("Process exited");
+        }
+    }
+
     void cbPauseDebug(CBTYPE, void*)
     {
-        if (g_tracer && g_tracer->IsTracing()) return;
+        if (g_fastTracer && g_fastTracer->IsTitanActive())
+        {
+            g_fastTracer->RequestStop();
+            g_fastTracer->OnExternalPauseOrStop("Paused by debugger/exception");
+        }
         SendDebugStatePacket();
+    }
+
+    void cbBreakpoint(CBTYPE, void*)
+    {
+        if (g_fastTracer && g_fastTracer->IsTitanActive())
+        {
+            g_fastTracer->RequestStop();
+            g_fastTracer->OnExternalPauseOrStop("Hit breakpoint");
+        }
     }
 
     void cbResumeDebug(CBTYPE, void*)
     {
-        if (g_tracer && g_tracer->IsTracing()) return;
+        if (IsAnyTraceActive()) return;
         SendDebugStatePacket();
     }
 
     void cbStepped(CBTYPE, void*)
     {
-        if (g_tracer && g_tracer->IsTracing()) return;
+        if (IsAnyTraceActive()) return;
         SendDebugStatePacket();
     }
 
@@ -354,17 +320,18 @@ namespace
 
         switch (info->hEntry)
         {
-            case MENU_TRACE_START:
-                StartFastTraceWithConfig(
-                    g_cfgSkipSystemDlls,
-                    g_cfgMaxSteps,
-                    g_cfgStopAddr,
-                    g_cfgSkipNonMain,
-                    g_cfgCaptureXmm,
-                    g_cfgCaptureStrings);
+            case MENU_TRACE_START_JIT:
+                StartUltraFastJitTrace(
+                    g_cfgSkipSystemDlls, g_cfgMaxSteps, g_cfgStopAddr,
+                    g_cfgSkipNonMain, g_cfgCaptureXmm, g_cfgCaptureStrings);
+                break;
+            case MENU_TRACE_START_SAFE:
+                StartSafeDebuggerTrace(
+                    g_cfgSkipSystemDlls, g_cfgMaxSteps, g_cfgStopAddr,
+                    g_cfgSkipNonMain, g_cfgCaptureXmm, g_cfgCaptureStrings);
                 break;
             case MENU_TRACE_STOP:
-                if (g_tracer) g_tracer->RequestStop();
+                StopAllTraces();
                 break;
             case MENU_SET_MAX_STEPS:
             {
@@ -375,8 +342,6 @@ namespace
                     g_cfgMaxSteps = static_cast<uint32_t>(std::strtoul(line, nullptr, 0));
                     SaveSettings();
                     RefreshMenuLabels();
-                    _plugin_logprintf("[TraceViewerPlugin] MaxSteps set to %s\n",
-                        g_cfgMaxSteps == 0 ? "Unlimited" : line);
                 }
                 break;
             }
@@ -388,9 +353,7 @@ namespace
                 if (GuiGetLineWindow("TraceViewer Stop Address (0 or empty = None, supports expressions)", line))
                 {
                     if (line[0] == '\0' || std::strcmp(line, "0") == 0)
-                    {
                         g_cfgStopAddr = 0;
-                    }
                     else
                     {
                         bool ok = false;
@@ -398,8 +361,6 @@ namespace
                         g_cfgStopAddr = ok ? static_cast<uint64_t>(evalVal) : std::strtoull(line, nullptr, 16);
                     }
                     RefreshMenuLabels();
-                    _plugin_logprintf("[TraceViewerPlugin] StopAddress set to 0x%llX\n",
-                        static_cast<unsigned long long>(g_cfgStopAddr));
                 }
                 break;
             }
@@ -428,13 +389,9 @@ namespace
                 SELECTIONDATA sel{};
                 if (GuiSelectionGet(GUI_DISASSEMBLY, &sel) && sel.start != 0)
                 {
-                    StartFastTraceWithConfig(
-                        g_cfgSkipSystemDlls,
-                        g_cfgMaxSteps,
-                        sel.start,
-                        g_cfgSkipNonMain,
-                        g_cfgCaptureXmm,
-                        g_cfgCaptureStrings);
+                    StartUltraFastJitTrace(
+                        g_cfgSkipSystemDlls, g_cfgMaxSteps, sel.start,
+                        g_cfgSkipNonMain, g_cfgCaptureXmm, g_cfgCaptureStrings);
                 }
                 break;
             }
@@ -456,10 +413,8 @@ namespace
         bool skipSys = g_cfgSkipSystemDlls;
         uint64_t stopAddr = g_cfgStopAddr;
 
-        if (argc >= 2)
-            maxSteps = static_cast<uint32_t>(std::strtoul(argv[1], nullptr, 0));
-        if (argc >= 3)
-            skipSys = std::atoi(argv[2]) != 0;
+        if (argc >= 2) maxSteps = static_cast<uint32_t>(std::strtoul(argv[1], nullptr, 0));
+        if (argc >= 3) skipSys = std::atoi(argv[2]) != 0;
         if (argc >= 4)
         {
             bool ok = false;
@@ -467,7 +422,18 @@ namespace
             stopAddr = ok ? static_cast<uint64_t>(val) : std::strtoull(argv[3], nullptr, 16);
         }
 
-        StartFastTraceWithConfig(skipSys, maxSteps, stopAddr, g_cfgSkipNonMain, g_cfgCaptureXmm, g_cfgCaptureStrings);
+        StartUltraFastJitTrace(skipSys, maxSteps, stopAddr, g_cfgSkipNonMain, g_cfgCaptureXmm, g_cfgCaptureStrings);
+        return true;
+    }
+
+    bool cmdTvSafe(int argc, char** argv)
+    {
+        uint32_t maxSteps = g_cfgMaxSteps;
+        bool skipSys = g_cfgSkipSystemDlls;
+        uint64_t stopAddr = g_cfgStopAddr;
+        if (argc >= 2) maxSteps = static_cast<uint32_t>(std::strtoul(argv[1], nullptr, 0));
+        if (argc >= 3) skipSys = std::atoi(argv[2]) != 0;
+        StartSafeDebuggerTrace(skipSys, maxSteps, stopAddr, g_cfgSkipNonMain, g_cfgCaptureXmm, g_cfgCaptureStrings);
         return true;
     }
 
@@ -481,31 +447,27 @@ namespace
         bool ok = false;
         duint target = DbgEval(argv[1], &ok);
         uint64_t stopAddr = ok ? static_cast<uint64_t>(target) : std::strtoull(argv[1], nullptr, 16);
-        if (stopAddr == 0)
-        {
-            _plugin_logputs("[TraceViewerPlugin] Invalid target address.");
-            return false;
-        }
-        StartFastTraceWithConfig(g_cfgSkipSystemDlls, g_cfgMaxSteps, stopAddr, g_cfgSkipNonMain, g_cfgCaptureXmm, g_cfgCaptureStrings);
+        if (stopAddr == 0) return false;
+        StartUltraFastJitTrace(g_cfgSkipSystemDlls, g_cfgMaxSteps, stopAddr, g_cfgSkipNonMain, g_cfgCaptureXmm, g_cfgCaptureStrings);
         return true;
     }
 
     bool cmdTvStop(int, char**)
     {
-        if (g_tracer) g_tracer->RequestStop();
+        StopAllTraces();
         return true;
     }
 
     bool cmdTvStatus(int, char**)
     {
-        _plugin_logprintf("[TraceViewerPlugin] Connected=%s, Tracing=%s, Steps=%u, MaxSteps=%u (0=Unlimited), StopAddr=0x%llX, SkipSys=%d, MainOnly=%d\n",
+        uint32_t steps = (g_agentHost && g_agentHost->IsTracing())
+            ? g_agentHost->CurrentStepCount()
+            : (g_fastTracer ? g_fastTracer->CurrentStepCount() : 0u);
+        _plugin_logprintf("[TraceViewerPlugin] Connected=%s, Tracing=%s (%s), Steps=%u\n",
             g_pipeClient.IsConnected() ? "yes" : "no",
-            (g_tracer && g_tracer->IsTracing()) ? "yes" : "no",
-            g_tracer ? g_tracer->CurrentStepCount() : 0u,
-            g_cfgMaxSteps,
-            static_cast<unsigned long long>(g_cfgStopAddr),
-            g_cfgSkipSystemDlls ? 1 : 0,
-            g_cfgSkipNonMain ? 1 : 0);
+            IsAnyTraceActive() ? "yes" : "no",
+            (g_agentHost && g_agentHost->IsTracing()) ? "JIT" : "TitanEngine",
+            steps);
         return true;
     }
 }
@@ -519,12 +481,15 @@ extern "C" __declspec(dllexport) bool pluginit(PLUG_INITSTRUCT* initStruct)
     g_pluginHandle = initStruct->pluginHandle;
 
     LoadSettings();
-    g_tracer = std::make_unique<tvbridge::FastTracer>(g_moduleCache, g_pipeClient);
+    g_fastTracer = std::make_unique<tvbridge::FastTracer>(g_moduleCache, g_pipeClient);
+    g_agentHost = std::make_unique<tvbridge::AgentHost>(g_moduleCache, g_pipeClient);
 
     _plugin_registercallback(g_pluginHandle, CB_TRACEEXECUTE, cbTraceExecute);
     _plugin_registercallback(g_pluginHandle, CB_INITDEBUG, cbInitDebug);
     _plugin_registercallback(g_pluginHandle, CB_STOPDEBUG, cbStopDebug);
+    _plugin_registercallback(g_pluginHandle, CB_EXITPROCESS, cbExitProcess);
     _plugin_registercallback(g_pluginHandle, CB_PAUSEDEBUG, cbPauseDebug);
+    _plugin_registercallback(g_pluginHandle, CB_BREAKPOINT, cbBreakpoint);
     _plugin_registercallback(g_pluginHandle, CB_RESUMEDEBUG, cbResumeDebug);
     _plugin_registercallback(g_pluginHandle, CB_STEPPED, cbStepped);
     _plugin_registercallback(g_pluginHandle, CB_LOADDLL, cbLoadUnloadDll);
@@ -532,31 +497,31 @@ extern "C" __declspec(dllexport) bool pluginit(PLUG_INITSTRUCT* initStruct)
     _plugin_registercallback(g_pluginHandle, CB_MENUENTRY, cbMenuEntry);
 
     _plugin_registercommand(g_pluginHandle, "tvtrace", cmdTvTrace, true);
+    _plugin_registercommand(g_pluginHandle, "tvsafe", cmdTvSafe, true);
     _plugin_registercommand(g_pluginHandle, "tvto", cmdTvTo, true);
     _plugin_registercommand(g_pluginHandle, "tvstop", cmdTvStop, false);
     _plugin_registercommand(g_pluginHandle, "tvstatus", cmdTvStatus, false);
 
-    g_pipeClient.Start(HandleIncomingMessage, []() {
+    g_pipeClient.Start([]() {
         g_moduleCache.Refresh();
         SendDebugStatePacket(tvbridge::MsgType::Hello);
     });
 
-    _plugin_logputs("[TraceViewerPlugin] Initialized. Pipe client connecting to \\\\.\\pipe\\TraceViewerBridge");
+    _plugin_logputs("[TraceViewerPlugin] Initialized (In-Process JIT Agent + Safe TitanEngine Fallback).");
     return true;
 }
 
 extern "C" __declspec(dllexport) bool plugstop()
 {
     _plugin_unregistercommand(g_pluginHandle, "tvtrace");
+    _plugin_unregistercommand(g_pluginHandle, "tvsafe");
     _plugin_unregistercommand(g_pluginHandle, "tvto");
     _plugin_unregistercommand(g_pluginHandle, "tvstop");
     _plugin_unregistercommand(g_pluginHandle, "tvstatus");
 
-    if (g_tracer)
-    {
-        g_tracer->RequestStop();
-        g_tracer.reset();
-    }
+    StopAllTraces();
+    g_agentHost.reset();
+    g_fastTracer.reset();
     g_pipeClient.Stop();
     g_moduleCache.Clear();
     return true;
@@ -567,7 +532,8 @@ extern "C" __declspec(dllexport) void plugsetup(PLUG_SETUPSTRUCT* setupStruct)
     g_hMenu = setupStruct->hMenu;
     g_hMenuDisasm = setupStruct->hMenuDisasm;
 
-    _plugin_menuaddentry(g_hMenu, MENU_TRACE_START, "Start Fast Live Trace");
+    _plugin_menuaddentry(g_hMenu, MENU_TRACE_START_JIT, "Start Ultra-Fast Trace (In-Process JIT)");
+    _plugin_menuaddentry(g_hMenu, MENU_TRACE_START_SAFE, "Start Safe Debugger Trace (TitanEngine)");
     _plugin_menuaddentry(g_hMenu, MENU_TRACE_STOP, "Stop Live Trace");
     _plugin_menuaddseparator(g_hMenu);
     _plugin_menuaddentry(g_hMenu, MENU_SET_MAX_STEPS, "Set Max Steps (Current: Unlimited)...");
@@ -582,10 +548,9 @@ extern "C" __declspec(dllexport) void plugsetup(PLUG_SETUPSTRUCT* setupStruct)
 
     if (g_hMenuDisasm >= 0)
     {
-        _plugin_menuaddentry(g_hMenuDisasm, MENU_TRACE_START, "TraceViewer: Start Fast Live Trace");
+        _plugin_menuaddentry(g_hMenuDisasm, MENU_TRACE_START_JIT, "TraceViewer: Ultra-Fast JIT Trace");
         _plugin_menuaddentry(g_hMenuDisasm, MENU_TRACE_TO_SELECTION, "TraceViewer: Trace Until Here");
         _plugin_menuaddentry(g_hMenuDisasm, MENU_TRACE_STOP, "TraceViewer: Stop Live Trace");
-        _plugin_menuaddentry(g_hMenuDisasm, MENU_SYNC_RIP, "TraceViewer: Sync State");
     }
 
     RefreshMenuLabels();

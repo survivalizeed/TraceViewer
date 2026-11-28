@@ -51,6 +51,12 @@
                     <Border x:Name="Btn_LoadTraceB" Style="{StaticResource ToolbarButtonStyle}" Margin="10,0,0,0" MouseDown="Btn_LoadTraceB_MouseDown" ToolTip="Load a secondary .trace64 file from disk">
                         <TextBlock Text="FROM FILE..." Foreground="White" FontFamily="Consolas" FontWeight="Bold" FontSize="11" Margin="8,4"/>
                     </Border>
+
+                    <Rectangle Width="1" Height="16" Fill="#333333" Margin="10,0" VerticalAlignment="Center"/>
+
+                    <Border x:Name="Btn_ToggleValueDiff" Style="{StaticResource ToolbarButtonStyle}" MouseDown="Btn_ToggleValueDiff_MouseDown" ToolTip="Toggle concrete register &amp; memory value comparison (alongside branch divergences)">
+                        <TextBlock x:Name="Txt_ValueDiffToggle" Text="VALUE DIFF: OFF" Foreground="#CCCCCC" FontFamily="Consolas" FontWeight="Bold" FontSize="11" Margin="8,4"/>
+                    </Border>
                 </StackPanel>
             </DockPanel>
         </Border>
@@ -161,8 +167,8 @@
 
             <!-- Identical Traces State -->
             <StackPanel x:Name="Placeholder_Identical" Grid.Row="1" HorizontalAlignment="Center" VerticalAlignment="Center" Visibility="Collapsed">
-                <TextBlock Text="No divergent branches found." Foreground="#CCCCCC" FontFamily="Consolas" FontWeight="Bold" FontSize="13" HorizontalAlignment="Center" Margin="0,0,0,4"/>
-                <TextBlock Text="Both traces followed the same path at all conditional branches." Foreground="#666666" FontFamily="Consolas" FontSize="12" HorizontalAlignment="Center"/>
+                <TextBlock x:Name="Txt_IdenticalTitle" Text="No divergent branches found." Foreground="#CCCCCC" FontFamily="Consolas" FontWeight="Bold" FontSize="13" HorizontalAlignment="Center" Margin="0,0,0,4"/>
+                <TextBlock x:Name="Txt_IdenticalSub" Text="Both traces followed the same path at all conditional branches." Foreground="#666666" FontFamily="Consolas" FontSize="12" HorizontalAlignment="Center"/>
             </StackPanel>
         </Grid>
 

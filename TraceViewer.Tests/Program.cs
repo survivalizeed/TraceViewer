@@ -15,6 +15,7 @@ using TraceViewer.Core.Analysis;
 using TraceViewer.Core.Analysis.Devirtualizer;
 using TraceViewer.Core.Analysis.Devirtualizer.Static;
 using TraceViewer.Core.Bridge;
+using TraceViewer.Core.Diff;
 
 namespace TraceViewer.Tests
 {
@@ -463,6 +464,14 @@ namespace TraceViewer.Tests
 
                 Console.WriteLine("[VERIFY 9] X64DbgBridge E2E Named Pipe + LiveTraceSession + TraceWriter + v3 .tvproj...");
                 if (!VerifyX64DbgBridgeE2EAndExport(tmpDir))
+                    failures++;
+
+                Console.WriteLine("[VERIFY 10] LiveTraceSession.IngestRawBatch VMP throughput + parity benchmark...");
+                if (!VerifyLiveTraceIngestionThroughput())
+                    failures++;
+
+                Console.WriteLine("[VERIFY 11] BranchDivergenceAnalyzer concrete Value Diff toggle (reg + mem + ASLR filter)...");
+                if (!VerifyBranchValueDiffToggle())
                     failures++;
             }
             finally
@@ -1016,7 +1025,7 @@ namespace TraceViewer.Tests
 
             server.Start();
 
-            using var client = new NamedPipeClientStream(".", testPipe, PipeDirection.InOut, PipeOptions.Asynchronous);
+            using var client = new NamedPipeClientStream(".", testPipe, PipeDirection.Out, PipeOptions.Asynchronous);
             client.Connect(5000);
             if (!connectedTcs.Task.Wait(3000))
             {
@@ -1182,57 +1191,7 @@ namespace TraceViewer.Tests
                 return false;
             }
 
-            // 2. Test Server -> Client commands over pipe
-            server.StartTraceAsync(new StartTraceRequest { MaxSteps = 5000, StopAddress = 0x140005000, SkipSystemDlls = true, SkipNonMainModule = true }).GetAwaiter().GetResult();
-            server.JumpDisasmAsync(0x140001234).GetAwaiter().GetResult();
-            server.SetCommentAsync(0x140001234, "test_cmt").GetAwaiter().GetResult();
-
-            byte[] hdr = new byte[12];
-            BridgeMsgType ReadNextCmd(out byte[] cmdPayload)
-            {
-                int off = 0;
-                while (off < 12)
-                {
-                    int n = client.Read(hdr, off, 12 - off);
-                    if (n <= 0) throw new EndOfStreamException();
-                    off += n;
-                }
-                uint plen = BinaryPrimitives.ReadUInt32LittleEndian(hdr.AsSpan(8, 4));
-                cmdPayload = new byte[plen];
-                int poff = 0;
-                while (poff < cmdPayload.Length)
-                {
-                    int n = client.Read(cmdPayload, poff, cmdPayload.Length - poff);
-                    if (n <= 0) throw new EndOfStreamException();
-                    poff += n;
-                }
-                return (BridgeMsgType)BinaryPrimitives.ReadUInt16LittleEndian(hdr.AsSpan(4, 2));
-            }
-
-            if (ReadNextCmd(out var startCmd) != BridgeMsgType.CmdStartTrace ||
-                BinaryPrimitives.ReadUInt32LittleEndian(startCmd.AsSpan(0, 4)) != 5000 ||
-                BinaryPrimitives.ReadUInt64LittleEndian(startCmd.AsSpan(4, 8)) != 0x140005000UL ||
-                startCmd[12] != 1 || startCmd[13] != 1)
-            {
-                Console.WriteLine("  [FAIL] CmdStartTrace wire check failed");
-                return false;
-            }
-
-            if (ReadNextCmd(out var jumpCmd) != BridgeMsgType.CmdJumpDisasm ||
-                BinaryPrimitives.ReadUInt64LittleEndian(jumpCmd) != 0x140001234UL)
-            {
-                Console.WriteLine("  [FAIL] CmdJumpDisasm wire check failed");
-                return false;
-            }
-
-            if (ReadNextCmd(out var cmtCmd) != BridgeMsgType.CmdSetComment ||
-                BinaryPrimitives.ReadUInt64LittleEndian(cmtCmd.AsSpan(0, 8)) != 0x140001234UL)
-            {
-                Console.WriteLine("  [FAIL] CmdSetComment wire check failed");
-                return false;
-            }
-
-            // 3. Test TraceWriter -> TraceLoader round-trip
+            // 2. Test TraceWriter -> TraceLoader round-trip
             string exportedPath = Path.Combine(tmpDir, "exported_live.trace64");
             TraceWriter.WriteX64dbgTrace(session.Document.TraceData, exportedPath);
             var reloaded = TraceLoader.OpenX64dbgTrace(exportedPath);
@@ -1274,6 +1233,278 @@ namespace TraceViewer.Tests
 
             session.Dispose();
             Console.WriteLine("  [PASS] Named Pipe E2E + LiveTraceSession + TraceWriter + v3 .tvproj persistence verified.");
+            return true;
+        }
+
+        private static bool VerifyLiveTraceIngestionThroughput()
+        {
+            const string vmp2Path = @"F:\Tools\Reversing\x64dbg\release\x64\db\vmp_if_test_2.trace64";
+            if (!File.Exists(vmp2Path))
+            {
+                Console.WriteLine($"  [SKIP] vmp_if_test_2.trace64 not found at '{vmp2Path}'.");
+                return true;
+            }
+
+            var refTd = TraceLoader.OpenX64dbgTrace(vmp2Path);
+            var refRows = refTd.Trace;
+            int baseCount = refRows.Count;
+            if (baseCount == 0)
+            {
+                Console.WriteLine("  [FAIL] vmp_if_test_2.trace64 had 0 rows.");
+                return false;
+            }
+
+            // Pre-build 4096-row TraceBatch payloads replicating 4x (183,760 rows)
+            const uint sessionId = 42;
+            const int repeatCount = 4;
+            const int batchMaxRows = 4096;
+            int totalRows = baseCount * repeatCount;
+
+            var opBytes = new byte[baseCount][];
+            for (int i = 0; i < baseCount; i++)
+                opBytes[i] = string.IsNullOrEmpty(refRows[i].Opcodes) ? [] : Convert.FromHexString(refRows[i].Opcodes);
+
+            var frames = new List<byte[]>((totalRows + batchMaxRows - 1) / batchMaxRows);
+            var prevGprs = new ulong[18];
+            bool hasPrev = false;
+
+            using var ms = new MemoryStream(256 * 1024);
+            using var bw = new BinaryWriter(ms, Encoding.UTF8, leaveOpen: true);
+
+            void FlushFrame(int rowsInFrame)
+            {
+                byte[] buf = ms.ToArray();
+                BinaryPrimitives.WriteUInt32LittleEndian(buf.AsSpan(4, 4), (uint)rowsInFrame);
+                frames.Add(buf);
+                ms.SetLength(0);
+            }
+
+            int inBatch = 0;
+            int globalId = 0;
+            Span<byte> changedIdx = stackalloc byte[18];
+            Span<ulong> changedVal = stackalloc ulong[18];
+
+            for (int pass = 0; pass < repeatCount; pass++)
+            {
+                for (int i = 0; i < baseCount; i++)
+                {
+                    if (inBatch == 0)
+                    {
+                        bw.Write(sessionId);
+                        bw.Write(0u); // placeholder rowCount
+                    }
+
+                    var src = refRows[i];
+                    var regs = src.Regs;
+                    byte[] op = opBytes[i];
+
+                    bw.Write((uint)globalId);
+                    bw.Write(src.Ip);
+                    bw.Write((byte)op.Length);
+                    if (op.Length > 0)
+                        bw.Write(op);
+
+                    int chg = 0;
+                    for (int r = 0; r < 18 && r < regs.Count; r++)
+                    {
+                        ulong v = regs[r].Length >= 8 ? BinaryPrimitives.ReadUInt64LittleEndian(regs[r]) : 0UL;
+                        if (!hasPrev || v != prevGprs[r])
+                        {
+                            prevGprs[r] = v;
+                            changedIdx[chg] = (byte)r;
+                            changedVal[chg] = v;
+                            chg++;
+                        }
+                    }
+                    hasPrev = true;
+
+                    bw.Write((byte)chg);
+                    for (int c = 0; c < chg; c++)
+                    {
+                        bw.Write(changedIdx[c]);
+                        bw.Write((byte)8);
+                        bw.Write(changedVal[c]);
+                    }
+
+                    int memCnt = Math.Min(src.Mem.Count, 255);
+                    bw.Write((byte)memCnt);
+                    for (int m = 0; m < memCnt; m++)
+                    {
+                        var mm = src.Mem[m];
+                        bw.Write(mm.IsWrite ? (byte)1 : (byte)0);
+                        bw.Write((byte)Math.Clamp(mm.size, 1, 8));
+                        bw.Write(mm.Address);
+                        bw.Write(mm.Value);
+                    }
+                    bw.Write((ushort)0); // commentLen
+
+                    inBatch++;
+                    globalId++;
+                    if (inBatch >= batchMaxRows)
+                    {
+                        bw.Flush();
+                        FlushFrame(inBatch);
+                        inBatch = 0;
+                    }
+                }
+            }
+            if (inBatch > 0)
+            {
+                bw.Flush();
+                FlushFrame(inBatch);
+            }
+
+            var startInfo = new TraceStartInfo(sessionId, 1000, 1, refRows[0].Ip, refRows[0].Ip & ~0xFFFFUL, 0x100000, true, false, "vmp_if_test_2");
+            using var liveSession = LiveTraceSession.Create(startInfo);
+
+            // Warmup JIT
+            liveSession.IngestRawBatch(frames[0]);
+
+            using var benchSession = LiveTraceSession.Create(startInfo);
+            var ingestSw = Stopwatch.StartNew();
+            for (int f = 0; f < frames.Count; f++)
+                benchSession.IngestRawBatch(frames[f]);
+            ingestSw.Stop();
+
+            double ingestSec = Math.Max(0.0001, ingestSw.Elapsed.TotalSeconds);
+            double rowsPerSec = totalRows / ingestSec;
+
+            var finSw = Stopwatch.StartNew();
+            var graph = benchSession.FinalizeSession(new TraceEndInfo(sessionId, (uint)totalRows, 0, (uint)ingestSw.ElapsedMilliseconds, "Completed"));
+            finSw.Stop();
+
+            Console.WriteLine($"  Streamed {totalRows:N0} rows in {ingestSw.ElapsedMilliseconds} ms ({rowsPerSec:N0} rows/s), Parallel Finalize+Graph in {finSw.ElapsedMilliseconds} ms");
+
+            if (benchSession.RowCount != totalRows)
+            {
+                Console.WriteLine($"  [FAIL] RowCount mismatch: expected {totalRows}, got {benchSession.RowCount}");
+                return false;
+            }
+
+            if (rowsPerSec < 300_000.0)
+            {
+                Console.WriteLine($"  [FAIL] Ingestion throughput {rowsPerSec:N0} rows/s is below required 300,000 rows/s!");
+                return false;
+            }
+
+            // Parity spot-checks against reference trace
+            var liveRows = benchSession.Document.TraceData.Trace;
+            int[] spotIndices = [0, 1, 123, 1000, 12345, baseCount - 1, baseCount + 123];
+            foreach (int idx in spotIndices)
+            {
+                if (idx >= liveRows.Count) continue;
+                var exp = refRows[idx % baseCount];
+                var got = liveRows[idx];
+                if (got.Ip != exp.Ip || got.Disasm != exp.Disasm || got.Opcodes != exp.Opcodes)
+                {
+                    Console.WriteLine($"  [FAIL] Row {idx} disasm/opcode parity mismatch: expected '{exp.Disasm}' ({exp.Opcodes}), got '{got.Disasm}' ({got.Opcodes})");
+                    return false;
+                }
+                if (BitConverter.ToUInt64(got.Regs[0], 0) != BitConverter.ToUInt64(exp.Regs[0], 0) ||
+                    BitConverter.ToUInt64(got.Regs[4], 0) != BitConverter.ToUInt64(exp.Regs[4], 0) ||
+                    BitConverter.ToUInt64(got.Regs[16], 0) != BitConverter.ToUInt64(exp.Regs[16], 0))
+                {
+                    Console.WriteLine($"  [FAIL] Row {idx} register parity mismatch");
+                    return false;
+                }
+                if (got.Mem.Count != exp.Mem.Count)
+                {
+                    Console.WriteLine($"  [FAIL] Row {idx} mem count mismatch: expected {exp.Mem.Count}, got {got.Mem.Count}");
+                    return false;
+                }
+                for (int m = 0; m < exp.Mem.Count; m++)
+                {
+                    if (got.Mem[m].Address != exp.Mem[m].Address || got.Mem[m].IsWrite != exp.Mem[m].IsWrite)
+                    {
+                        Console.WriteLine($"  [FAIL] Row {idx} mem[{m}] mismatch");
+                        return false;
+                    }
+                }
+            }
+
+            if ((graph.UniqueIPAccesses?.Count ?? 0) == 0)
+            {
+                Console.WriteLine("  [FAIL] GraphState UniqueIPAccesses empty");
+                return false;
+            }
+
+            Console.WriteLine($"  [PASS] LiveTraceSession throughput ({rowsPerSec:N0} rows/s >= 300k/s) and parity verified.");
+            return true;
+        }
+
+        private static bool VerifyBranchValueDiffToggle()
+        {
+            var tdA = new TraceData { Arch = "x64", IpReg = "rip", PointerSize = 8, Regs = REGDUMP.RegNameToIndex };
+            var tdB = new TraceData { Arch = "x64", IpReg = "rip", PointerSize = 8, Regs = REGDUMP.RegNameToIndex };
+
+            // Same control-flow path across 5 rows, ASLR base shifted by +0x10000000 in Trace B
+            const ulong baseA = 0x140000000UL;
+            const ulong baseB = 0x150000000UL;
+
+            // Row 0: nop (identical state, ASLR-shifted RBX pointer)
+            tdA.Trace.Add(new TraceRow { Id = 0, Ip = baseA + 0x1000, Disasm = "nop", Opcodes = "90", Regs = MakeGprRegs(rax: 10, rbx: baseA + 0x5000, rsp: 0x7FF00000) });
+            tdB.Trace.Add(new TraceRow { Id = 0, Ip = baseB + 0x1000, Disasm = "nop", Opcodes = "90", Regs = MakeGprRegs(rax: 10, rbx: baseB + 0x5000, rsp: 0x7FF00000) });
+
+            // Row 1: instruction mutates RAX differently (10 -> 0x42 vs 10 -> 0x99); RBX stays purely ASLR-shifted
+            tdA.Trace.Add(new TraceRow { Id = 1, Ip = baseA + 0x1001, Disasm = "mov eax, rcx", Opcodes = "89C8", Regs = MakeGprRegs(rax: 10, rbx: baseA + 0x5000, rsp: 0x7FF00000) });
+            tdB.Trace.Add(new TraceRow { Id = 1, Ip = baseB + 0x1001, Disasm = "mov eax, rcx", Opcodes = "89C8", Regs = MakeGprRegs(rax: 10, rbx: baseB + 0x5000, rsp: 0x7FF00000) });
+
+            // Row 2: post-state shows differing RAX (0x42 vs 0x99), row 2 does NOT touch RAX -> should NOT emit duplicate RAX diff!
+            tdA.Trace.Add(new TraceRow { Id = 2, Ip = baseA + 0x1003, Disasm = "nop", Opcodes = "90", Regs = MakeGprRegs(rax: 0x42, rbx: baseA + 0x5000, rsp: 0x7FF00000) });
+            tdB.Trace.Add(new TraceRow { Id = 2, Ip = baseB + 0x1003, Disasm = "nop", Opcodes = "90", Regs = MakeGprRegs(rax: 0x99, rbx: baseB + 0x5000, rsp: 0x7FF00000) });
+
+            // Row 3: writes differing value to memory while RAX remains unchanged (0x42 vs 0x99)
+            tdA.Trace.Add(new TraceRow
+            {
+                Id = 3,
+                Ip = baseA + 0x1004,
+                Disasm = "mov dword ptr [rsp + 0x8], eax",
+                Opcodes = "89442408",
+                Regs = MakeGprRegs(rax: 0x42, rbx: baseA + 0x5000, rsp: 0x7FF00000),
+                Mem = [new MemoryAccess { Address = 0x7FF00008, Value = 0x42, size = 4, IsWrite = true }]
+            });
+            tdB.Trace.Add(new TraceRow
+            {
+                Id = 3,
+                Ip = baseB + 0x1004,
+                Disasm = "mov dword ptr [rsp + 0x8], eax",
+                Opcodes = "89442408",
+                Regs = MakeGprRegs(rax: 0x99, rbx: baseB + 0x5000, rsp: 0x7FF00000),
+                Mem = [new MemoryAccess { Address = 0x7FF00008, Value = 0x99, size = 4, IsWrite = true }]
+            });
+
+            // Row 4: ret
+            tdA.Trace.Add(new TraceRow { Id = 4, Ip = baseA + 0x1008, Disasm = "ret", Opcodes = "C3", Regs = MakeGprRegs(rax: 0x42, rbx: baseA + 0x5000, rsp: 0x7FF00000) });
+            tdB.Trace.Add(new TraceRow { Id = 4, Ip = baseB + 0x1008, Disasm = "ret", Opcodes = "C3", Regs = MakeGprRegs(rax: 0x99, rbx: baseB + 0x5000, rsp: 0x7FF00000) });
+
+            var branchesOnly = BranchDivergenceAnalyzer.Analyze(tdA, tdB, includeValueDiffs: false);
+            if (branchesOnly.DivergentBranches.Count != 0)
+            {
+                Console.WriteLine($"  [FAIL] Expected 0 branch divergences with Value Diff OFF, got {branchesOnly.DivergentBranches.Count}");
+                return false;
+            }
+
+            var withValues = BranchDivergenceAnalyzer.Analyze(tdA, tdB, includeValueDiffs: true);
+            if (withValues.ValueDiffCount != 2 || withValues.DivergentBranches.Count != 2)
+            {
+                Console.WriteLine($"  [FAIL] Expected 2 value diffs (row 1 RAX + row 3 MEM), got {withValues.ValueDiffCount} (total={withValues.DivergentBranches.Count})");
+                return false;
+            }
+
+            var d0 = withValues.DivergentBranches[0];
+            var d1 = withValues.DivergentBranches[1];
+            if (!d0.IsValueDiff || d0.RowIdA != 1 || d0.PrimaryDiffReg != "rax" || d0.DecisionA != "RAX = 0x42" || d0.DecisionB != "RAX = 0x99")
+            {
+                Console.WriteLine($"  [FAIL] First value diff mismatch: row={d0.RowIdA}, reg={d0.PrimaryDiffReg}, A='{d0.DecisionA}', B='{d0.DecisionB}'");
+                return false;
+            }
+            if (!d1.IsValueDiff || d1.RowIdA != 3 || !d1.SummaryCause.Contains("[MEM WRITE]", StringComparison.Ordinal))
+            {
+                Console.WriteLine($"  [FAIL] Second value diff mismatch: row={d1.RowIdA}, cause='{d1.SummaryCause}'");
+                return false;
+            }
+
+            Console.WriteLine("  [PASS] Value Diff toggle verified (branches-only=0, value-diff=2: row 1 RAX + row 3 MEM, ASLR filtered).");
             return true;
         }
     }

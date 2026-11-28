@@ -1050,49 +1050,7 @@ namespace TraceViewer
                     else
                         devirtItem.Header = $"Devirtualize Function at 0x{traceRow.Ip:X}";
                 }
-
-                var x64Sep = cm.Items.OfType<Separator>().FirstOrDefault(x => x.Name == "X64DbgSeparator");
-                var x64Jump = cm.Items.OfType<MenuItem>().FirstOrDefault(x => x.Name == "X64DbgJumpMenuItem");
-                var x64Bp = cm.Items.OfType<MenuItem>().FirstOrDefault(x => x.Name == "X64DbgToggleBpMenuItem");
-                var x64Comment = cm.Items.OfType<MenuItem>().FirstOrDefault(x => x.Name == "X64DbgSyncCommentMenuItem");
-                Visibility x64Vis = window.IsX64DbgConnected ? Visibility.Visible : Visibility.Collapsed;
-
-                if (x64Sep != null) x64Sep.Visibility = x64Vis;
-                if (x64Jump != null)
-                {
-                    x64Jump.Visibility = x64Vis;
-                    x64Jump.Header = $"Jump to 0x{traceRow.Ip:X} in x64dbg";
-                }
-                if (x64Bp != null)
-                {
-                    x64Bp.Visibility = x64Vis;
-                    x64Bp.Header = $"Toggle Breakpoint at 0x{traceRow.Ip:X} in x64dbg";
-                }
-                if (x64Comment != null)
-                {
-                    x64Comment.Visibility = (window.IsX64DbgConnected && !string.IsNullOrWhiteSpace(traceRow.comments))
-                        ? Visibility.Visible
-                        : Visibility.Collapsed;
-                }
             }
-        }
-
-        private void X64DbgJump_Click(object sender, RoutedEventArgs e)
-        {
-            if (traceRow != null)
-                window.JumpToAddressInX64Dbg(traceRow.Ip);
-        }
-
-        private void X64DbgToggleBp_Click(object sender, RoutedEventArgs e)
-        {
-            if (traceRow != null)
-                window.ToggleBreakpointInX64Dbg(traceRow.Ip);
-        }
-
-        private void X64DbgSyncComment_Click(object sender, RoutedEventArgs e)
-        {
-            if (traceRow != null && !string.IsNullOrWhiteSpace(traceRow.comments))
-                window.SyncCommentToX64Dbg(traceRow.Ip, traceRow.comments);
         }
 
         private void DevirtualizeFunction_Click(object sender, RoutedEventArgs e)

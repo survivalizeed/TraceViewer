@@ -1,5 +1,7 @@
 using System;
+using System.Buffers.Binary;
 using System.Collections;
+using System.Collections.Concurrent;
 using System.Collections.Frozen;
 using System.Collections.Generic;
 using System.IO;
@@ -7,6 +9,7 @@ using System.Linq;
 using System.Runtime.CompilerServices;
 using System.Text;
 using System.Threading;
+using System.Threading.Tasks;
 using Gee.External.Capstone;
 using Gee.External.Capstone.X86;
 using System.Text.Json;
@@ -355,6 +358,56 @@ namespace TraceViewer.Core
             _rowDeltaOffsets.Add(_deltaRegIndices.Count);
         }
 
+        public void AppendRowDirect(ReadOnlySpan<byte> payload, ref int off, byte regCount)
+        {
+            if (_liveLastCommitted == null)
+                throw new InvalidOperationException("Cannot append rows to an immutable loaded TraceRegisterStore.");
+
+            int newRowId = RowCount;
+            for (int c = 0; c < regCount; c++)
+            {
+                byte regIdx = payload[off++];
+                byte byteLen = payload[off++];
+                ReadOnlySpan<byte> valSpan = payload.Slice(off, byteLen);
+                off += byteLen;
+
+                if (regIdx >= FinalRegCount)
+                    continue;
+
+                int expectedLen = RegSizes[regIdx];
+                byte[] prev = _liveLastCommitted[regIdx];
+                if (byteLen == expectedLen)
+                {
+                    if (!valSpan.SequenceEqual(prev))
+                    {
+                        byte[] normalized = valSpan.ToArray();
+                        _liveLastCommitted[regIdx] = normalized;
+                        _deltaRegIndices.Add(regIdx);
+                        _deltaValues.Add(normalized);
+                    }
+                }
+                else
+                {
+                    int copyLen = Math.Min((int)byteLen, expectedLen);
+                    if (!valSpan[..copyLen].SequenceEqual(prev.AsSpan(0, copyLen)) ||
+                        (expectedLen > copyLen && prev.AsSpan(copyLen).IndexOfAnyExcept((byte)0) >= 0))
+                    {
+                        byte[] normalized = new byte[expectedLen];
+                        valSpan[..copyLen].CopyTo(normalized);
+                        _liveLastCommitted[regIdx] = normalized;
+                        _deltaRegIndices.Add(regIdx);
+                        _deltaValues.Add(normalized);
+                    }
+                }
+            }
+
+            if ((newRowId & (CheckpointInterval - 1)) == 0)
+                _checkpoints.Add((byte[][])_liveLastCommitted.Clone());
+
+            RowCount = newRowId + 1;
+            _rowDeltaOffsets.Add(_deltaRegIndices.Count);
+        }
+
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public byte[] GetRegister(int rowId, int regIndex)
         {
@@ -491,6 +544,66 @@ namespace TraceViewer.Core
         public TraceRegisterStore? RegisterStore { get; set; }
     }
 
+    internal sealed class LazyDisasmProvider : IDisposable
+    {
+        private readonly ConcurrentDictionary<TraceLoader.DisasmCacheKey, (string Disasm, string Opcodes)> _cache =
+            new(Environment.ProcessorCount, 8192);
+        private readonly ThreadLocal<(CapstoneX86Disassembler Dis, StringBuilder Sb)> _tls =
+            new(() => (TraceLoader.CreateX64Disassembler(), new StringBuilder(64)), trackAllValues: true);
+
+        public (string Disasm, string Opcodes) Resolve(ulong ip, ulong opLo, ulong opHi, byte opLen)
+        {
+            byte len = opLen > 15 ? (byte)15 : opLen;
+            var key = new TraceLoader.DisasmCacheKey(ip, opLo, opHi, len);
+            if (_cache.TryGetValue(key, out var cached))
+                return cached;
+
+            Span<byte> pad = stackalloc byte[16];
+            BinaryPrimitives.WriteUInt64LittleEndian(pad[..8], opLo);
+            BinaryPrimitives.WriteUInt64LittleEndian(pad[8..16], opHi);
+            byte[] arr = len > 0 ? pad[..len].ToArray() : [];
+
+            var (dis, sb) = _tls.Value;
+            string disasm = TraceLoader.DisassembleFormatted(dis, arr, ip, sb);
+            string hex = HexUtils.BytesToHexNoDash(arr);
+            var res = (disasm, hex);
+            _cache.TryAdd(key, res);
+            return res;
+        }
+
+        public void MaterializeAllParallel(IReadOnlyList<TraceRow> rows)
+        {
+            if (rows == null || rows.Count == 0)
+                return;
+
+            var missingKeys = new HashSet<TraceLoader.DisasmCacheKey>();
+            for (int i = 0; i < rows.Count; i++)
+            {
+                if (rows[i].TryGetLazyKey(out var key) && !_cache.ContainsKey(key))
+                    missingKeys.Add(key);
+            }
+
+            if (missingKeys.Count > 0)
+            {
+                Parallel.ForEach(missingKeys, key => Resolve(key.Ip, key.OpLo, key.OpHi, key.OpLen));
+            }
+
+            for (int i = 0; i < rows.Count; i++)
+            {
+                var row = rows[i];
+                if (row.TryGetLazyKey(out var key) && _cache.TryGetValue(key, out var val))
+                    row.ApplyMaterializedDisasm(val.Disasm, val.Opcodes);
+            }
+        }
+
+        public void Dispose()
+        {
+            foreach (var v in _tls.Values)
+                v.Dis.Dispose();
+            _tls.Dispose();
+        }
+    }
+
     public class TraceRow
     {
         internal static readonly List<MemoryAccess> EmptyMem = [];
@@ -499,10 +612,31 @@ namespace TraceViewer.Core
         private IReadOnlyList<byte[]>? _regsFallback;
         private IReadOnlyList<string>? _regchangesFallback;
         private IReadOnlyList<string>? _highlightsFallback;
+        private string? _disasm = "";
+        private string? _opcodes = "";
+        private LazyDisasmProvider? _lazyDisasm;
+        private ulong _rawOpLo;
+        private ulong _rawOpHi;
+        private byte _rawOpLen;
 
         public int Id { get; set; }
         public ulong Ip { get; set; }
-        public string Disasm { get; set; } = "";
+
+        public string Disasm
+        {
+            get
+            {
+                if (_disasm == null)
+                    EnsureLazyDisasm();
+                return _disasm ?? "";
+            }
+            set
+            {
+                _disasm = value;
+                if (_opcodes != null)
+                    _lazyDisasm = null;
+            }
+        }
 
         public IReadOnlyList<byte[]> Regs
         {
@@ -516,7 +650,22 @@ namespace TraceViewer.Core
             }
         }
 
-        public string Opcodes { get; set; } = "";
+        public string Opcodes
+        {
+            get
+            {
+                if (_opcodes == null)
+                    EnsureLazyDisasm();
+                return _opcodes ?? "";
+            }
+            set
+            {
+                _opcodes = value;
+                if (_disasm != null)
+                    _lazyDisasm = null;
+            }
+        }
+
         public List<MemoryAccess> Mem { get; set; } = [];
 
         public IReadOnlyList<string> Regchanges
@@ -540,6 +689,48 @@ namespace TraceViewer.Core
         public bool isBlockStart = false;
         public string block = "";
         public bool IsDead { get; set; }
+
+        internal void SetLazyOpcodes(LazyDisasmProvider provider, ReadOnlySpan<byte> opcodes)
+        {
+            int len = Math.Min(opcodes.Length, 15);
+            Span<byte> pad = stackalloc byte[16];
+            pad.Clear();
+            opcodes[..len].CopyTo(pad);
+            _rawOpLo = BinaryPrimitives.ReadUInt64LittleEndian(pad[..8]);
+            _rawOpHi = BinaryPrimitives.ReadUInt64LittleEndian(pad[8..16]);
+            _rawOpLen = (byte)len;
+            _lazyDisasm = provider;
+            _disasm = null;
+            _opcodes = null;
+        }
+
+        internal bool TryGetLazyKey(out TraceLoader.DisasmCacheKey key)
+        {
+            if (_lazyDisasm != null && (_disasm == null || _opcodes == null))
+            {
+                key = new TraceLoader.DisasmCacheKey(Ip, _rawOpLo, _rawOpHi, _rawOpLen);
+                return true;
+            }
+            key = default;
+            return false;
+        }
+
+        internal void ApplyMaterializedDisasm(string disasm, string opcodes)
+        {
+            _disasm = disasm;
+            _opcodes = opcodes;
+            _lazyDisasm = null;
+        }
+
+        private void EnsureLazyDisasm()
+        {
+            var provider = _lazyDisasm;
+            if (provider == null) return;
+            var (disasm, opcodes) = provider.Resolve(Ip, _rawOpLo, _rawOpHi, _rawOpLen);
+            _disasm ??= disasm;
+            _opcodes ??= opcodes;
+            _lazyDisasm = null;
+        }
 
         internal void AttachRegisterStore(TraceRegisterStore store)
         {
@@ -1019,7 +1210,7 @@ namespace TraceViewer.Core
             return traceData;
         }
 
-        private static string DisassembleFormatted(CapstoneX86Disassembler dis, byte[] opcodes, ulong ip, StringBuilder sb)
+        internal static string DisassembleFormatted(CapstoneX86Disassembler dis, byte[] opcodes, ulong ip, StringBuilder sb)
         {
             sb.Clear();
             try

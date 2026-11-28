@@ -4,19 +4,23 @@ using System.Collections.Generic;
 using System.IO;
 using System.IO.Pipes;
 using System.Threading;
+using System.Threading.Channels;
 using System.Threading.Tasks;
 
 namespace TraceViewer.Core.Bridge
 {
     /// <summary>
-    /// Full-duplex Named Pipe server hosting live communication with x64dbg's TraceViewerPlugin.dp64.
+    /// One-way Named Pipe receiver accepting live trace streams from x64dbg's TraceViewerPlugin.dp64.
+    /// Uses an unbounded FIFO dispatch channel so pipe reads never stall on Capstone disassembly.
     /// </summary>
     public sealed class X64DbgBridgeServer : IDisposable
     {
         private readonly string _pipeName;
-        private readonly SemaphoreSlim _writeLock = new(1, 1);
+        private readonly Channel<Action> _dispatchChannel = Channel.CreateUnbounded<Action>(
+            new UnboundedChannelOptions { SingleReader = true, SingleWriter = false });
         private CancellationTokenSource? _cts;
         private Task? _listenTask;
+        private Task? _dispatchTask;
         private NamedPipeServerStream? _activePipe;
         private volatile bool _isConnected;
 
@@ -27,6 +31,7 @@ namespace TraceViewer.Core.Bridge
         public event Action<DebugStateInfo>? DebugStateUpdated;
         public event Action<TraceStartInfo>? TraceStarted;
         public event Action<uint, List<LiveTraceRowPacket>>? TraceBatchReceived;
+        public event Action<uint, byte[]>? TraceRawBatchReceived;
         public event Action<TraceAnnotationInfo>? TraceAnnotationReceived;
         public event Action<TraceEndInfo>? TraceEnded;
         public event Action<string>? StatusMessageReceived;
@@ -40,6 +45,7 @@ namespace TraceViewer.Core.Bridge
         {
             if (_listenTask != null) return;
             _cts = new CancellationTokenSource();
+            _dispatchTask = Task.Run(() => DispatchLoopAsync(_cts.Token));
             _listenTask = Task.Run(() => AcceptLoopAsync(_cts.Token));
         }
 
@@ -51,72 +57,30 @@ namespace TraceViewer.Core.Bridge
 
             try { cts.Cancel(); } catch { }
             try { _activePipe?.Dispose(); } catch { }
+            try { _dispatchChannel.Writer.TryComplete(); } catch { }
             try { _listenTask?.Wait(1000); } catch { }
+            try { _dispatchTask?.Wait(1000); } catch { }
             try { cts.Dispose(); } catch { }
             _listenTask = null;
+            _dispatchTask = null;
             SetConnected(false);
         }
 
         public void Dispose()
         {
             Stop();
-            _writeLock.Dispose();
         }
 
-        public Task<bool> StartTraceAsync(StartTraceRequest request)
-            => SendFrameAsync(X64DbgBridgeProtocol.EncodeStartTrace(request));
-
-        public Task<bool> StopTraceAsync()
-            => SendFrameAsync(X64DbgBridgeProtocol.BuildFrame(BridgeMsgType.CmdStopTrace));
-
-        public Task<bool> JumpDisasmAsync(ulong address)
-            => SendFrameAsync(X64DbgBridgeProtocol.EncodeU64Command(BridgeMsgType.CmdJumpDisasm, address));
-
-        public Task<bool> ToggleBreakpointAsync(ulong address)
-            => SendFrameAsync(X64DbgBridgeProtocol.EncodeU64Command(BridgeMsgType.CmdToggleBp, address));
-
-        public Task<bool> SetCommentAsync(ulong address, string comment)
-            => SendFrameAsync(X64DbgBridgeProtocol.EncodeSetComment(address, comment));
-
-        public Task<bool> RequestSyncAsync()
-            => SendFrameAsync(X64DbgBridgeProtocol.BuildFrame(BridgeMsgType.CmdSyncRequest));
-
-        public Task<bool> StepIntoAsync()
-            => SendFrameAsync(X64DbgBridgeProtocol.BuildFrame(BridgeMsgType.CmdStepInto));
-
-        public Task<bool> StepOverAsync()
-            => SendFrameAsync(X64DbgBridgeProtocol.BuildFrame(BridgeMsgType.CmdStepOver));
-
-        public Task<bool> RunAsync()
-            => SendFrameAsync(X64DbgBridgeProtocol.BuildFrame(BridgeMsgType.CmdRun));
-
-        public Task<bool> PauseAsync()
-            => SendFrameAsync(X64DbgBridgeProtocol.BuildFrame(BridgeMsgType.CmdPause));
-
-        private async Task<bool> SendFrameAsync(byte[] frame)
+        private async Task DispatchLoopAsync(CancellationToken ct)
         {
-            var pipe = _activePipe;
-            if (pipe == null || !_isConnected || !pipe.IsConnected)
-                return false;
-
-            await _writeLock.WaitAsync().ConfigureAwait(false);
             try
             {
-                pipe = _activePipe;
-                if (pipe == null || !pipe.IsConnected)
-                    return false;
-                await pipe.WriteAsync(frame).ConfigureAwait(false);
-                await pipe.FlushAsync().ConfigureAwait(false);
-                return true;
+                await foreach (var work in _dispatchChannel.Reader.ReadAllAsync(ct).ConfigureAwait(false))
+                {
+                    try { work(); } catch { }
+                }
             }
-            catch
-            {
-                return false;
-            }
-            finally
-            {
-                _writeLock.Release();
-            }
+            catch (OperationCanceledException) { }
         }
 
         private async Task AcceptLoopAsync(CancellationToken ct)
@@ -130,12 +94,12 @@ namespace TraceViewer.Core.Bridge
                 {
                     pipe = new NamedPipeServerStream(
                         _pipeName,
-                        PipeDirection.InOut,
+                        PipeDirection.In,
                         1,
                         PipeTransmissionMode.Byte,
                         PipeOptions.Asynchronous,
-                        65536,
-                        262144);
+                        1048576,
+                        0);
 
                     await pipe.WaitForConnectionAsync(ct).ConfigureAwait(false);
                     _activePipe = pipe;
@@ -166,7 +130,7 @@ namespace TraceViewer.Core.Bridge
                 }
                 catch
                 {
-                    // Re-listen cleanly if client disconnects unexpectedly
+                    // Re-listen cleanly if client disconnects
                 }
                 finally
                 {
@@ -206,25 +170,36 @@ namespace TraceViewer.Core.Bridge
                     case BridgeMsgType.TraceStart:
                     {
                         var start = X64DbgBridgeProtocol.ParseTraceStart(payload);
-                        TraceStarted?.Invoke(start);
+                        _dispatchChannel.Writer.TryWrite(() => TraceStarted?.Invoke(start));
                         break;
                     }
                     case BridgeMsgType.TraceBatch:
                     {
-                        var (sessId, rows) = X64DbgBridgeProtocol.ParseTraceBatch(payload);
-                        TraceBatchReceived?.Invoke(sessId, rows);
+                        if (TraceRawBatchReceived != null)
+                        {
+                            if (payload.Length >= 8)
+                            {
+                                uint sessId = BinaryPrimitives.ReadUInt32LittleEndian(payload.AsSpan(0, 4));
+                                _dispatchChannel.Writer.TryWrite(() => TraceRawBatchReceived?.Invoke(sessId, payload));
+                            }
+                        }
+                        else
+                        {
+                            var (sessId, rows) = X64DbgBridgeProtocol.ParseTraceBatch(payload);
+                            _dispatchChannel.Writer.TryWrite(() => TraceBatchReceived?.Invoke(sessId, rows));
+                        }
                         break;
                     }
                     case BridgeMsgType.TraceAnnotation:
                     {
                         var ann = X64DbgBridgeProtocol.ParseTraceAnnotation(payload);
-                        TraceAnnotationReceived?.Invoke(ann);
+                        _dispatchChannel.Writer.TryWrite(() => TraceAnnotationReceived?.Invoke(ann));
                         break;
                     }
                     case BridgeMsgType.TraceEnd:
                     {
                         var end = X64DbgBridgeProtocol.ParseTraceEnd(payload);
-                        TraceEnded?.Invoke(end);
+                        _dispatchChannel.Writer.TryWrite(() => TraceEnded?.Invoke(end));
                         break;
                     }
                     case BridgeMsgType.StatusLog:

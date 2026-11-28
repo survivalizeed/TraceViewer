@@ -7,7 +7,7 @@ namespace TraceViewer.Core.Bridge
 {
     public enum BridgeMsgType : ushort
     {
-        // Plugin -> TraceViewer
+        // One-way: x64dbg Plugin -> TraceViewer
         Hello = 1,
         DebugState = 2,
         TraceStart = 10,
@@ -15,18 +15,6 @@ namespace TraceViewer.Core.Bridge
         TraceAnnotation = 12,
         TraceEnd = 13,
         StatusLog = 14,
-
-        // TraceViewer -> Plugin
-        CmdStartTrace = 100,
-        CmdStopTrace = 101,
-        CmdJumpDisasm = 102,
-        CmdToggleBp = 103,
-        CmdSetComment = 104,
-        CmdSyncRequest = 105,
-        CmdStepInto = 106,
-        CmdStepOver = 107,
-        CmdRun = 108,
-        CmdPause = 109,
     }
 
     public sealed record HelloInfo(
@@ -80,16 +68,6 @@ namespace TraceViewer.Core.Bridge
         uint ElapsedMs,
         string Reason);
 
-    public sealed class StartTraceRequest
-    {
-        public uint MaxSteps { get; init; } = 100000;
-        public ulong StopAddress { get; init; } = 0;
-        public bool SkipSystemDlls { get; init; } = true;
-        public bool SkipNonMainModule { get; init; } = false;
-        public bool CaptureXmm { get; init; } = false;
-        public bool CaptureApiStrings { get; init; } = true;
-    }
-
     public static class X64DbgBridgeProtocol
     {
         public const string PipeName = "TraceViewerBridge";
@@ -106,37 +84,6 @@ namespace TraceViewer.Core.Bridge
             if (!payload.IsEmpty)
                 payload.CopyTo(buf.AsSpan(HeaderSize));
             return buf;
-        }
-
-        public static byte[] EncodeStartTrace(StartTraceRequest req)
-        {
-            byte[] payload = new byte[16];
-            BinaryPrimitives.WriteUInt32LittleEndian(payload.AsSpan(0, 4), req.MaxSteps);
-            BinaryPrimitives.WriteUInt64LittleEndian(payload.AsSpan(4, 8), req.StopAddress);
-            payload[12] = req.SkipSystemDlls ? (byte)1 : (byte)0;
-            payload[13] = req.SkipNonMainModule ? (byte)1 : (byte)0;
-            payload[14] = req.CaptureXmm ? (byte)1 : (byte)0;
-            payload[15] = req.CaptureApiStrings ? (byte)1 : (byte)0;
-            return BuildFrame(BridgeMsgType.CmdStartTrace, payload);
-        }
-
-        public static byte[] EncodeU64Command(BridgeMsgType type, ulong value)
-        {
-            byte[] payload = new byte[8];
-            BinaryPrimitives.WriteUInt64LittleEndian(payload, value);
-            return BuildFrame(type, payload);
-        }
-
-        public static byte[] EncodeSetComment(ulong address, string comment)
-        {
-            byte[] textBytes = Encoding.UTF8.GetBytes(comment ?? "");
-            int strLen = Math.Min(textBytes.Length, ushort.MaxValue);
-            byte[] payload = new byte[10 + strLen];
-            BinaryPrimitives.WriteUInt64LittleEndian(payload.AsSpan(0, 8), address);
-            BinaryPrimitives.WriteUInt16LittleEndian(payload.AsSpan(8, 2), (ushort)strLen);
-            if (strLen > 0)
-                Array.Copy(textBytes, 0, payload, 10, strLen);
-            return BuildFrame(BridgeMsgType.CmdSetComment, payload);
         }
 
         public static HelloInfo ParseHello(ReadOnlySpan<byte> payload)

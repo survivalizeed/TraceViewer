@@ -70,20 +70,6 @@
                                 <MenuItem x:Name="SearchFind" Header="Find" Click="SearchFind_Click"/>
                                 <MenuItem x:Name="EditorSettings" Header="Settings" Click="EditorSettings_Click"/>
                             </MenuItem>
-                            <MenuItem Header="X64DBG">
-                                <MenuItem x:Name="X64DbgStartTrace" Header="Start Fast Live Trace..." Click="X64DbgStartTrace_Click"/>
-                                <MenuItem x:Name="X64DbgStopTrace" Header="Stop Live Trace" Click="X64DbgStopTrace_Click"/>
-                                <Separator/>
-                                <MenuItem Header="Step Into" Click="X64DbgStepInto_Click"/>
-                                <MenuItem Header="Step Over" Click="X64DbgStepOver_Click"/>
-                                <MenuItem Header="Run" Click="X64DbgRun_Click"/>
-                                <MenuItem Header="Pause" Click="X64DbgPause_Click"/>
-                                <Separator/>
-                                <MenuItem x:Name="X64DbgFollowTailItem" Header="[x] Follow Live Trace Tail" Click="X64DbgFollowTail_Click"/>
-                                <MenuItem x:Name="X64DbgFollowRipItem" Header="[ ] Follow x64dbg RIP" Click="X64DbgFollowRip_Click"/>
-                                <Separator/>
-                                <MenuItem Header="Export Active Trace (.trace64)..." Click="X64DbgExportTrace_Click"/>
-                            </MenuItem>
                         </Menu>
                         <Border DockPanel.Dock="Right"
                                 Margin="12,3,10,3"
@@ -95,24 +81,11 @@
                             <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
                                 <Ellipse x:Name="X64DbgStatusDot" Width="8" Height="8" Fill="#787878" Margin="0,0,7,0" VerticalAlignment="Center"/>
                                 <TextBlock x:Name="X64DbgStatusText"
-                                           Text="x64dbg: disconnected"
+                                           Text="x64dbg: waiting"
                                            Foreground="#D8D8D8"
                                            FontFamily="Consolas"
                                            FontSize="12"
-                                           VerticalAlignment="Center"
-                                           Margin="0,0,10,0"/>
-                                <Button x:Name="X64DbgQuickButton"
-                                        Content="TRACE"
-                                        Padding="8,1"
-                                        Background="#222222"
-                                        Foreground="White"
-                                        BorderBrush="#606060"
-                                        BorderThickness="0.5"
-                                        FontFamily="Consolas"
-                                        FontSize="11"
-                                        FontWeight="Bold"
-                                        Focusable="False"
-                                        Click="X64DbgQuickButton_Click"/>
+                                           VerticalAlignment="Center"/>
                             </StackPanel>
                         </Border>
                     </DockPanel>

@@ -122,8 +122,13 @@ namespace TraceViewer.Core.Diff
         public ulong TargetIpA { get; set; }
         public ulong TargetIpB { get; set; }
 
-        public string DecisionA => TakenA ? $"JUMP ➔ 0x{TargetIpA:X}" : "FALLTHROUGH";
-        public string DecisionB => TakenB ? $"JUMP ➔ 0x{TargetIpB:X}" : "FALLTHROUGH";
+        public bool IsValueDiff { get; set; }
+        public string ValueDisplayA { get; set; } = "";
+        public string ValueDisplayB { get; set; } = "";
+        public string PrimaryDiffReg { get; set; } = "";
+
+        public string DecisionA => IsValueDiff ? ValueDisplayA : (TakenA ? $"JUMP ➔ 0x{TargetIpA:X}" : "FALLTHROUGH");
+        public string DecisionB => IsValueDiff ? ValueDisplayB : (TakenB ? $"JUMP ➔ 0x{TargetIpB:X}" : "FALLTHROUGH");
 
         public string FlagCause { get; set; } = "";
         public string RegisterCause { get; set; } = "";
@@ -135,9 +140,11 @@ namespace TraceViewer.Core.Diff
         public int StepsA { get; set; }
         public int StepsB { get; set; }
         public ulong ReconvergeAddress { get; set; }
-        public string ReconvergenceSummary => Reconverged
-            ? $"Reconverged (+{StepsA} / +{StepsB} ops ➔ 0x{ReconvergeAddress:X})"
-            : "Terminal Divergence (No Reconvergence)";
+        public string ReconvergenceSummary => IsValueDiff
+            ? "Value Difference (Same Execution Path)"
+            : (Reconverged
+                ? $"Reconverged (+{StepsA} / +{StepsB} ops ➔ 0x{ReconvergeAddress:X})"
+                : "Terminal Divergence (No Reconvergence)");
 
         public List<(int RowId, ulong Ip, string Disasm, bool IsBranch)> ContextA { get; set; } = [];
         public List<(int RowId, ulong Ip, string Disasm, bool IsBranch)> ContextB { get; set; } = [];
@@ -154,6 +161,8 @@ namespace TraceViewer.Core.Diff
 
         public List<BranchDivergence> DivergentBranches { get; set; } = [];
         public int TotalBranchesEvaluated { get; set; }
+        public int ValueDiffCount { get; set; }
+        public bool ValueDiffCapped { get; set; }
         public int TotalInstructionsA => TraceA.Trace?.Count ?? 0;
         public int TotalInstructionsB => TraceB.Trace?.Count ?? 0;
         public int SharedInstructionCount { get; set; }

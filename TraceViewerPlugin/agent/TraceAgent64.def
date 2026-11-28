@@ -1,0 +1,6 @@
+LIBRARY TraceAgent64
+EXPORTS
+    AgentEntry
+    AgentDoneTrap
+    AgentMain
+    RunAgentOnLocalState

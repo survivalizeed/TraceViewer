@@ -4,8 +4,6 @@ using System.Collections.Generic;
 using System.IO;
 using System.Threading.Tasks;
 using System.Windows;
-using System.Windows.Controls;
-using System.Windows.Input;
 using System.Windows.Media;
 using System.Windows.Threading;
 using TraceViewer.Core;
@@ -21,11 +19,7 @@ namespace TraceViewer
         private LiveTraceSession? _activeLiveSession;
         private DispatcherTimer? _liveUiTimer;
         private volatile bool _liveBatchDirty;
-        private bool _followLiveTail = true;
-        private bool _followX64DbgRip = false;
         private DebugStateInfo? _lastX64DbgState;
-
-        public bool IsX64DbgConnected => _bridgeServer?.IsConnected == true;
 
         private void InitializeLiveBridge()
         {
@@ -42,7 +36,7 @@ namespace TraceViewer
             _bridgeServer.HelloReceived += Bridge_HelloReceived;
             _bridgeServer.DebugStateUpdated += Bridge_DebugStateUpdated;
             _bridgeServer.TraceStarted += Bridge_TraceStarted;
-            _bridgeServer.TraceBatchReceived += Bridge_TraceBatchReceived;
+            _bridgeServer.TraceRawBatchReceived += Bridge_TraceRawBatchReceived;
             _bridgeServer.TraceAnnotationReceived += Bridge_TraceAnnotationReceived;
             _bridgeServer.TraceEnded += Bridge_TraceEnded;
             _bridgeServer.StatusMessageReceived += Bridge_StatusMessageReceived;
@@ -66,7 +60,7 @@ namespace TraceViewer
                 _bridgeServer.HelloReceived -= Bridge_HelloReceived;
                 _bridgeServer.DebugStateUpdated -= Bridge_DebugStateUpdated;
                 _bridgeServer.TraceStarted -= Bridge_TraceStarted;
-                _bridgeServer.TraceBatchReceived -= Bridge_TraceBatchReceived;
+                _bridgeServer.TraceRawBatchReceived -= Bridge_TraceRawBatchReceived;
                 _bridgeServer.TraceAnnotationReceived -= Bridge_TraceAnnotationReceived;
                 _bridgeServer.TraceEnded -= Bridge_TraceEnded;
                 _bridgeServer.StatusMessageReceived -= Bridge_StatusMessageReceived;
@@ -83,10 +77,7 @@ namespace TraceViewer
             if (!connected)
                 _lastX64DbgState = null;
 
-            Dispatcher.BeginInvoke(() =>
-            {
-                UpdateX64DbgStatusUi();
-            });
+            Dispatcher.BeginInvoke(UpdateX64DbgStatusUi);
         }
 
         private void Bridge_HelloReceived(HelloInfo hello)
@@ -106,28 +97,25 @@ namespace TraceViewer
         private void Bridge_DebugStateUpdated(DebugStateInfo state)
         {
             _lastX64DbgState = state;
-            Dispatcher.BeginInvoke(() =>
-            {
-                UpdateX64DbgStatusUi();
-                if (_followX64DbgRip && !state.IsTracing && !state.IsRunning && state.Rip != 0 && ActiveTrace != null)
-                {
-                    JumpToIpInActiveTrace(state.Rip);
-                }
-            });
+            Dispatcher.BeginInvoke(UpdateX64DbgStatusUi);
         }
 
         private void Bridge_TraceStarted(TraceStartInfo info)
         {
+            var session = LiveTraceSession.Create(info);
+            var previous = _activeLiveSession;
+            _activeLiveSession = session;
+            _liveBatchDirty = false;
+
             Dispatcher.BeginInvoke(() =>
             {
-                _activeLiveSession?.Dispose();
-                var session = LiveTraceSession.Create(info);
-                _activeLiveSession = session;
-                _liveBatchDirty = false;
-
+                previous?.Dispose();
                 OpenTraces.Add(session.Document);
-                SwitchToTrace(session.Document);
-                DisasmViewButton_MouseDown(null, null);
+                session.WithSyncLock(() =>
+                {
+                    SwitchToTrace(session.Document);
+                    DisasmViewButton_MouseDown(null, null);
+                });
 
                 Stats.Content = $"LIVE TRACE STARTED: {session.BaseTargetName} @ 0x{info.StartRip:X}...";
                 _liveUiTimer?.Start();
@@ -135,13 +123,13 @@ namespace TraceViewer
             });
         }
 
-        private void Bridge_TraceBatchReceived(uint sessionId, List<LiveTraceRowPacket> rows)
+        private void Bridge_TraceRawBatchReceived(uint sessionId, byte[] payload)
         {
             var session = _activeLiveSession;
             if (session == null || session.SessionId != sessionId)
                 return;
 
-            session.IngestBatch(rows);
+            session.IngestRawBatch(payload);
             _liveBatchDirty = true;
         }
 
@@ -174,8 +162,9 @@ namespace TraceViewer
                     {
                         GraphHandler.ActiveState = graph;
                         MemoryHandler.ActiveState = session.Document.MemoryState;
-                        SyncLiveTraceView(forceScrollTail: _followLiveTail);
-                        Stats.Content = $"IDs: {end.TotalRows}  -  Unique Addresses: {graph.UniqueIPAccesses?.Count ?? 0}  (Live: {end.ElapsedMs} ms, Skipped APIs: {end.SkippedApiCalls}, {end.Reason})";
+                        SyncLiveTraceView(forceScrollTail: true);
+                        double rateK = end.ElapsedMs > 0 ? (double)end.TotalRows / end.ElapsedMs : 0.0;
+                        Stats.Content = $"IDs: {end.TotalRows:N0}  -  Unique Addresses: {graph.UniqueIPAccesses?.Count ?? 0}  (Live: {end.ElapsedMs} ms, {rateK:0.0}k steps/s, Skipped APIs: {end.SkippedApiCalls}, {end.Reason})";
                         if (BlocksView.Visibility == Visibility.Visible)
                             BlocksHandler.FillBlocks();
                     }
@@ -204,8 +193,13 @@ namespace TraceViewer
             if (session == null || ActiveTrace != session.Document)
                 return;
 
-            SyncLiveTraceView(forceScrollTail: _followLiveTail);
-            Stats.Content = $"LIVE STREAM: {session.RowCount:N0} rows (Skipped APIs: {session.SkippedApiCalls:N0})";
+            if (!session.IsFinished)
+                session.WithSyncLock(() => SyncLiveTraceView(forceScrollTail: true));
+            else
+                SyncLiveTraceView(forceScrollTail: true);
+            double rateK = session.CurrentStepsPerSec / 1000.0;
+            Stats.Content = $"LIVE STREAM: {session.RowCount:N0} rows ({rateK:0.0}k/s, Skipped APIs: {session.SkippedApiCalls:N0})";
+            UpdateX64DbgStatusUi();
         }
 
         private void SyncLiveTraceView(bool forceScrollTail)
@@ -219,9 +213,7 @@ namespace TraceViewer
             TraceHandler.load_count = targetVisible;
 
             if (InstructionViewItems.Count < targetVisible)
-            {
                 InitTraceView();
-            }
 
             int visibleCount = InstructionViewItems.Count;
             if (visibleCount == 0) return;
@@ -234,56 +226,20 @@ namespace TraceViewer
                 TraceScrollBar.LargeChange = Math.Max(1, visibleCount / 2);
             }
 
-            if (forceScrollTail)
-                ScrollTo(maxTop);
-            else
-                ScrollTo(CurrentTopIndex);
-        }
-
-        private void JumpToIpInActiveTrace(ulong rip)
-        {
-            if (ActiveTrace == null) return;
-            var rows = ActiveTrace.TraceData.Trace;
-            int foundIdx = -1;
-            if (ActiveTrace.GraphState.UniqueIpMap != null &&
-                ActiveTrace.GraphState.UniqueIpMap.TryGetValue(rip, out var ids) &&
-                ids.Count > 0)
-            {
-                foundIdx = ids[0];
-            }
-            else
-            {
-                for (int i = rows.Count - 1; i >= 0; i--)
-                {
-                    if (rows[i].Ip == rip)
-                    {
-                        foundIdx = i;
-                        break;
-                    }
-                }
-            }
-
-            if (foundIdx >= 0)
-                ScrollTo(foundIdx);
+            ScrollTo(forceScrollTail ? maxTop : CurrentTopIndex);
         }
 
         private void UpdateX64DbgStatusUi()
         {
-            if (X64DbgStatusDot == null || X64DbgStatusText == null || X64DbgQuickButton == null)
+            if (X64DbgStatusDot == null || X64DbgStatusText == null)
                 return;
 
-            if (!IsX64DbgConnected)
+            if (_bridgeServer?.IsConnected != true)
             {
                 X64DbgStatusDot.Fill = new SolidColorBrush(Color.FromRgb(120, 120, 120));
-                X64DbgStatusText.Text = "x64dbg: disconnected";
-                X64DbgQuickButton.Content = "TRACE";
-                X64DbgQuickButton.IsEnabled = false;
-                X64DbgQuickButton.Opacity = 0.45;
+                X64DbgStatusText.Text = "x64dbg: waiting";
                 return;
             }
-
-            X64DbgQuickButton.IsEnabled = true;
-            X64DbgQuickButton.Opacity = 1.0;
 
             bool tracing = (_activeLiveSession != null && !_activeLiveSession.IsFinished) ||
                            (_lastX64DbgState?.IsTracing == true);
@@ -291,8 +247,10 @@ namespace TraceViewer
             {
                 X64DbgStatusDot.Fill = Brushes.OrangeRed;
                 int rows = _activeLiveSession?.RowCount ?? 0;
-                X64DbgStatusText.Text = $"LIVE: {rows:N0} rows";
-                X64DbgQuickButton.Content = "STOP";
+                double rateK = (_activeLiveSession?.CurrentStepsPerSec ?? 0) / 1000.0;
+                X64DbgStatusText.Text = rateK > 0.1
+                    ? $"LIVE: {rows:N0} rows ({rateK:0.0}k/s)"
+                    : $"LIVE: {rows:N0} rows";
                 return;
             }
 
@@ -300,86 +258,13 @@ namespace TraceViewer
             {
                 X64DbgStatusDot.Fill = st.IsRunning ? Brushes.Gold : Brushes.LimeGreen;
                 string mod = string.IsNullOrWhiteSpace(st.ModuleName) ? "pid:" + st.Pid : st.ModuleName;
-                X64DbgStatusText.Text = st.IsRunning
-                    ? $"x64dbg: {mod} (running)"
-                    : $"x64dbg: {mod} @ 0x{st.Rip:X}";
-                X64DbgQuickButton.Content = "TRACE";
+                X64DbgStatusText.Text = $"x64dbg: {mod}";
             }
             else
             {
                 X64DbgStatusDot.Fill = Brushes.LimeGreen;
-                X64DbgStatusText.Text = "x64dbg: connected (idle)";
-                X64DbgQuickButton.Content = "TRACE";
+                X64DbgStatusText.Text = "x64dbg: connected";
             }
-        }
-
-        private async void X64DbgStartTrace_Click(object sender, RoutedEventArgs e)
-        {
-            if (!IsX64DbgConnected || _bridgeServer == null)
-            {
-                new MessageDialog("x64dbg plugin is not connected yet.\nStart x64dbg with TraceViewerPlugin.dp64 loaded and pause your target.").ShowDialog();
-                return;
-            }
-
-            var dlg = new LiveTraceDialog { Owner = this };
-            if (dlg.ShowDialog() == true && dlg.ResultRequest != null)
-            {
-                await _bridgeServer.StartTraceAsync(dlg.ResultRequest);
-            }
-        }
-
-        private async void X64DbgStopTrace_Click(object sender, RoutedEventArgs e)
-        {
-            if (_bridgeServer != null && IsX64DbgConnected)
-                await _bridgeServer.StopTraceAsync();
-        }
-
-        private void X64DbgQuickButton_Click(object sender, RoutedEventArgs e)
-        {
-            bool tracing = (_activeLiveSession != null && !_activeLiveSession.IsFinished) ||
-                           (_lastX64DbgState?.IsTracing == true);
-            if (tracing)
-                X64DbgStopTrace_Click(sender, e);
-            else
-                X64DbgStartTrace_Click(sender, e);
-        }
-
-        private async void X64DbgStepInto_Click(object sender, RoutedEventArgs e)
-        {
-            if (_bridgeServer != null && IsX64DbgConnected)
-                await _bridgeServer.StepIntoAsync();
-        }
-
-        private async void X64DbgStepOver_Click(object sender, RoutedEventArgs e)
-        {
-            if (_bridgeServer != null && IsX64DbgConnected)
-                await _bridgeServer.StepOverAsync();
-        }
-
-        private async void X64DbgRun_Click(object sender, RoutedEventArgs e)
-        {
-            if (_bridgeServer != null && IsX64DbgConnected)
-                await _bridgeServer.RunAsync();
-        }
-
-        private async void X64DbgPause_Click(object sender, RoutedEventArgs e)
-        {
-            if (_bridgeServer != null && IsX64DbgConnected)
-                await _bridgeServer.PauseAsync();
-        }
-
-        private void X64DbgFollowTail_Click(object sender, RoutedEventArgs e)
-        {
-            _followLiveTail = !_followLiveTail;
-            if (sender is MenuItem mi)
-                mi.Header = _followLiveTail ? "[x] Follow Live Trace Tail" : "[ ] Follow Live Trace Tail";
-        }
-
-        private void X64DbgFollowRip_Click(object sender, RoutedEventArgs e)
-        {
-            _followX64DbgRip = !_followX64DbgRip;
-            if (sender is MenuItem mi)
-                mi.Header = _followX64DbgRip ? "[x] Follow x64dbg RIP" : "[ ] Follow x64dbg RIP";
         }
 
         private void X64DbgExportTrace_Click(object sender, RoutedEventArgs e)
@@ -408,24 +293,6 @@ namespace TraceViewer
             {
                 new MessageDialog($"Failed to export trace:\n{ex.Message}").ShowDialog();
             }
-        }
-
-        public async void JumpToAddressInX64Dbg(ulong address)
-        {
-            if (_bridgeServer != null && IsX64DbgConnected)
-                await _bridgeServer.JumpDisasmAsync(address);
-        }
-
-        public async void ToggleBreakpointInX64Dbg(ulong address)
-        {
-            if (_bridgeServer != null && IsX64DbgConnected)
-                await _bridgeServer.ToggleBreakpointAsync(address);
-        }
-
-        public async void SyncCommentToX64Dbg(ulong address, string comment)
-        {
-            if (_bridgeServer != null && IsX64DbgConnected)
-                await _bridgeServer.SetCommentAsync(address, comment);
         }
     }
 }

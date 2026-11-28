@@ -1,0 +1,771 @@
+#include "../src/AgentShared.h"
+#include "../src/X64Decoder.h"
+#include <Windows.h>
+#include <algorithm>
+#include <atomic>
+#include <cstdio>
+#include <cstring>
+#include <fstream>
+#include <string>
+#include <thread>
+#include <vector>
+
+using namespace tvagent;
+
+namespace
+{
+    using RunAgentFn = void(*)(AgentSharedHeader*);
+
+    void EmitU16(uint8_t* dst, size_t& pos, uint16_t v)
+    {
+        std::memcpy(dst + pos, &v, 2);
+        pos += 2;
+    }
+
+    void EmitU64(uint8_t* dst, size_t& pos, uint64_t v)
+    {
+        std::memcpy(dst + pos, &v, 8);
+        pos += 8;
+    }
+
+    bool VerifyDecoderOnTrace64(const char* path, size_t& outTested)
+    {
+        outTested = 0;
+        std::ifstream f(path, std::ios::binary | std::ios::ate);
+        if (!f)
+        {
+            std::printf("  [SKIP] %s not found.\n", path);
+            return true;
+        }
+        size_t sz = static_cast<size_t>(f.tellg());
+        f.seekg(0);
+        std::vector<uint8_t> data(sz);
+        f.read(reinterpret_cast<char*>(data.data()), static_cast<std::streamsize>(sz));
+
+        if (sz < 8 || std::memcmp(data.data(), "TRAC", 4) != 0)
+            return false;
+
+        int32_t hdrLen = 0;
+        std::memcpy(&hdrLen, data.data() + 4, 4);
+        size_t pos = 8 + static_cast<size_t>(hdrLen);
+
+        size_t mismatches = 0;
+        while (pos < sz)
+        {
+            if (pos + 4 > sz) break;
+            uint8_t blockType = data[pos++];
+            if (blockType != 0x00) break;
+
+            uint8_t regChanges = data[pos++];
+            uint8_t memAccesses = data[pos++];
+            uint8_t flagsOp = data[pos++];
+            bool hasTid = (flagsOp & 0x80) != 0;
+            uint8_t opLen = flagsOp & 0x0F;
+
+            if (hasTid) pos += 4;
+            if (pos + opLen > sz) break;
+
+            DecodedX64 dec = DecodeX64Instruction(data.data() + pos, opLen);
+            if (!dec.valid || dec.length != opLen)
+            {
+                if (mismatches < 10)
+                {
+                    std::printf("  [DECODER MISMATCH] row=%zu expectedLen=%u decodedValid=%d decodedLen=%u bytes:",
+                        outTested, opLen, dec.valid ? 1 : 0, dec.length);
+                    for (uint8_t k = 0; k < opLen; ++k)
+                        std::printf(" %02X", data[pos + k]);
+                    std::printf("\n");
+                }
+                ++mismatches;
+            }
+            ++outTested;
+            pos += opLen;
+
+            pos += regChanges;
+            pos += regChanges * size_t(8);
+
+            if (memAccesses > 0)
+            {
+                if (pos + memAccesses > sz) break;
+                size_t writes = 0;
+                for (uint8_t m = 0; m < memAccesses; ++m)
+                {
+                    if ((data[pos + m] & 1) == 0)
+                        ++writes;
+                }
+                pos += memAccesses;
+                pos += memAccesses * size_t(8);
+                pos += memAccesses * size_t(8);
+                pos += writes * size_t(8);
+            }
+        }
+
+        std::printf("  [%s] %s: %zu instructions checked, %zu mismatches.\n",
+            mismatches == 0 ? "PASS" : "FAIL", path, outTested, mismatches);
+        return mismatches == 0;
+    }
+
+    std::wstring GetExeDirW()
+    {
+        wchar_t buf[MAX_PATH]{};
+        DWORD len = GetModuleFileNameW(nullptr, buf, MAX_PATH);
+        std::wstring p(buf, len);
+        size_t s = p.find_last_of(L"\\/");
+        return (s != std::wstring::npos) ? p.substr(0, s + 1) : L"";
+    }
+
+    bool TestLiveJitAndBenchmark()
+    {
+        std::wstring dllPath = GetExeDirW() + L"TraceAgent64.dll";
+        HMODULE hAgent = LoadLibraryW(dllPath.c_str());
+        auto runFn = hAgent ? reinterpret_cast<RunAgentFn>(GetProcAddress(hAgent, "RunAgentOnLocalState")) : nullptr;
+        if (!runFn)
+        {
+            std::printf("  [FAIL] Could not dynamically load TraceAgent64.dll for SELF-TEST 2.\n");
+            return false;
+        }
+
+        uint8_t* mem = static_cast<uint8_t*>(VirtualAlloc(nullptr, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE));
+        if (!mem) return false;
+
+        uint64_t* qData = reinterpret_cast<uint64_t*>(mem + 0x800);
+        qData[0] = 100ULL;
+        qData[1] = reinterpret_cast<uint64_t>(&GetCurrentThreadId);
+        qData[2] = reinterpret_cast<uint64_t>(&GetCurrentProcessId);
+
+        uint8_t stub[] = {
+            0x48, 0xC7, 0xC1, 0x50, 0xC3, 0x00, 0x00,             // mov rcx, 50000
+            0x48, 0x31, 0xC0,                                     // xor rax, rax
+            0x48, 0x01, 0xC8,                                     // add rax, rcx
+            0x48, 0xFF, 0xC9,                                     // dec rcx
+            0x75, 0xF8,                                           // jnz -8
+            0xFF, 0x15, 0xF0, 0x07, 0x00, 0x00,                   // call [rip+0x7F0] -> 0x808
+            0x49, 0x89, 0xC4,                                     // mov r12, rax
+            0x48, 0x8B, 0x15, 0xDE, 0x07, 0x00, 0x00,             // mov rdx, [rip+0x7DE] -> 0x800
+            0x48, 0x83, 0x05, 0xD6, 0x07, 0x00, 0x00, 0x07,       // add qword ptr [rip+0x7D6], 7 -> 0x800
+            0xC3                                                  // ret
+        };
+        std::memcpy(mem, stub, sizeof(stub));
+
+        uint64_t doneAddr = reinterpret_cast<uint64_t>(mem + 0x100);
+        mem[0x100] = 0xCC;
+
+        auto* shmBuf = static_cast<uint8_t*>(VirtualAlloc(nullptr, kSharedMemSize, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
+        std::vector<uint8_t> targetStack(65536, 0);
+        uint64_t rspInit = reinterpret_cast<uint64_t>(targetStack.data() + targetStack.size() - 64);
+        rspInit &= ~15ULL;
+        *reinterpret_cast<uint64_t*>(rspInit) = doneAddr;
+
+        auto* hdr = reinterpret_cast<AgentSharedHeader*>(shmBuf);
+        hdr->magic = kAgentMagic;
+        hdr->version = kAgentVersion;
+        hdr->sessionId = 1;
+        hdr->maxSteps = 0;
+        hdr->stopAddress = doneAddr;
+        hdr->skipSystemDlls = 1;
+        hdr->captureXmm = 0;
+        hdr->ringCapacity = kRingCapacity;
+
+        hdr->moduleCount = 0;
+        const char* sysMods[] = { "kernel32.dll", "kernelbase.dll", "ntdll.dll" };
+        for (const char* name : sysMods)
+        {
+            HMODULE hm = GetModuleHandleA(name);
+            if (hm && hdr->moduleCount < kMaxModules)
+            {
+                auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(hm);
+                auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS*>(reinterpret_cast<const uint8_t*>(hm) + dos->e_lfanew);
+                AgentModuleRange mr{};
+                mr.base = reinterpret_cast<uint64_t>(hm);
+                mr.end = mr.base + nt->OptionalHeader.SizeOfImage;
+                mr.isSystem = 1;
+                hdr->modules[hdr->moduleCount++] = mr;
+            }
+        }
+        std::sort(hdr->modules, hdr->modules + hdr->moduleCount, [](const auto& a, const auto& b) { return a.base < b.base; });
+
+        hdr->cpu.gprs[4] = rspInit;
+        hdr->cpu.rip = reinterpret_cast<uint64_t>(mem);
+        hdr->cpu.rflags = 0x202;
+
+        std::atomic<bool> stopDrain{ false };
+        uint64_t drainedSteps = 0;
+        uint64_t drainedApiCalls = 0;
+        uint64_t drainedApiRets = 0;
+
+        uint8_t* ring = shmBuf + kHeaderSize;
+        uint32_t cap = static_cast<uint32_t>(hdr->ringCapacity);
+        std::thread drainer([&]() {
+            uint32_t rPos = 0;
+            while (!stopDrain.load(std::memory_order_acquire) ||
+                   rPos != static_cast<uint32_t>(InterlockedCompareExchange64(reinterpret_cast<volatile LONG64*>(&hdr->ringWritePos), 0, 0)))
+            {
+                uint32_t wPos = static_cast<uint32_t>(InterlockedCompareExchange64(
+                    reinterpret_cast<volatile LONG64*>(&hdr->ringWritePos), 0, 0));
+                if (rPos == wPos)
+                {
+                    Sleep(0);
+                    continue;
+                }
+                while (rPos != wPos)
+                {
+                    uint8_t t = ring[rPos];
+                    if (t == RecTypeWrap) { rPos = 0; continue; }
+                    if (t == RecTypeStep)
+                    {
+                        RecStepHeader sh{};
+                        std::memcpy(&sh, ring + rPos, sizeof(sh));
+                        size_t q = rPos + sizeof(sh) + sh.opLen;
+                        uint8_t mc = ring[q++];
+                        q += mc * sizeof(RecMemItem);
+                        uint32_t sm = 0; uint16_t xm = 0;
+                        std::memcpy(&sm, ring + q, 4); q += 4;
+                        std::memcpy(&xm, ring + q, 2); q += 2;
+                        for (; sm; sm &= (sm - 1)) q += 8;
+                        for (; xm; xm &= static_cast<uint16_t>(xm - 1)) q += 16;
+                        rPos = static_cast<uint32_t>(q);
+                        ++drainedSteps;
+                    }
+                    else if (t == RecTypeApiCall)
+                    {
+                        rPos += sizeof(RecApiCall);
+                        ++drainedApiCalls;
+                    }
+                    else if (t == RecTypeApiRet)
+                    {
+                        rPos += sizeof(RecApiRet);
+                        ++drainedApiRets;
+                    }
+                    else
+                    {
+                        break;
+                    }
+                    if (rPos >= cap) rPos = 0;
+                }
+                InterlockedExchange64(reinterpret_cast<volatile LONG64*>(&hdr->ringReadPos), static_cast<LONG64>(rPos));
+            }
+        });
+
+        LARGE_INTEGER freq{}, t0{}, t1{};
+        QueryPerformanceFrequency(&freq);
+        QueryPerformanceCounter(&t0);
+
+        runFn(hdr);
+
+        QueryPerformanceCounter(&t1);
+        stopDrain.store(true, std::memory_order_release);
+        drainer.join();
+
+        double ms = static_cast<double>(t1.QuadPart - t0.QuadPart) * 1000.0 / static_cast<double>(freq.QuadPart);
+        double kPerSec = static_cast<double>(hdr->totalSteps) / ms;
+
+        uint64_t actualTid = GetCurrentThreadId();
+        uint64_t expectedSteps = 2 + 50000ULL * 3 + 5;
+
+        bool ok =
+            hdr->exitReasonCode == ExitStopAddress &&
+            hdr->totalSteps == expectedSteps &&
+            drainedSteps == expectedSteps &&
+            drainedApiCalls == 1 &&
+            drainedApiRets == 1 &&
+            hdr->skippedApiCalls == 1 &&
+            hdr->cpu.gprs[12] == actualTid &&
+            hdr->cpu.gprs[2] == 100ULL &&
+            qData[0] == 107ULL &&
+            hdr->cpu.gprs[4] == rspInit + 8 &&
+            hdr->cpu.rip == doneAddr;
+
+        std::printf("  [%s] Live JIT Execution: %llu steps in %.2f ms (%.1f k steps/s = %.2f M/s), SkippedAPIs=%llu (TID=%llu, Global=100->%llu), ExitReason=%d\n",
+            ok ? "PASS" : "FAIL",
+            static_cast<unsigned long long>(hdr->totalSteps),
+            ms,
+            kPerSec,
+            kPerSec / 1000.0,
+            static_cast<unsigned long long>(hdr->skippedApiCalls),
+            static_cast<unsigned long long>(hdr->cpu.gprs[12]),
+            static_cast<unsigned long long>(qData[0]),
+            hdr->exitReasonCode);
+
+        VirtualFree(shmBuf, 0, MEM_RELEASE);
+        VirtualFree(mem, 0, MEM_RELEASE);
+        return ok;
+    }
+
+    int RunChildProcessWorkload()
+    {
+        uint8_t* mem = static_cast<uint8_t*>(VirtualAlloc(nullptr, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE));
+        if (!mem) return 10;
+
+        // Data area at mem + 0x800:
+        //   qData[0] = 100 (updated to 107 by traced workload)
+        //   qData[1] = &GetCurrentThreadId
+        //   qData[2] = output RAX (loop sum = 20,000,100,000)
+        //   qData[3] = output RDX (read before add = 100)
+        //   qData[4] = output R12 (GetCurrentThreadId return value)
+        //   qData[5] = stopAddress (mem + 0x200)
+        uint64_t* qData = reinterpret_cast<uint64_t*>(mem + 0x800);
+        qData[0] = 100ULL;
+        qData[1] = reinterpret_cast<uint64_t>(&GetCurrentThreadId);
+        qData[2] = 0;
+        qData[3] = 0;
+        qData[4] = 0;
+        uint64_t doneAddr = reinterpret_cast<uint64_t>(mem + 0x200);
+        qData[5] = doneAddr;
+
+        // Entry wrapper at mem + 0x000:
+        //   0x000: 53 55 41 54 41 55  push rbx, rbp, r12, r13 (6B -> 0x006)
+        //   0x006: 49 BF <doneAddr>   mov r15, doneAddr        (10B -> 0x010)
+        //   0x010: CC                 int 3                    (1B -> 0x011 = workload start)
+        // Traced workload starting at mem + 0x011:
+        //   0x011: 9C                       pushfq                    (1B) -> 0x012
+        //   0x012: 41 5D                    pop r13                   (2B) -> 0x014
+        //   0x014: 41 55                    push r13                  (2B) -> 0x016
+        //   0x016: 9D                       popfq                     (1B) -> 0x017
+        //   0x017: 48 C7 C1 40 0D 03 00     mov rcx, 200000           (7B) -> 0x01E
+        //   0x01E: 48 31 C0                 xor rax, rax              (3B) -> 0x021
+        //   0x021: 48 01 C8                 add rax, rcx              (3B) -> 0x024
+        //   0x024: 48 FF C9                 dec rcx                   (3B) -> 0x027
+        //   0x027: 75 F8                    jnz -8                    (2B) -> 0x029
+        //   0x029: 48 89 05 E0 07 00 00     mov [0x810], rax          (disp = 0x810 - 0x030 = 0x7E0) -> 0x030
+        //   0x030: FF 15 D2 07 00 00        call [0x808]              (disp = 0x808 - 0x036 = 0x7D2) -> 0x036
+        //   0x036: 49 89 C4                 mov r12, rax              (3B) -> 0x039
+        //   0x039: 48 8B 15 C0 07 00 00     mov rdx, [0x800]          (disp = 0x800 - 0x040 = 0x7C0) -> 0x040
+        //   0x040: 48 83 05 B8 07 00 00 07  add qword ptr [0x800], 7  (disp = 0x800 - 0x048 = 0x7B8) -> 0x048
+        //   0x048: 4C 89 25 D1 07 00 00     mov [0x820], r12          (disp = 0x820 - 0x04F = 0x7D1) -> 0x04F
+        //   0x04F: 48 89 15 C2 07 00 00     mov [0x818], rdx          (disp = 0x818 - 0x056 = 0x7C2) -> 0x056
+        //   0x200: (doneAddr) restore R13, R12, RBP, RBX + ret
+        size_t p = 0;
+        mem[p++] = 0x53; // push rbx
+        mem[p++] = 0x55; // push rbp
+        mem[p++] = 0x41; mem[p++] = 0x54; // push r12
+        mem[p++] = 0x41; mem[p++] = 0x55; // push r13
+        mem[p++] = 0x49; mem[p++] = 0xBF; EmitU64(mem, p, doneAddr); // mov r15, doneAddr
+        mem[p++] = 0xCC; // int 3 -> next IP is 0x11!
+
+        uint8_t work[] = {
+            0x9C,                                                 // pushfq
+            0x41, 0x5D,                                           // pop r13
+            0x41, 0x55,                                           // push r13
+            0x9D,                                                 // popfq
+            0x48, 0xC7, 0xC1, 0x40, 0x0D, 0x03, 0x00,             // mov rcx, 200000
+            0x48, 0x31, 0xC0,                                     // xor rax, rax
+            0x48, 0x01, 0xC8,                                     // add rax, rcx
+            0x48, 0xFF, 0xC9,                                     // dec rcx
+            0x75, 0xF8,                                           // jnz -8
+            0x48, 0x89, 0x05, 0xE0, 0x07, 0x00, 0x00,             // mov [0x810], rax
+            0xFF, 0x15, 0xD2, 0x07, 0x00, 0x00,                   // call [0x808]
+            0x49, 0x89, 0xC4,                                     // mov r12, rax
+            0x48, 0x8B, 0x15, 0xC0, 0x07, 0x00, 0x00,             // mov rdx, [0x800]
+            0x48, 0x83, 0x05, 0xB8, 0x07, 0x00, 0x00, 0x07,       // add qword ptr [0x800], 7
+            0x4C, 0x89, 0x25, 0xD1, 0x07, 0x00, 0x00,             // mov [0x820], r12
+            0x48, 0x89, 0x15, 0xC2, 0x07, 0x00, 0x00,             // mov [0x818], rdx
+        };
+        std::memcpy(mem + p, work, sizeof(work));
+        p += sizeof(work);
+
+        // Jump straight to doneAddr (mem + 0x200)
+        int32_t jmpOff = static_cast<int32_t>(0x200 - (p + 5));
+        mem[p++] = 0xE9;
+        std::memcpy(mem + p, &jmpOff, 4);
+
+        // Epilogue at mem + 0x200 (doneAddr)
+        size_t q = 0x200;
+        mem[q++] = 0x41; mem[q++] = 0x5D; // pop r13
+        mem[q++] = 0x41; mem[q++] = 0x5C; // pop r12
+        mem[q++] = 0x5D; // pop rbp
+        mem[q++] = 0x5B; // pop rbx
+        mem[q++] = 0xC3; // ret
+
+        using EntryFn = void(*)();
+        reinterpret_cast<EntryFn>(mem)();
+
+        uint64_t actualTid = GetCurrentThreadId();
+        uint64_t expectedSum = 20000100000ULL;
+        int code = 0;
+        if (qData[2] != expectedSum) code = 11;
+        else if (qData[3] != 100ULL) code = 12;
+        else if (qData[0] != 107ULL) code = 13;
+        else if (qData[4] != actualTid) code = 14;
+
+        VirtualFree(mem, 0, MEM_RELEASE);
+        return code;
+    }
+
+    bool RunUntilBreakpoint(HANDLE hProc, HANDLE hThread, DWORD targetTid, uint64_t expectedAddr, bool checkExpectedAddr)
+    {
+        DEBUG_EVENT ev{};
+        while (WaitForDebugEvent(&ev, 10000))
+        {
+            DWORD contStatus = DBG_CONTINUE;
+            bool stoppedHere = false;
+
+            if (ev.dwDebugEventCode == EXCEPTION_DEBUG_EVENT)
+            {
+                DWORD exCode = ev.u.Exception.ExceptionRecord.ExceptionCode;
+                if (exCode == EXCEPTION_BREAKPOINT || exCode == EXCEPTION_SINGLE_STEP)
+                {
+                    if (ev.dwThreadId == targetTid)
+                    {
+                        uint64_t excAddr = reinterpret_cast<uint64_t>(ev.u.Exception.ExceptionRecord.ExceptionAddress);
+                        if (!checkExpectedAddr || excAddr == expectedAddr)
+                            return true;
+                    }
+                    contStatus = DBG_CONTINUE;
+                }
+                else
+                {
+                    // Pass non-BP exceptions to child VEH (AgentVectoredHandler) if first-chance
+                    contStatus = DBG_EXCEPTION_NOT_HANDLED;
+                }
+            }
+            else if (ev.dwDebugEventCode == EXIT_PROCESS_DEBUG_EVENT)
+            {
+                ContinueDebugEvent(ev.dwProcessId, ev.dwThreadId, DBG_CONTINUE);
+                return false;
+            }
+            else if (ev.dwDebugEventCode == CREATE_PROCESS_DEBUG_EVENT && ev.u.CreateProcessInfo.hFile)
+            {
+                CloseHandle(ev.u.CreateProcessInfo.hFile);
+            }
+            else if (ev.dwDebugEventCode == LOAD_DLL_DEBUG_EVENT && ev.u.LoadDll.hFile)
+            {
+                CloseHandle(ev.u.LoadDll.hFile);
+            }
+
+            if (stoppedHere) return true;
+            ContinueDebugEvent(ev.dwProcessId, ev.dwThreadId, contStatus);
+            (void)hProc;
+            (void)hThread;
+        }
+        return false;
+    }
+
+    bool TestCrossProcessDebuggerInjection()
+    {
+        wchar_t exePath[MAX_PATH]{};
+        GetModuleFileNameW(nullptr, exePath, MAX_PATH);
+        std::wstring dllPath = GetExeDirW() + L"TraceAgent64.dll";
+
+        HMODULE hAgentRef = LoadLibraryExW(dllPath.c_str(), nullptr, DONT_RESOLVE_DLL_REFERENCES);
+        if (!hAgentRef) return false;
+        FARPROC pEntry = GetProcAddress(hAgentRef, "AgentEntry");
+        FARPROC pDone  = GetProcAddress(hAgentRef, "AgentDoneTrap");
+        if (!pEntry || !pDone) { FreeLibrary(hAgentRef); return false; }
+        uintptr_t rvaEntry = reinterpret_cast<uintptr_t>(pEntry) - reinterpret_cast<uintptr_t>(hAgentRef);
+        uintptr_t rvaDone  = reinterpret_cast<uintptr_t>(pDone) - reinterpret_cast<uintptr_t>(hAgentRef);
+        FreeLibrary(hAgentRef);
+
+        std::wstring cmdLine = L"\"" + std::wstring(exePath) + L"\" --child";
+        STARTUPINFOW si{};
+        si.cb = sizeof(si);
+        PROCESS_INFORMATION pi{};
+        if (!CreateProcessW(exePath, cmdLine.data(), nullptr, nullptr, FALSE, DEBUG_ONLY_THIS_PROCESS, nullptr, nullptr, &si, &pi))
+        {
+            std::printf("  [FAIL] CreateProcessW(--child) failed (err=%u).\n", GetLastError());
+            return false;
+        }
+
+        // Wait past loader initial system breakpoint, then hit workload's explicit int 3
+        uint64_t workloadRip = 0;
+        uint64_t stopAddress = 0;
+        CONTEXT origCtx{};
+        origCtx.ContextFlags = CONTEXT_ALL;
+
+        DEBUG_EVENT ev{};
+        bool seenLoaderBp = false;
+        bool reachedStart = false;
+        while (WaitForDebugEvent(&ev, 10000))
+        {
+            DWORD cont = DBG_CONTINUE;
+            if (ev.dwDebugEventCode == EXCEPTION_DEBUG_EVENT)
+            {
+                if (ev.u.Exception.ExceptionRecord.ExceptionCode == EXCEPTION_BREAKPOINT)
+                {
+                    if (!seenLoaderBp)
+                    {
+                        seenLoaderBp = true;
+                    }
+                    else if (ev.dwThreadId == pi.dwThreadId)
+                    {
+                        GetThreadContext(pi.hThread, &origCtx);
+                        workloadRip = origCtx.Rip; // byte right after 0xCC = start of work[]!
+                        stopAddress = origCtx.R15; // child stored doneAddr into R15
+                        reachedStart = true;
+                        break;
+                    }
+                }
+                else
+                {
+                    cont = DBG_EXCEPTION_NOT_HANDLED;
+                }
+            }
+            else if (ev.dwDebugEventCode == CREATE_PROCESS_DEBUG_EVENT && ev.u.CreateProcessInfo.hFile)
+            {
+                CloseHandle(ev.u.CreateProcessInfo.hFile);
+            }
+            else if (ev.dwDebugEventCode == LOAD_DLL_DEBUG_EVENT && ev.u.LoadDll.hFile)
+            {
+                CloseHandle(ev.u.LoadDll.hFile);
+            }
+            ContinueDebugEvent(ev.dwProcessId, ev.dwThreadId, cont);
+        }
+
+        if (!reachedStart)
+        {
+            std::printf("  [FAIL] Child did not reach workload start marker.\n");
+            TerminateProcess(pi.hProcess, 1);
+            CloseHandle(pi.hThread);
+            CloseHandle(pi.hProcess);
+            return false;
+        }
+
+        // 1. Run exact LoadLibraryW bootstrap machine code via VirtualAllocEx + CC BP
+        HMODULE hK32 = GetModuleHandleW(L"kernel32.dll");
+        uint64_t pLoadLibW = reinterpret_cast<uint64_t>(GetProcAddress(hK32, "LoadLibraryW"));
+
+        LPVOID remoteBlockMem = VirtualAllocEx(pi.hProcess, nullptr, 131072, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
+        uint64_t remoteBlock = reinterpret_cast<uint64_t>(remoteBlockMem);
+        uint64_t outHModAddr = remoteBlock + 0x0100ULL;
+        uint64_t dllPathAddr = remoteBlock + 0x0200ULL;
+        uint64_t stackTop    = remoteBlock + 0x1FF00ULL;
+
+        SIZE_T wr = 0;
+        uint64_t zeroQ = 0;
+        WriteProcessMemory(pi.hProcess, reinterpret_cast<LPVOID>(outHModAddr), &zeroQ, 8, &wr);
+        WriteProcessMemory(pi.hProcess, reinterpret_cast<LPVOID>(dllPathAddr), dllPath.c_str(), (dllPath.size() + 1) * sizeof(wchar_t), &wr);
+
+        uint8_t stub[64]{};
+        size_t sp = 0;
+        EmitU16(stub, sp, 0xBC48); EmitU64(stub, sp, stackTop);
+        stub[sp++] = 0x48; stub[sp++] = 0x83; stub[sp++] = 0xEC; stub[sp++] = 0x20;
+        EmitU16(stub, sp, 0xB948); EmitU64(stub, sp, dllPathAddr);
+        EmitU16(stub, sp, 0xB848); EmitU64(stub, sp, pLoadLibW);
+        stub[sp++] = 0xFF; stub[sp++] = 0xD0;
+        EmitU16(stub, sp, 0xBA48); EmitU64(stub, sp, outHModAddr);
+        stub[sp++] = 0x48; stub[sp++] = 0x89; stub[sp++] = 0x02;
+        uint64_t trapAddr = remoteBlock + sp;
+        stub[sp++] = 0xCC; // int 3 breakpoint for test debugger
+        stub[sp++] = 0xEB; stub[sp++] = 0xFE;
+        WriteProcessMemory(pi.hProcess, remoteBlockMem, stub, sp, &wr);
+        FlushInstructionCache(pi.hProcess, remoteBlockMem, sp);
+
+        CONTEXT runCtx = origCtx;
+        runCtx.Rip = remoteBlock;
+        runCtx.EFlags &= ~0x100u;
+        SetThreadContext(pi.hThread, &runCtx);
+        ContinueDebugEvent(ev.dwProcessId, ev.dwThreadId, DBG_CONTINUE);
+
+        if (!RunUntilBreakpoint(pi.hProcess, pi.hThread, pi.dwThreadId, trapAddr, true))
+        {
+            std::printf("  [FAIL] Child did not hit LoadLibraryW bootstrap trap.\n");
+            TerminateProcess(pi.hProcess, 1);
+            CloseHandle(pi.hThread);
+            CloseHandle(pi.hProcess);
+            return false;
+        }
+
+        uint64_t remoteBase = 0;
+        SIZE_T rd = 0;
+        ReadProcessMemory(pi.hProcess, reinterpret_cast<LPCVOID>(outHModAddr), &remoteBase, 8, &rd);
+        VirtualFreeEx(pi.hProcess, remoteBlockMem, 0, MEM_RELEASE);
+
+        if (remoteBase == 0)
+        {
+            std::printf("  [FAIL] Remote LoadLibraryW(TraceAgent64.dll) returned 0!\n");
+            TerminateProcess(pi.hProcess, 1);
+            CloseHandle(pi.hThread);
+            CloseHandle(pi.hProcess);
+            return false;
+        }
+
+        // 2. Map shared memory, write origCtx state + system modules, set INT3 at AgentDoneTrap
+        wchar_t shmName[64]{};
+        std::swprintf(shmName, 64, L"Local\\TraceViewerAgent_%u", GetCurrentProcessId());
+        HANDLE hShm = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0, kSharedMemSize, shmName);
+        auto* hdr = static_cast<AgentSharedHeader*>(MapViewOfFile(hShm, FILE_MAP_ALL_ACCESS, 0, 0, kSharedMemSize));
+        std::memset(hdr, 0, kHeaderSize);
+
+        hdr->magic = kAgentMagic;
+        hdr->version = kAgentVersion;
+        hdr->sessionId = 99;
+        hdr->maxSteps = 0;
+        hdr->stopAddress = stopAddress;
+        hdr->skipSystemDlls = 1;
+        hdr->captureXmm = 0;
+        hdr->ringCapacity = kRingCapacity;
+
+        const char* sysMods[] = { "kernel32.dll", "kernelbase.dll", "ntdll.dll" };
+        for (const char* name : sysMods)
+        {
+            HMODULE hm = GetModuleHandleA(name);
+            if (hm && hdr->moduleCount < kMaxModules)
+            {
+                auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(hm);
+                auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS*>(reinterpret_cast<const uint8_t*>(hm) + dos->e_lfanew);
+                AgentModuleRange mr{};
+                mr.base = reinterpret_cast<uint64_t>(hm);
+                mr.end = mr.base + nt->OptionalHeader.SizeOfImage;
+                mr.isSystem = 1;
+                hdr->modules[hdr->moduleCount++] = mr;
+            }
+        }
+        std::sort(hdr->modules, hdr->modules + hdr->moduleCount, [](const auto& a, const auto& b) { return a.base < b.base; });
+
+        hdr->cpu.gprs[0]  = origCtx.Rax; hdr->cpu.gprs[1]  = origCtx.Rcx; hdr->cpu.gprs[2]  = origCtx.Rdx; hdr->cpu.gprs[3]  = origCtx.Rbx;
+        hdr->cpu.gprs[4]  = origCtx.Rsp; hdr->cpu.gprs[5]  = origCtx.Rbp; hdr->cpu.gprs[6]  = origCtx.Rsi; hdr->cpu.gprs[7]  = origCtx.Rdi;
+        hdr->cpu.gprs[8]  = origCtx.R8;  hdr->cpu.gprs[9]  = origCtx.R9;  hdr->cpu.gprs[10] = origCtx.R10; hdr->cpu.gprs[11] = origCtx.R11;
+        hdr->cpu.gprs[12] = origCtx.R12; hdr->cpu.gprs[13] = origCtx.R13; hdr->cpu.gprs[14] = origCtx.R14; hdr->cpu.gprs[15] = origCtx.R15;
+        hdr->cpu.rip = workloadRip;
+        hdr->cpu.rflags = origCtx.EFlags & ~0x100ULL;
+        std::memcpy(hdr->cpu.xmm, &origCtx.Xmm0, 16 * 16);
+
+        uint64_t remoteEntry = remoteBase + rvaEntry;
+        uint64_t remoteDoneTrap = remoteBase + rvaDone;
+        uint8_t origDoneByte = 0, cc = 0xCC;
+        ReadProcessMemory(pi.hProcess, reinterpret_cast<LPCVOID>(remoteDoneTrap), &origDoneByte, 1, &rd);
+        WriteProcessMemory(pi.hProcess, reinterpret_cast<LPVOID>(remoteDoneTrap), &cc, 1, &wr);
+        FlushInstructionCache(pi.hProcess, reinterpret_cast<LPCVOID>(remoteDoneTrap), 1);
+
+        // Concurrent drainer thread across process boundary!
+        std::atomic<bool> stopDrain{ false };
+        uint64_t drainedSteps = 0;
+        uint8_t* ring = reinterpret_cast<uint8_t*>(hdr) + kHeaderSize;
+        uint32_t cap = static_cast<uint32_t>(hdr->ringCapacity);
+        std::thread drainer([&]() {
+            uint32_t rPos = 0;
+            while (!stopDrain.load(std::memory_order_acquire) ||
+                   rPos != static_cast<uint32_t>(InterlockedCompareExchange64(reinterpret_cast<volatile LONG64*>(&hdr->ringWritePos), 0, 0)))
+            {
+                uint32_t wPos = static_cast<uint32_t>(InterlockedCompareExchange64(
+                    reinterpret_cast<volatile LONG64*>(&hdr->ringWritePos), 0, 0));
+                if (rPos == wPos) { Sleep(0); continue; }
+                while (rPos != wPos)
+                {
+                    uint8_t t = ring[rPos];
+                    if (t == RecTypeWrap) { rPos = 0; continue; }
+                    if (t == RecTypeStep)
+                    {
+                        RecStepHeader sh{};
+                        std::memcpy(&sh, ring + rPos, sizeof(sh));
+                        size_t q = rPos + sizeof(sh) + sh.opLen;
+                        uint8_t mc = ring[q++];
+                        q += mc * sizeof(RecMemItem);
+                        uint32_t sm = 0; uint16_t xm = 0;
+                        std::memcpy(&sm, ring + q, 4); q += 4;
+                        std::memcpy(&xm, ring + q, 2); q += 2;
+                        for (; sm; sm &= (sm - 1)) q += 8;
+                        for (; xm; xm &= static_cast<uint16_t>(xm - 1)) q += 16;
+                        rPos = static_cast<uint32_t>(q);
+                        ++drainedSteps;
+                    }
+                    else if (t == RecTypeApiCall) rPos += sizeof(RecApiCall);
+                    else if (t == RecTypeApiRet) rPos += sizeof(RecApiRet);
+                    else break;
+                    if (rPos >= cap) rPos = 0;
+                }
+                InterlockedExchange64(reinterpret_cast<volatile LONG64*>(&hdr->ringReadPos), static_cast<LONG64>(rPos));
+            }
+        });
+
+        LARGE_INTEGER freq{}, t0{}, t1{};
+        QueryPerformanceFrequency(&freq);
+        QueryPerformanceCounter(&t0);
+
+        CONTEXT agentCtx = origCtx;
+        agentCtx.Rip = remoteEntry;
+        agentCtx.Rcx = static_cast<DWORD64>(GetCurrentProcessId());
+        agentCtx.EFlags &= ~0x100u;
+        SetThreadContext(pi.hThread, &agentCtx);
+        ContinueDebugEvent(pi.dwProcessId, pi.dwThreadId, DBG_CONTINUE);
+
+        bool hitDone = RunUntilBreakpoint(pi.hProcess, pi.hThread, pi.dwThreadId, remoteDoneTrap, true);
+        QueryPerformanceCounter(&t1);
+
+        // Restore orig byte at AgentDoneTrap & restore child CPU state from hdr->cpu
+        WriteProcessMemory(pi.hProcess, reinterpret_cast<LPVOID>(remoteDoneTrap), &origDoneByte, 1, &wr);
+        FlushInstructionCache(pi.hProcess, reinterpret_cast<LPCVOID>(remoteDoneTrap), 1);
+
+        stopDrain.store(true, std::memory_order_release);
+        drainer.join();
+
+        CONTEXT finalCtx = origCtx;
+        finalCtx.Rax = hdr->cpu.gprs[0]; finalCtx.Rcx = hdr->cpu.gprs[1]; finalCtx.Rdx = hdr->cpu.gprs[2]; finalCtx.Rbx = hdr->cpu.gprs[3];
+        finalCtx.Rsp = hdr->cpu.gprs[4]; finalCtx.Rbp = hdr->cpu.gprs[5]; finalCtx.Rsi = hdr->cpu.gprs[6]; finalCtx.Rdi = hdr->cpu.gprs[7];
+        finalCtx.R8  = hdr->cpu.gprs[8]; finalCtx.R9  = hdr->cpu.gprs[9]; finalCtx.R10 = hdr->cpu.gprs[10]; finalCtx.R11 = hdr->cpu.gprs[11];
+        finalCtx.R12 = hdr->cpu.gprs[12]; finalCtx.R13 = hdr->cpu.gprs[13]; finalCtx.R14 = hdr->cpu.gprs[14]; finalCtx.R15 = hdr->cpu.gprs[15];
+        finalCtx.Rip = hdr->cpu.rip;
+        finalCtx.EFlags = static_cast<DWORD>(hdr->cpu.rflags & ~0x100ULL);
+        std::memcpy(&finalCtx.Xmm0, hdr->cpu.xmm, 16 * 16);
+        SetThreadContext(pi.hThread, &finalCtx);
+        ContinueDebugEvent(pi.dwProcessId, pi.dwThreadId, DBG_CONTINUE);
+
+        // Drain final debug events cleanly until child exits!
+        DWORD exitCode = 999;
+        while (WaitForDebugEvent(&ev, 10000))
+        {
+            if (ev.dwDebugEventCode == EXIT_PROCESS_DEBUG_EVENT)
+            {
+                exitCode = ev.u.ExitProcess.dwExitCode;
+                ContinueDebugEvent(ev.dwProcessId, ev.dwThreadId, DBG_CONTINUE);
+                break;
+            }
+            if (ev.dwDebugEventCode == LOAD_DLL_DEBUG_EVENT && ev.u.LoadDll.hFile)
+                CloseHandle(ev.u.LoadDll.hFile);
+            ContinueDebugEvent(ev.dwProcessId, ev.dwThreadId, DBG_CONTINUE);
+        }
+        WaitForSingleObject(pi.hProcess, 3000);
+        CloseHandle(pi.hThread);
+        CloseHandle(pi.hProcess);
+
+        double ms = static_cast<double>(t1.QuadPart - t0.QuadPart) * 1000.0 / static_cast<double>(freq.QuadPart);
+        double rowsPerSec = static_cast<double>(hdr->totalSteps) * 1000.0 / (std::max)(0.01, ms);
+        uint64_t expectedSteps = 4 + 2 + 200000ULL * 3 + 7 + 1; // pushfq..popfq(4) + mov,xor(2) + 200k*3 + mov..jmp(7+1)
+
+        bool ok = hitDone &&
+                  hdr->agentDone == 1 &&
+                  hdr->exitReasonCode == ExitStopAddress &&
+                  hdr->totalSteps == expectedSteps &&
+                  drainedSteps == expectedSteps &&
+                  hdr->skippedApiCalls >= 1 &&
+                  exitCode == 0 &&
+                  rowsPerSec > 2'000'000.0;
+
+        std::printf("  [%s] Cross-Process Bootstrap+JIT: %llu steps in %.2f ms (%.2f M steps/s), SkippedAPIs=%llu, ChildExit=%u\n",
+            ok ? "PASS" : "FAIL",
+            static_cast<unsigned long long>(hdr->totalSteps),
+            ms,
+            rowsPerSec / 1'000'000.0,
+            static_cast<unsigned long long>(hdr->skippedApiCalls),
+            exitCode);
+
+        UnmapViewOfFile(hdr);
+        CloseHandle(hShm);
+        return ok;
+    }
+}
+
+int main(int argc, char** argv)
+{
+    if (argc >= 2 && std::strcmp(argv[1], "--child") == 0)
+        return RunChildProcessWorkload();
+
+    int failures = 0;
+
+    std::printf("[SELF-TEST 1] X64Decoder verification on real trace files...\n");
+    size_t count1 = 0, count2 = 0;
+    if (!VerifyDecoderOnTrace64("F:\\Tools\\Reversing\\x64dbg\\release\\x64\\db\\vmp_trace.trace64", count1))
+        ++failures;
+    if (!VerifyDecoderOnTrace64("F:\\Tools\\Reversing\\x64dbg\\release\\x64\\db\\vmp_if_test_2.trace64", count2))
+        ++failures;
+
+    std::printf("[SELF-TEST 2] TraceAgent64.dll live JIT execution + API skip + throughput...\n");
+    if (!TestLiveJitAndBenchmark())
+        ++failures;
+
+    std::printf("[SELF-TEST 3] Cross-process LoadLibraryW bootstrap + JIT debugger trace...\n");
+    if (!TestCrossProcessDebuggerInjection())
+        ++failures;
+
+    std::printf("\nAGENT SELF-TEST FAILURES: %d\n", failures);
+    return failures == 0 ? 0 : 1;
+}

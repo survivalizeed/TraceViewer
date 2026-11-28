@@ -7,7 +7,12 @@ namespace TraceViewer.Core.Diff
 {
     public static class BranchDivergenceAnalyzer
     {
+        private const int MaxValueDiffEntries = 10000;
+
         public static BranchDiffReport Analyze(TraceData traceA, TraceData traceB)
+            => Analyze(traceA, traceB, includeValueDiffs: false);
+
+        public static BranchDiffReport Analyze(TraceData traceA, TraceData traceB, bool includeValueDiffs)
         {
             var report = new BranchDiffReport
             {
@@ -23,6 +28,8 @@ namespace TraceViewer.Core.Diff
 
             ulong baseA = TraceNormalizer.EstimateModuleBase(traceA);
             ulong baseB = TraceNormalizer.EstimateModuleBase(traceB);
+            ulong rsp0A = TraceNormalizer.GetInitialRsp(traceA);
+            ulong rsp0B = TraceNormalizer.GetInitialRsp(traceB);
 
             // 1. Code Coverage Similarity (Jaccard index of visited RVAs)
             var rvaSetA = new HashSet<ulong>(traceA.Trace.Select(r => TraceNormalizer.ToRVA(r.Ip, baseA)));
@@ -32,10 +39,11 @@ namespace TraceViewer.Core.Diff
             int totalRvas = rvaSetA.Union(rvaSetB).Count();
             report.CodeCoverageScore = totalRvas == 0 ? 100.0 : Math.Round((double)commonRvas / totalRvas * 100.0, 1);
 
-            // 2. Identify Branch Divergences
+            // 2. Identify Branch Divergences (and optionally concrete value diffs)
             var divergences = new List<BranchDivergence>();
             int sharedCount = 0;
             int totalBranches = 0;
+            int valueDiffCount = 0;
 
             int idxA = 0;
             int idxB = 0;
@@ -54,6 +62,7 @@ namespace TraceViewer.Core.Diff
                 {
                     sharedCount++;
                     string mnemA = TraceNormalizer.ExtractMnemonic(rowA.Disasm);
+                    bool emittedBranchDivergence = false;
 
                     if (TraceNormalizer.IsConditionalBranch(mnemA))
                     {
@@ -79,6 +88,7 @@ namespace TraceViewer.Core.Diff
                             // Paths diverged at this branch!
                             if (takenA != takenB || (takenA && takenB && targetRvaA != targetRvaB))
                             {
+                                emittedBranchDivergence = true;
                                 var div = new BranchDivergence
                                 {
                                     Index = divergences.Count + 1,
@@ -113,6 +123,17 @@ namespace TraceViewer.Core.Diff
                                     continue;
                                 }
                             }
+                        }
+                    }
+
+                    if (includeValueDiffs && !emittedBranchDivergence && valueDiffCount < MaxValueDiffEntries)
+                    {
+                        var valDiv = TryCreateValueDiff(traceA, traceB, idxA, idxB, rowA, rowB, rvaA, baseA, baseB, rsp0A, rsp0B, divergences.Count + 1);
+                        if (valDiv != null)
+                        {
+                            ExtractContexts(traceA, traceB, idxA, idxB, valDiv);
+                            divergences.Add(valDiv);
+                            valueDiffCount++;
                         }
                     }
 
@@ -152,11 +173,166 @@ namespace TraceViewer.Core.Diff
             report.DivergentBranches = divergences;
             report.TotalBranchesEvaluated = totalBranches;
             report.SharedInstructionCount = sharedCount;
+            report.ValueDiffCount = valueDiffCount;
+            report.ValueDiffCapped = valueDiffCount >= MaxValueDiffEntries;
 
             double pathScore = (countA + countB) == 0 ? 100.0 : Math.Round((double)(sharedCount * 2) / (countA + countB) * 100.0, 1);
             report.PathSimilarityScore = Math.Clamp(pathScore, 0.0, 100.0);
 
             return report;
+        }
+
+        private static ulong ReadRegU64(IReadOnlyList<byte[]> regs, int idx)
+        {
+            if (idx < 0 || idx >= regs.Count) return 0;
+            byte[] b = regs[idx];
+            if (b == null || b.Length == 0) return 0;
+            if (b.Length >= 8) return BitConverter.ToUInt64(b, 0);
+            ulong v = 0;
+            for (int k = 0; k < b.Length; k++)
+                v |= (ulong)b[k] << (k * 8);
+            return v;
+        }
+
+        private static bool IsRelativePointerMatch(ulong valA, ulong valB, ulong baseA, ulong baseB, ulong rsp0A, ulong rsp0B)
+        {
+            if (baseA != 0 && baseB != 0 && baseA != baseB &&
+                valA >= baseA && valA < baseA + 0x10000000UL &&
+                valB >= baseB && valB < baseB + 0x10000000UL &&
+                (valA - baseA) == (valB - baseB))
+            {
+                return true;
+            }
+
+            if (rsp0A != 0 && rsp0B != 0 && rsp0A != rsp0B)
+            {
+                long diffA = unchecked((long)(valA - rsp0A));
+                long diffB = unchecked((long)(valB - rsp0B));
+                if (Math.Abs(diffA) < 0x100000L && Math.Abs(diffB) < 0x100000L && diffA == diffB)
+                    return true;
+            }
+
+            return false;
+        }
+
+        private static BranchDivergence? TryCreateValueDiff(
+            TraceData traceA, TraceData traceB,
+            int idxA, int idxB,
+            TraceRow rowA, TraceRow rowB,
+            ulong rvaA,
+            ulong baseA, ulong baseB,
+            ulong rsp0A, ulong rsp0B,
+            int index)
+        {
+            var regChanges = new List<string>();
+            var allDetails = new List<string>();
+            string valueDispA = "";
+            string valueDispB = "";
+            string primaryReg = "";
+            string summaryCause = "";
+
+            if (idxA + 1 < traceA.Trace.Count && idxB + 1 < traceB.Trace.Count)
+            {
+                var curRegsA = rowA.Regs;
+                var curRegsB = rowB.Regs;
+                var nextRegsA = traceA.Trace[idxA + 1].Regs;
+                var nextRegsB = traceB.Trace[idxB + 1].Regs;
+
+                int regCount = Math.Min(16, Math.Min(curRegsA.Count, Math.Min(nextRegsA.Count, Math.Min(curRegsB.Count, nextRegsB.Count))));
+                var namedRegs = REGDUMP.X64_REGS;
+
+                for (int r = 0; r < regCount; r++)
+                {
+                    string regName = namedRegs[r].Name;
+                    if (string.IsNullOrEmpty(regName)) continue;
+
+                    ulong curValA = ReadRegU64(curRegsA, r);
+                    ulong curValB = ReadRegU64(curRegsB, r);
+                    ulong nextValA = ReadRegU64(nextRegsA, r);
+                    ulong nextValB = ReadRegU64(nextRegsB, r);
+
+                    if (r == 4 && rsp0A != 0 && rsp0B != 0)
+                    {
+                        long relCurA = TraceNormalizer.ToRelativeRsp(curValA, rsp0A);
+                        long relCurB = TraceNormalizer.ToRelativeRsp(curValB, rsp0B);
+                        long relNextA = TraceNormalizer.ToRelativeRsp(nextValA, rsp0A);
+                        long relNextB = TraceNormalizer.ToRelativeRsp(nextValB, rsp0B);
+                        if (relNextA != relNextB && (relNextA != relCurA || relNextB != relCurB || relCurA == relCurB))
+                        {
+                            string upper = "RSP";
+                            string dA = $"{upper} = rel {relNextA:+#;-#;0}";
+                            string dB = $"{upper} = rel {relNextB:+#;-#;0}";
+                            if (string.IsNullOrEmpty(primaryReg))
+                            {
+                                primaryReg = regName;
+                                valueDispA = dA;
+                                valueDispB = dB;
+                                summaryCause = $"[VAL] RSP: rel {relNextA:+#;-#;0} vs rel {relNextB:+#;-#;0}";
+                            }
+                            regChanges.Add($"RSP: rel {relNextA:+#;-#;0} (A) vs rel {relNextB:+#;-#;0} (B)");
+                            allDetails.Add($"RSP: rel {relNextA:+#;-#;0} (A) vs rel {relNextB:+#;-#;0} (B)");
+                        }
+                        continue;
+                    }
+
+                    if (nextValA != nextValB &&
+                        !IsRelativePointerMatch(nextValA, nextValB, baseA, baseB, rsp0A, rsp0B) &&
+                        (nextValA != curValA || nextValB != curValB || curValA == curValB))
+                    {
+                        string upper = regName.ToUpperInvariant();
+                        if (string.IsNullOrEmpty(primaryReg))
+                        {
+                            primaryReg = regName;
+                            valueDispA = $"{upper} = 0x{nextValA:X}";
+                            valueDispB = $"{upper} = 0x{nextValB:X}";
+                            summaryCause = $"[VAL] {upper}: 0x{nextValA:X} vs 0x{nextValB:X}";
+                        }
+                        string detail = $"{upper}: 0x{nextValA:X} (A) vs 0x{nextValB:X} (B)";
+                        regChanges.Add(detail);
+                        allDetails.Add(detail);
+                    }
+                }
+            }
+
+            if (rowA.Mem != null && rowB.Mem != null && rowA.Mem.Count > 0 && rowA.Mem.Count == rowB.Mem.Count)
+            {
+                for (int m = 0; m < rowA.Mem.Count; m++)
+                {
+                    var mA = rowA.Mem[m];
+                    var mB = rowB.Mem[m];
+                    if (mA.Value != mB.Value && !IsRelativePointerMatch(mA.Value, mB.Value, baseA, baseB, rsp0A, rsp0B))
+                    {
+                        string rw = mA.IsWrite ? "WRITE" : "READ";
+                        if (string.IsNullOrEmpty(valueDispA))
+                        {
+                            valueDispA = $"MEM = 0x{mA.Value:X}";
+                            valueDispB = $"MEM = 0x{mB.Value:X}";
+                            summaryCause = $"[MEM {rw}] [0x{mA.Address:X}]: 0x{mA.Value:X} vs 0x{mB.Value:X}";
+                        }
+                        allDetails.Add($"MEM {rw} [0x{mA.Address:X}]: 0x{mA.Value:X} (A) vs 0x{mB.Value:X} (B)");
+                    }
+                }
+            }
+
+            if (allDetails.Count == 0)
+                return null;
+
+            return new BranchDivergence
+            {
+                Index = index,
+                RowIdA = rowA.Id,
+                RowIdB = rowB.Id,
+                AddressA = rowA.Ip,
+                AddressB = rowB.Ip,
+                Rva = rvaA,
+                Disasm = rowA.Disasm,
+                IsValueDiff = true,
+                ValueDisplayA = valueDispA,
+                ValueDisplayB = valueDispB,
+                PrimaryDiffReg = primaryReg,
+                RegisterCause = summaryCause,
+                DifferingRegsList = allDetails
+            };
         }
 
         private static void ExtractConditionCauses(TraceRow rowA, TraceRow rowB, BranchDivergence div)

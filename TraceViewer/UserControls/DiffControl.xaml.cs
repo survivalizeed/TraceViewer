@@ -39,6 +39,7 @@ namespace TraceViewer.UserControls
         private BranchDiffReport? _report;
         private BranchDivergence? _selectedBranch;
         private bool _isUpdatingCombos;
+        private bool _includeValueDiffs;
 
         static DiffControl()
         {
@@ -159,20 +160,58 @@ namespace TraceViewer.UserControls
             Placeholder_Empty.Visibility = Visibility.Collapsed;
             Placeholder_Identical.Visibility = Visibility.Collapsed;
 
-            _report = BranchDivergenceAnalyzer.Analyze(traceA, traceB);
+            _report = BranchDivergenceAnalyzer.Analyze(traceA, traceB, _includeValueDiffs);
 
-            Txt_Summary.Text = $"{_report.DivergentBranches.Count} divergences  |  {_report.PathSimilarityScore:0.#}% match";
+            if (_includeValueDiffs)
+            {
+                int branchCount = _report.DivergentBranches.Count - _report.ValueDiffCount;
+                string capSuffix = _report.ValueDiffCapped ? "+" : "";
+                Txt_Summary.Text = $"{branchCount} branches, {_report.ValueDiffCount}{capSuffix} value diffs  |  {_report.PathSimilarityScore:0.#}% match";
+            }
+            else
+            {
+                Txt_Summary.Text = $"{_report.DivergentBranches.Count} divergences  |  {_report.PathSimilarityScore:0.#}% match";
+            }
 
             List_Branches.ItemsSource = _report.DivergentBranches;
 
             if (_report.DivergentBranches.Count == 0)
             {
+                Txt_IdenticalTitle.Text = _includeValueDiffs
+                    ? "No branch divergences or value differences found."
+                    : "No divergent branches found.";
+                Txt_IdenticalSub.Text = _includeValueDiffs
+                    ? "Both traces followed the same path with identical register and memory values."
+                    : "Both traces followed the same path at all conditional branches.";
                 Placeholder_Identical.Visibility = Visibility.Visible;
                 ClearContextView();
             }
             else
             {
                 List_Branches.SelectedIndex = 0;
+            }
+        }
+
+        private void Btn_ToggleValueDiff_MouseDown(object sender, MouseButtonEventArgs e)
+        {
+            _includeValueDiffs = !_includeValueDiffs;
+            Txt_ValueDiffToggle.Text = _includeValueDiffs ? "VALUE DIFF: ON" : "VALUE DIFF: OFF";
+            if (_includeValueDiffs)
+            {
+                Btn_ToggleValueDiff.Background = new SolidColorBrush(Color.FromRgb(0x30, 0x30, 0x30));
+                Btn_ToggleValueDiff.BorderBrush = Brushes.White;
+                Txt_ValueDiffToggle.Foreground = Brushes.White;
+            }
+            else
+            {
+                Btn_ToggleValueDiff.ClearValue(Border.BackgroundProperty);
+                Btn_ToggleValueDiff.ClearValue(Border.BorderBrushProperty);
+                Txt_ValueDiffToggle.Foreground = new SolidColorBrush(Color.FromRgb(0xCC, 0xCC, 0xCC));
+            }
+
+            if (_traceA != null && _traceB != null)
+            {
+                LoadAndDiff(_traceA, _traceB);
             }
         }
 
@@ -253,7 +292,7 @@ namespace TraceViewer.UserControls
                 sb.AppendLine($"Reconvergence: {branch.ReconvergenceSummary}");
 
             sb.AppendLine();
-            sb.AppendLine("REGISTERS:");
+            sb.AppendLine(branch.IsValueDiff ? "VALUE DIFFERENCES:" : "REGISTERS:");
             if (branch.DifferingRegsList.Count > 0)
             {
                 foreach (var reg in branch.DifferingRegsList)
@@ -261,7 +300,9 @@ namespace TraceViewer.UserControls
             }
             else
             {
-                sb.AppendLine("  No GPR differences (flags-only divergence)");
+                sb.AppendLine(branch.IsValueDiff
+                    ? "  No additional register details"
+                    : "  No GPR differences (flags-only divergence)");
             }
 
             Txt_DifferingRegsDetail.Text = sb.ToString().TrimEnd();
@@ -408,7 +449,8 @@ namespace TraceViewer.UserControls
 
             Txt_DifferingRegsDetail.Text = "Computing differential backward slice...";
 
-            var sliceRes = DifferentialSlicer.Run(_traceA, _selectedBranch.RowIdA, _traceB, _selectedBranch.RowIdB);
+            string? targetReg = string.IsNullOrEmpty(_selectedBranch.PrimaryDiffReg) ? null : _selectedBranch.PrimaryDiffReg;
+            var sliceRes = DifferentialSlicer.Run(_traceA, _selectedBranch.RowIdA, _traceB, _selectedBranch.RowIdB, targetReg);
 
             if (sliceRes.Success)
             {
