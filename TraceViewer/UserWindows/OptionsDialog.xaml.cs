@@ -1,25 +1,14 @@
-﻿using System;
-using System.Collections.Generic;
-using System.Linq;
-using System.Text;
-using System.Threading.Tasks;
+﻿using System.Collections.Generic;
 using System.Windows;
 using System.Windows.Controls;
-using System.Windows.Data;
-using System.Windows.Documents;
 using System.Windows.Input;
-using System.Windows.Media;
-using System.Windows.Media.Imaging;
-using System.Windows.Shapes;
 
 namespace TraceViewer.UserWindows
 {
-
     public partial class OptionsDialog : Window
     {
-
-        private List<(string, Option)> options;
-        List<CheckBox> checkBoxes = new List<CheckBox>();
+        private readonly List<(string, Option)> options;
+        private readonly List<CheckBox> checkBoxes = [];
 
         public OptionsDialog(string Title, List<(string, Option)> options, double? width = null, double? height = null)
         {
@@ -30,41 +19,57 @@ namespace TraceViewer.UserWindows
 
             this.options = options;
 
-            if(width != null)
+            if (width != null)
                 this.Width = (double)width;
             if (height != null)
                 this.Height = (double)height;
 
-            foreach (var option_child in OptionsGrid.Children)
-            {
-                if (option_child is CheckBox checkBox)
-                {
-                    checkBox.Visibility = Visibility.Collapsed;
-                    checkBoxes.Add(checkBox);
-                }
-            }
-            if(options.Count > 8)
-                throw new Exception("Too many options for OptionsDialog");
+            OptionsGrid.Columns = options.Count <= 2 ? 1 : 2;
+            OptionsGrid.Children.Clear();
+
             for (int i = 0; i < options.Count; i++)
             {
-                checkBoxes[i].Visibility = Visibility.Visible;
-                checkBoxes[i].Content = options[i].Item1;
-                checkBoxes[i].IsChecked = options[i].Item2;
+                var cb = new CheckBox
+                {
+                    Content = options[i].Item1,
+                    IsChecked = options[i].Item2,
+                    HorizontalAlignment = HorizontalAlignment.Left,
+                    Margin = new Thickness(12, 7, 12, 7)
+                };
+                checkBoxes.Add(cb);
+                OptionsGrid.Children.Add(cb);
             }
         }
 
+        private void CommitAndClose()
+        {
+            for (int i = 0; i < options.Count; i++)
+            {
+                options[i].Item2.option = checkBoxes[i].IsChecked == true;
+            }
+            this.Close();
+        }
 
         private void Ok_MouseDown(object sender, MouseButtonEventArgs e)
         {
             if (e.LeftButton == MouseButtonState.Pressed)
             {
-                for (int i = 0; i < options.Count; i++)
-                {
-                    options[i].Item2.option = checkBoxes[i].IsChecked == true;
-                }
-                this.Close();
+                CommitAndClose();
             }
         }
 
+        private void Window_PreviewKeyDown(object sender, KeyEventArgs e)
+        {
+            if (e.Key == Key.Enter)
+            {
+                e.Handled = true;
+                CommitAndClose();
+            }
+            else if (e.Key == Key.Escape)
+            {
+                e.Handled = true;
+                this.Close();
+            }
+        }
     }
 }

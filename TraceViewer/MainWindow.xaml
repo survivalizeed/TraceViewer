@@ -1,9 +1,10 @@
-﻿<Window x:Class="TraceViewer.MainWindow"
+<Window x:Class="TraceViewer.MainWindow"
         xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
         xmlns:d="http://schemas.microsoft.com/expression/blend/2008"
         xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"
         xmlns:local="clr-namespace:TraceViewer"
+        xmlns:uc="clr-namespace:TraceViewer.UserControls"
         mc:Ignorable="d"
         Title="survivalizeed's Trace Viewer"
         Width="{x:Static SystemParameters.PrimaryScreenWidth}"
@@ -19,7 +20,6 @@
                    MouseDown="MnemonicReader_MouseDown"/>
         </ScrollViewer>
 
-
         <Grid Name="DropZone" Visibility="Hidden" Background="{StaticResource DimmedBackgroundBrush}">
             <DockPanel LastChildFill="True">
                 <Label Style="{StaticResource InstructionsViewTitles}" Padding="2,5,2,10" FontSize="50" Content="DROP HERE" BorderThickness="0" Grid.Row="0">
@@ -32,8 +32,13 @@
 
         <Canvas x:Name="DimmingOverlay" Background="Black" Opacity="0.3" Visibility="Collapsed" Panel.ZIndex="1000"/>
 
-        <Grid Name="MainView" Visibility="Visible">
-            <Grid Name="MenuView">
+        <Grid Name="MainView" Visibility="Visible" AllowDrop="True">
+            <Grid.RowDefinitions>
+                <RowDefinition Height="Auto"/>
+                <RowDefinition Height="*"/>
+            </Grid.RowDefinitions>
+
+            <Grid Name="MenuView" Grid.Row="0">
                 <StackPanel>
                     <DockPanel LastChildFill="False">
                         <Menu ClipToBounds="False">
@@ -42,13 +47,18 @@
                                 <MenuItem x:Name="OpenProject_" Header="Open Project" Click="OpenProject_Click"/>
                                 <MenuItem x:Name="SaveProject" Header="Save Project" Click="SaveProject_Click"/>
                                 <MenuItem x:Name="SaveProjectAs" Header="Save Project As" Click="SaveProjectAs_Click"/>
+                                <MenuItem x:Name="ExportTrace" Header="Export Trace (.trace64)..." Click="X64DbgExportTrace_Click"/>
                                 <MenuItem x:Name="RenewTrace" Header="Renew Trace" Click="RenewTrace_Click"/>
+                                <MenuItem x:Name="CloseCurrentTrace" Header="Close Current Trace" Click="CloseCurrentTrace_Click"/>
                                 <MenuItem x:Name="CloseProject" Header="Quit Project/Trace" Click="CloseProject_Click"/>
                             </MenuItem>
                             <MenuItem Header="ANALYZER">
                                 <MenuItem x:Name="StartAnalysis" Header="Start Analysis" Click="StartAnalysis_Click"/>
                                 <MenuItem x:Name="AnalyzerSettings" Header="Settings" Click="AnalyzerSettings_Click"/>
+                                <MenuItem x:Name="Diff" Header="Diff" Click="Diff_Click"/>
                                 <MenuItem x:Name="RemoveAnalysis" Header="Remove Analysis" Click="RemoveAnalysis_Click"/>
+                                <Separator/>
+                                <MenuItem x:Name="ClearSlice" Header="Clear Slice / Taint Filter" Click="ClearSlice_Click"/>
                             </MenuItem>
                             <MenuItem Header="MEMORY">
                                 <MenuItem x:Name="StackAlignmentBase" Header="Stack Alignment Base Address" Click="StackAlignmentBase_Click"/>
@@ -57,11 +67,83 @@
                                 <MenuItem x:Name="HeapAlignment" Header="Heap Alignment" Click="HeapAlignment_Click"/>
                             </MenuItem>
                             <MenuItem Header="EDITOR">
+                                <MenuItem x:Name="SearchFind" Header="Find" Click="SearchFind_Click"/>
                                 <MenuItem x:Name="EditorSettings" Header="Settings" Click="EditorSettings_Click"/>
                             </MenuItem>
                         </Menu>
+                        <Border DockPanel.Dock="Right"
+                                Margin="12,3,10,3"
+                                Padding="8,2"
+                                Background="#141414"
+                                BorderBrush="#383838"
+                                BorderThickness="0.5"
+                                VerticalAlignment="Center">
+                            <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                <Ellipse x:Name="X64DbgStatusDot" Width="8" Height="8" Fill="#787878" Margin="0,0,7,0" VerticalAlignment="Center"/>
+                                <TextBlock x:Name="X64DbgStatusText"
+                                           Text="x64dbg: waiting"
+                                           Foreground="#D8D8D8"
+                                           FontFamily="Consolas"
+                                           FontSize="12"
+                                           VerticalAlignment="Center"/>
+                            </StackPanel>
+                        </Border>
                     </DockPanel>
-                    <DockPanel Margin="0,30,0,0"  LastChildFill="False">
+
+                    <!-- ImHex-style Trace Tabs Bar -->
+                    <Border x:Name="TraceTabBarBorder" Background="#101010" BorderBrush="#2A2A2A" BorderThickness="0,1,0,1" Padding="4,4,4,0">
+                        <ScrollViewer HorizontalScrollBarVisibility="Auto" VerticalScrollBarVisibility="Disabled">
+                            <StackPanel Orientation="Horizontal">
+                                <ItemsControl x:Name="TraceTabsControl">
+                                    <ItemsControl.ItemsPanel>
+                                        <ItemsPanelTemplate>
+                                            <StackPanel Orientation="Horizontal"/>
+                                        </ItemsPanelTemplate>
+                                    </ItemsControl.ItemsPanel>
+                                    <ItemsControl.ItemTemplate>
+                                        <DataTemplate>
+                                            <Border Style="{StaticResource TraceTabBorderStyle}"
+                                                    ToolTip="{Binding TooltipText}"
+                                                    MouseDown="TraceTab_MouseDown">
+                                                <Border.ContextMenu>
+                                                    <ContextMenu Style="{StaticResource DisasmContextMenu}">
+                                                        <MenuItem Header="Rename Tab..." Click="TraceTabRename_Click"/>
+                                                        <MenuItem Header="Export Tab as .trace64..." Click="X64DbgExportTrace_Click"/>
+                                                        <MenuItem Header="Close Tab" Click="TraceTabCloseMenu_Click"/>
+                                                        <MenuItem Header="Close Other Tabs" Click="TraceTabCloseOthers_Click"/>
+                                                    </ContextMenu>
+                                                </Border.ContextMenu>
+                                                <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                                    <TextBlock Text="{Binding DisplayName}"
+                                                               Foreground="{StaticResource PrimaryForegroundBrush}"
+                                                               FontFamily="Consolas"
+                                                               FontSize="12"
+                                                               FontWeight="Bold"
+                                                               VerticalAlignment="Center"
+                                                               MaxWidth="220"
+                                                               TextTrimming="CharacterEllipsis"
+                                                               Margin="0,0,6,0"/>
+                                                    <Button Content="×"
+                                                            Style="{StaticResource TraceTabCloseButtonStyle}"
+                                                            Focusable="False"
+                                                            ToolTip="Close Trace Tab (Ctrl+W)"
+                                                            Click="TraceTabCloseButton_Click"/>
+                                                </StackPanel>
+                                            </Border>
+                                        </DataTemplate>
+                                    </ItemsControl.ItemTemplate>
+                                </ItemsControl>
+                                <Button x:Name="AddTraceTabButton"
+                                        Content="+"
+                                        Style="{StaticResource TraceTabAddButtonStyle}"
+                                        Focusable="False"
+                                        ToolTip="Open Trace in New Tab"
+                                        Click="AddTraceTabButton_Click"/>
+                            </StackPanel>
+                        </ScrollViewer>
+                    </Border>
+
+                    <DockPanel Margin="0,6,0,0" LastChildFill="False">
                         <Border x:Name="DisasmViewButtonBorder" Style="{StaticResource ViewTitlesBorder}">
                             <Label x:Name="DisasmViewButton" Content="DISASM" Foreground="{StaticResource PrimaryForegroundBrush}" Style="{StaticResource ViewTitles}" MouseDown="DisasmViewButton_MouseDown"/>
                         </Border>
@@ -77,39 +159,54 @@
                         <Border x:Name="GraphViewButtonBorder" Style="{StaticResource ViewTitlesBorder}">
                             <Label x:Name="GraphViewButton" Content="EXECUTION GRAPH" Foreground="{StaticResource PrimaryForegroundBrush}" Style="{StaticResource ViewTitles}" MouseDown="GraphViewButton_MouseDown"/>
                         </Border>
+                        <Border x:Name="DumpulatorViewButtonBorder" Style="{StaticResource ViewTitlesBorder}">
+                            <Label x:Name="DumpulatorViewButton" Content="DUMPULATOR" Foreground="{StaticResource PrimaryForegroundBrush}" Style="{StaticResource ViewTitles}" MouseDown="DumpulatorViewButton_MouseDown"/>
+                        </Border>
+                        <Border x:Name="DiffViewButtonBorder" Style="{StaticResource ViewTitlesBorder}">
+                            <Label x:Name="DiffViewButton" Content="DIFF" Foreground="{StaticResource PrimaryForegroundBrush}" Style="{StaticResource ViewTitles}" MouseDown="DiffViewButton_MouseDown"/>
+                        </Border>
+                        <Border x:Name="DevirtualizerViewButtonBorder" Style="{StaticResource ViewTitlesBorder}">
+                            <Label x:Name="DevirtualizerViewButton" Content="DEVIRTUALIZER" Foreground="{StaticResource PrimaryForegroundBrush}" Style="{StaticResource ViewTitles}" MouseDown="DevirtualizerViewButton_MouseDown"/>
+                        </Border>
                     </DockPanel>
                     <Line Margin="0,0,0,0" X1="0" Y1="0" X2="10000" Y2="0" Stroke="{StaticResource PrimaryForegroundBrush}" StrokeThickness="5"/>
                 </StackPanel>
             </Grid>
 
-            <Grid Name="DisassemblerView">
-                <DockPanel Margin="0,104,0,15" LastChildFill="False" Background="Transparent">
+            <Grid Name="DisassemblerView" Grid.Row="1" Margin="0,4,0,6">
+                <Grid.RowDefinitions>
+                    <RowDefinition Height="41"/>
+                    <RowDefinition Height="*"/>
+                    <RowDefinition Height="Auto"/>
+                </Grid.RowDefinitions>
+
+                <DockPanel Grid.Row="0" LastChildFill="False" Background="Transparent">
                     <DockPanel LastChildFill="False" Height="41" VerticalAlignment="Top" DockPanel.Dock="Left">
                         <Grid x:Name="TitlesGrid" DockPanel.Dock="Left">
                             <Grid.ColumnDefinitions>
-                                <ColumnDefinition Width="40"  MinWidth="3" MaxWidth="80" Name="Cd0"/>
-                                <ColumnDefinition Width="100" MinWidth="3" MaxWidth="130" Name="Cd1"/>
-                                <ColumnDefinition Width="300" MinWidth="3" MaxWidth="450" Name="Cd2"/>
-                                <ColumnDefinition Width="300" MinWidth="3" MaxWidth="600" Name="Cd3"/>
-                                <ColumnDefinition Width="300" MinWidth="3" MaxWidth="500" Name="Cd4"/>
+                                <ColumnDefinition Width="45"  MinWidth="30" MaxWidth="100" Name="Cd0"/>
+                                <ColumnDefinition Width="110" MinWidth="60" MaxWidth="200" Name="Cd1"/>
+                                <ColumnDefinition Width="300" MinWidth="100" MaxWidth="600" Name="Cd2"/>
+                                <ColumnDefinition Width="300" MinWidth="100" MaxWidth="700" Name="Cd3"/>
+                                <ColumnDefinition Width="300" MinWidth="100" MaxWidth="700" Name="Cd4"/>
                                 <ColumnDefinition Width="*" Name="Cd5"/>
                             </Grid.ColumnDefinitions>
 
                             <Label x:Name="Id" Style="{StaticResource InstructionsViewTitles}" Content="#" Grid.Column="0" SizeChanged="TitleLabel_SizeChanged" />
-                            <GridSplitter Grid.Column="0" Width="5" HorizontalAlignment="Right" VerticalAlignment="Stretch" Background="Transparent" />
+                            <GridSplitter Grid.Column="0" Width="5" HorizontalAlignment="Right" VerticalAlignment="Stretch" Background="Transparent" DragDelta="ColumnSplitter_DragDelta" />
 
                             <Label x:Name="Address" Style="{StaticResource InstructionsViewTitles}" Content="ADDRESS" Grid.Column="1" SizeChanged="TitleLabel_SizeChanged"/>
-                            <GridSplitter Grid.Column="1" Width="5" HorizontalAlignment="Right" VerticalAlignment="Stretch" Background="Transparent" />
+                            <GridSplitter Grid.Column="1" Width="5" HorizontalAlignment="Right" VerticalAlignment="Stretch" Background="Transparent" DragDelta="ColumnSplitter_DragDelta" />
 
                             <Label x:Name="Disasm" Style="{StaticResource InstructionsViewTitles}" Content="DISASM" Grid.Column="2" SizeChanged="TitleLabel_SizeChanged" />
-                            <GridSplitter Grid.Column="2" Width="5" HorizontalAlignment="Right" VerticalAlignment="Stretch" Background="Transparent" />
+                            <GridSplitter Grid.Column="2" Width="5" HorizontalAlignment="Right" VerticalAlignment="Stretch" Background="Transparent" DragDelta="ColumnSplitter_DragDelta" />
 
                             <Label x:Name="Changes" Style="{StaticResource InstructionsViewTitles}" Content="CHANGES" Grid.Column="3" SizeChanged="TitleLabel_SizeChanged"/>
-                            <GridSplitter Grid.Column="3" Width="5" HorizontalAlignment="Right" VerticalAlignment="Stretch" Background="Transparent" />
+                            <GridSplitter Grid.Column="3" Width="5" HorizontalAlignment="Right" VerticalAlignment="Stretch" Background="Transparent" DragDelta="ColumnSplitter_DragDelta" />
 
                             <Label x:Name="Comments" Style="{StaticResource InstructionsViewTitlesSelectable}" Content="COMMENTS" Grid.Column="4" SizeChanged="TitleLabel_SizeChanged"
                                    MouseDown="Comments_MouseDown"/>
-                            <GridSplitter Grid.Column="4" Width="5" HorizontalAlignment="Right" VerticalAlignment="Stretch" Background="Transparent" />
+                            <GridSplitter Grid.Column="4" Width="5" HorizontalAlignment="Right" VerticalAlignment="Stretch" Background="Transparent" DragDelta="ColumnSplitter_DragDelta" />
 
                         </Grid>
                     </DockPanel>
@@ -117,14 +214,18 @@
                         <Label x:Name="Fpu" Style="{StaticResource InstructionsViewTitlesSelectable}" Content="    FPU    " MouseDown="Fpu_MouseDown"/>
                     </DockPanel>
                 </DockPanel>
-                <DockPanel Margin="0,150,0,19" LastChildFill="True">
+
+                <DockPanel Grid.Row="1" Margin="0,5,0,4" LastChildFill="True">
                     <Grid x:Name="InstructionsViewGrid" DockPanel.Dock="Left">
-                        <ItemsControl x:Name="InstructionsView" VirtualizingStackPanel.IsVirtualizing="True"
-                                      VirtualizingStackPanel.VirtualizationMode="Recycling"
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="Auto"/>
+                            <ColumnDefinition Width="Auto"/>
+                        </Grid.ColumnDefinitions>
+                        <ItemsControl x:Name="InstructionsView" Grid.Column="0"
                                       ScrollViewer.CanContentScroll="False">
                             <ItemsControl.ItemsPanel>
                                 <ItemsPanelTemplate>
-                                    <VirtualizingStackPanel />
+                                    <StackPanel Orientation="Vertical"/>
                                 </ItemsPanelTemplate>
                             </ItemsControl.ItemsPanel>
                             <ItemsControl.Template>
@@ -137,12 +238,15 @@
                                 </ControlTemplate>
                             </ItemsControl.Template>
                         </ItemsControl>
+                        <ScrollBar x:Name="TraceScrollBar" Grid.Column="1" Orientation="Vertical" Margin="4,0,0,0"
+                                   Minimum="0" Maximum="0" Value="0" SmallChange="1" LargeChange="10"
+                                   Scroll="TraceScrollBar_Scroll"/>
                     </Grid>
                     <Grid Margin="20,0,0,0">
                         <Grid.RowDefinitions>
                             <RowDefinition Height="400"/>
                             <RowDefinition Height="35"/>
-                            <RowDefinition Height="325"/>
+                            <RowDefinition Height="*"/>
                         </Grid.RowDefinitions>
                         <Border BorderThickness="0.5" BorderBrush="{StaticResource ViewBorderBrush}">
                             <Grid x:Name="RegistersViewGrid" Grid.Row="0" Margin="7,4,0,0">
@@ -186,84 +290,132 @@
                                     BorderThickness="0"
                                     Background="Transparent"
                                     VerticalScrollBarVisibility="Auto"
-                                    FontFamily="Lucida Console"
-                                    FontSize="13"
+                                    FontFamily="Lucida Console" FontSize="13"
                                     VerticalAlignment="Top"/>
                             </Border>
                         </Grid>
                     </Grid>
                 </DockPanel>
 
-                <Label Name="Stats" Style="{StaticResource ViewTitles}" BorderBrush="{StaticResource ViewBorderBrighterBrush}" BorderThickness="0.5" Content="" FontSize="15" HorizontalAlignment="Left" Padding="50,0,50,0"
-                        VerticalAlignment="Bottom" Background="Transparent" />
-                
+                <Label Name="Stats" Grid.Row="2" Style="{StaticResource ViewTitles}" BorderBrush="{StaticResource ViewBorderBrighterBrush}" BorderThickness="0.5" Content="" FontSize="15" HorizontalAlignment="Left" Padding="50,0,50,0"
+                       Background="Transparent" />
             </Grid>
 
-            <Grid Name="NotesView">
-                <Border Margin="0,104,0,20" BorderThickness="0.5" BorderBrush="{StaticResource ViewBorderBrighterBrush}">
+            <Grid Name="NotesView" Grid.Row="1" Margin="0,4,0,20">
+                <Border BorderThickness="0.5" BorderBrush="{StaticResource ViewBorderBrighterBrush}">
                     <TextBox Name="NotesContent" Text="" Foreground="{StaticResource PrimaryForegroundBrush}" AcceptsReturn="True" TextWrapping="Wrap"
                              Background="{StaticResource DimmedBackgroundBrush}" FontSize="15" FontFamily="Consolas" Padding="3" AcceptsTab="True" 
                              BorderThickness="0"/>
                 </Border>
             </Grid>
 
-            <Grid Name="BlocksView" IsVisibleChanged="BlocksView_IsVisibleChanged">
-                <Border Margin="0,104,0,20" BorderThickness="0.5" BorderBrush="{StaticResource ViewBorderBrighterBrush}">
-                    <ItemsControl x:Name="BlocksViewItemControl" VirtualizingStackPanel.IsVirtualizing="True" ScrollViewer.CanContentScroll="True"
-                        ScrollViewer.VerticalScrollBarVisibility="Auto">
-                        <ItemsControl.ItemsPanel>
-                            <ItemsPanelTemplate>
-                                <VirtualizingStackPanel />
-                            </ItemsPanelTemplate>
-                        </ItemsControl.ItemsPanel>
-                        <ItemsControl.Template>
-                            <ControlTemplate TargetType="ItemsControl">
-                                <ScrollViewer CanContentScroll="True">
-                                    <ItemsPresenter />
-                                </ScrollViewer>
-                            </ControlTemplate>
-                        </ItemsControl.Template>
-                    </ItemsControl>
+            <Grid Name="BlocksView" Grid.Row="1" Margin="0,4,0,20" IsVisibleChanged="BlocksView_IsVisibleChanged">
+                <Border BorderThickness="0.5" BorderBrush="{StaticResource ViewBorderBrighterBrush}">
+                    <ListBox x:Name="BlocksViewItemControl" Style="{StaticResource VirtualizedListBoxStyle}">
+                        <ListBox.ItemTemplate>
+                            <DataTemplate>
+                                <DockPanel LastChildFill="True">
+                                    <Border Style="{StaticResource DisasmTextBlockBorder}" Width="100" DockPanel.Dock="Left" MouseDown="BlockItem_MouseDown">
+                                        <TextBlock Text="{Binding IdText}" Width="100" Style="{StaticResource DisasmTextBlock}" FontSize="15" HorizontalAlignment="Left"/>
+                                    </Border>
+                                    <Border Style="{StaticResource DisasmTextBlockBorder}" Width="200" DockPanel.Dock="Left" MouseDown="BlockItem_MouseDown">
+                                        <TextBlock Text="{Binding AddressHex}" Width="200" Style="{StaticResource DisasmTextBlock}" HorizontalAlignment="Left" FontSize="15"/>
+                                    </Border>
+                                    <TextBox Text="{Binding BlockName, UpdateSourceTrigger=PropertyChanged}"
+                                             Style="{StaticResource CommentsTextBox}"
+                                             HorizontalAlignment="Stretch"
+                                             FontSize="15"
+                                             CaretBrush="{StaticResource PrimaryForegroundBrush}"
+                                             PreviewKeyDown="BlockNameTextBox_PreviewKeyDown"
+                                             MouseDoubleClick="BlockNameTextBox_MouseDoubleClick"/>
+                                </DockPanel>
+                            </DataTemplate>
+                        </ListBox.ItemTemplate>
+                    </ListBox>
                 </Border>
             </Grid>
 
-
-            <Grid Name="BookmarksView">
-                <Border Margin="0,104,0,20" BorderThickness="0.5" BorderBrush="{StaticResource ViewBorderBrighterBrush}">
-                    <ItemsControl x:Name="BookmarksViewItemControl" VirtualizingStackPanel.IsVirtualizing="True" ScrollViewer.CanContentScroll="True"
-                        ScrollViewer.VerticalScrollBarVisibility="Auto">
-                        <ItemsControl.ItemsPanel>
-                            <ItemsPanelTemplate>
-                                <VirtualizingStackPanel />
-                            </ItemsPanelTemplate>
-                        </ItemsControl.ItemsPanel>
-                        <ItemsControl.Template>
-                            <ControlTemplate TargetType="ItemsControl">
-                                <ScrollViewer CanContentScroll="True">
-                                    <ItemsPresenter />
-                                </ScrollViewer>
-                            </ControlTemplate>
-                        </ItemsControl.Template>
-                    </ItemsControl>
+            <Grid Name="BookmarksView" Grid.Row="1" Margin="0,4,0,20">
+                <Border BorderThickness="0.5" BorderBrush="{StaticResource ViewBorderBrighterBrush}">
+                    <ListBox x:Name="BookmarksViewItemControl" Style="{StaticResource VirtualizedListBoxStyle}">
+                        <ListBox.ItemTemplate>
+                            <DataTemplate>
+                                <Grid>
+                                    <Grid.ContextMenu>
+                                        <ContextMenu Style="{StaticResource DisasmContextMenu}">
+                                            <MenuItem Header="Jump to Disassembly" Click="BookmarkJumpToDisasm_Click"/>
+                                            <MenuItem Header="Remove Bookmark" Click="BookmarkRemove_Click"/>
+                                        </ContextMenu>
+                                    </Grid.ContextMenu>
+                                    <DockPanel LastChildFill="True">
+                                        <Border Style="{StaticResource DisasmTextBlockBorder}" Width="100" DockPanel.Dock="Left" MouseDown="BookmarkItem_MouseDown">
+                                            <TextBlock Text="{Binding IdText}" Width="100" Style="{StaticResource DisasmTextBlock}" FontSize="15" HorizontalAlignment="Left"/>
+                                        </Border>
+                                        <Border Style="{StaticResource DisasmTextBlockBorder}" Width="200" DockPanel.Dock="Left" MouseDown="BookmarkItem_MouseDown">
+                                            <TextBlock Text="{Binding AddressHex}" Width="200" Style="{StaticResource DisasmTextBlock}" HorizontalAlignment="Left" FontSize="15"/>
+                                        </Border>
+                                        <Border Style="{StaticResource DisasmTextBlockBorder}" Width="400" DockPanel.Dock="Left" MouseDown="BookmarkItem_MouseDown">
+                                            <TextBlock uc:DisasmInlineHelper.DisasmText="{Binding Disasm}" Width="400" Style="{StaticResource DisasmTextBlock}" HorizontalAlignment="Left" FontSize="15"/>
+                                        </Border>
+                                        <TextBox Text="{Binding Comment, UpdateSourceTrigger=PropertyChanged}"
+                                                 Style="{StaticResource CommentsTextBox}"
+                                                 HorizontalAlignment="Stretch"
+                                                 FontSize="15"
+                                                 CaretBrush="{StaticResource PrimaryForegroundBrush}"
+                                                 PreviewKeyDown="BookmarkComment_PreviewKeyDown"/>
+                                    </DockPanel>
+                                </Grid>
+                            </DataTemplate>
+                        </ListBox.ItemTemplate>
+                    </ListBox>
                 </Border>
             </Grid>
 
-            <Grid Name="GraphView" Margin="0,104,0,20" Background="{StaticResource LightDimmedBackgroundBrush}">
+            <Grid Name="GraphView" Grid.Row="1" Margin="0,4,0,20" Background="{StaticResource LightDimmedBackgroundBrush}">
                 <Grid.RowDefinitions>
                     <RowDefinition Height="Auto"/>
                     <RowDefinition Height="*"/>
                 </Grid.RowDefinitions>
 
-                <DockPanel Grid.Row="0" LastChildFill="True" Height="Auto" HorizontalAlignment="Center">
-                    <Label x:Name="StepLeftTimeline" HorizontalAlignment="Left" Style="{StaticResource InstructionsViewTitlesSelectable}" Content=" &lt; " MouseDown="StepLeftTimeline_MouseDown"/>
-                    <Slider x:Name="Timeline" Width="1350" Margin="10,0,10,0"/>
-                    <Label x:Name="StepRightTimeline"  HorizontalAlignment="Left" Style="{StaticResource InstructionsViewTitlesSelectable}" Content=" &gt; " MouseDown="StepRightTimeline_MouseDown"/>
+                <DockPanel Grid.Row="0" LastChildFill="True" Height="Auto" Margin="10,0,10,0">
+                    <Label x:Name="StepLeftTimeline" DockPanel.Dock="Left" Style="{StaticResource InstructionsViewTitlesSelectable}" Content=" &lt; " MouseDown="StepLeftTimeline_MouseDown"/>
+                    <Label x:Name="StepRightTimeline" DockPanel.Dock="Right" Style="{StaticResource InstructionsViewTitlesSelectable}" Content=" &gt; " MouseDown="StepRightTimeline_MouseDown"/>
+                    <Slider x:Name="Timeline" Margin="10,0,10,0" HorizontalAlignment="Stretch" VerticalAlignment="Center"/>
                 </DockPanel>
 
                 <Border Grid.Row="1" BorderThickness="0.5" BorderBrush="{StaticResource ViewBorderBrighterBrush}" Margin="0,3,0,0">
-                    <ScrollViewer VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Auto">
-                        <Canvas x:Name="GraphViewCanvas" Height="1000" ClipToBounds="True"/>
-                    </ScrollViewer>
+                    <Grid x:Name="GraphViewContainer" ClipToBounds="True" Background="#0C0C0C"
+                          MouseDown="GraphViewContainer_MouseDown"
+                          MouseMove="GraphViewContainer_MouseMove"
+                          MouseUp="GraphViewContainer_MouseUp"
+                          MouseWheel="GraphViewContainer_MouseWheel">
+                        <Canvas x:Name="GraphViewCanvas" ClipToBounds="False">
+                            <Canvas.RenderTransform>
+                                <TransformGroup>
+                                    <ScaleTransform x:Name="GraphScaleTransform" ScaleX="1.0" ScaleY="1.0"/>
+                                    <TranslateTransform x:Name="GraphTranslateTransform" X="0" Y="0"/>
+                                </TransformGroup>
+                            </Canvas.RenderTransform>
+                        </Canvas>
+                    </Grid>
+                </Border>
+            </Grid>
+
+            <Grid Name="DumpulatorView" Grid.Row="1" Margin="0,4,0,20" Visibility="Collapsed">
+                <Border BorderThickness="0.5" BorderBrush="{StaticResource ViewBorderBrighterBrush}">
+                    <uc:DumpulatorControl x:Name="DumpulatorViewControl"/>
+                </Border>
+            </Grid>
+
+            <Grid Name="DiffView" Grid.Row="1" Margin="0,4,0,20" Visibility="Collapsed">
+                <Border BorderThickness="0.5" BorderBrush="{StaticResource ViewBorderBrighterBrush}">
+                    <uc:DiffControl x:Name="DiffViewControl"/>
+                </Border>
+            </Grid>
+
+            <Grid Name="DevirtualizerView" Grid.Row="1" Margin="0,4,0,20" Visibility="Collapsed">
+                <Border BorderThickness="0.5" BorderBrush="{StaticResource ViewBorderBrighterBrush}">
+                    <uc:DevirtualizerControl x:Name="DevirtualizerViewControl"/>
                 </Border>
             </Grid>
 

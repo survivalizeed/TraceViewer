@@ -1,0 +1,959 @@
+#include "../src/AgentShared.h"
+#include "../src/X64Decoder.h"
+#include <Windows.h>
+#include <intrin.h>
+#include <algorithm>
+#include <cstdio>
+#include <cstring>
+#include <unordered_map>
+
+using namespace tvagent;
+
+extern "C"
+{
+    uint32_t RunRelocatedInsn(AgentCpuState* cpu, void* rwxSlot);
+    void RunRelocatedInsnReturn();
+    void RunRelocatedInsnFaulted();
+    uint32_t CallNativeApiStub(AgentCpuState* cpu, void* apiTarget);
+    void AgentEntry();
+    void AgentDoneTrap();
+}
+
+namespace
+{
+    volatile LONG g_inRelocatedSlot = 0;
+
+    LONG CALLBACK AgentVectoredHandler(PEXCEPTION_POINTERS ep)
+    {
+        if (InterlockedCompareExchange(&g_inRelocatedSlot, 0, 0) != 0 && ep && ep->ExceptionRecord && ep->ContextRecord)
+        {
+            DWORD code = ep->ExceptionRecord->ExceptionCode;
+            if (code != DBG_PRINTEXCEPTION_C && code != DBG_PRINTEXCEPTION_WIDE_C)
+            {
+                InterlockedExchange(&g_inRelocatedSlot, 0);
+                ep->ContextRecord->Rip = reinterpret_cast<DWORD64>(&RunRelocatedInsnFaulted);
+                return EXCEPTION_CONTINUE_EXECUTION;
+            }
+        }
+        return EXCEPTION_CONTINUE_SEARCH;
+    }
+
+    inline uint64_t MaskBySize(uint64_t v, uint8_t sz)
+    {
+        switch (sz)
+        {
+            case 1: return v & 0xFFULL;
+            case 2: return v & 0xFFFFULL;
+            case 4: return v & 0xFFFFFFFFULL;
+            default: return v;
+        }
+    }
+
+    bool SafeReadScalar(uint64_t addr, uint8_t sz, uint64_t& out)
+    {
+        out = 0;
+        if (addr < 0x10000 || sz == 0 || sz > 8)
+            return false;
+        __try
+        {
+            std::memcpy(&out, reinterpret_cast<const void*>(addr), sz);
+            return true;
+        }
+        __except (EXCEPTION_EXECUTE_HANDLER)
+        {
+            return false;
+        }
+    }
+
+    bool SafeCopyCode15(uint64_t rip, uint8_t out[16])
+    {
+        if (rip < 0x10000) return false;
+        __try
+        {
+            std::memcpy(out, reinterpret_cast<const void*>(rip), 15);
+            return true;
+        }
+        __except (EXCEPTION_EXECUTE_HANDLER)
+        {
+            return false;
+        }
+    }
+
+    bool SafeWriteWord(uint64_t addr, uint16_t val)
+    {
+        if (addr < 0x10000) return false;
+        __try
+        {
+            *reinterpret_cast<uint16_t*>(addr) = val;
+            return true;
+        }
+        __except (EXCEPTION_EXECUTE_HANDLER)
+        {
+            return false;
+        }
+    }
+
+    bool SafeWriteQword(uint64_t addr, uint64_t val)
+    {
+        if (addr < 0x10000) return false;
+        __try
+        {
+            *reinterpret_cast<uint64_t*>(addr) = val;
+            return true;
+        }
+        __except (EXCEPTION_EXECUTE_HANDLER)
+        {
+            return false;
+        }
+    }
+
+    bool SafeCallNativeApi(AgentCpuState* cpu, uint64_t target)
+    {
+        __try
+        {
+            CallNativeApiStub(cpu, reinterpret_cast<void*>(target));
+            return true;
+        }
+        __except (EXCEPTION_EXECUTE_HANDLER)
+        {
+            return false;
+        }
+    }
+
+    inline bool ShouldSkipAddress(const AgentSharedHeader* hdr, uint64_t addr)
+    {
+        if (hdr->skipNonMainModule && hdr->mainModBase != 0)
+        {
+            if (addr < hdr->mainModBase || addr >= hdr->mainModEnd)
+                return true;
+        }
+        if (hdr->skipSystemDlls && hdr->moduleCount > 0)
+        {
+            uint32_t lo = 0;
+            uint32_t hi = hdr->moduleCount;
+            while (lo < hi)
+            {
+                uint32_t mid = lo + ((hi - lo) >> 1);
+                if (hdr->modules[mid].base <= addr)
+                    lo = mid + 1;
+                else
+                    hi = mid;
+            }
+            if (lo > 0)
+            {
+                const auto& m = hdr->modules[lo - 1];
+                if (addr >= m.base && addr < m.end && m.isSystem)
+                    return true;
+            }
+        }
+        return false;
+    }
+
+    inline bool IsUserBreakpoint(const AgentSharedHeader* hdr, uint64_t rip)
+    {
+        for (uint32_t i = 0; i < hdr->userBpCount; ++i)
+        {
+            if (hdr->userBps[i] == rip)
+                return true;
+        }
+        return false;
+    }
+
+    inline uint64_t EvalEffectiveAddr(const DecodedX64& d, const AgentCpuState& cpu, uint64_t origRip)
+    {
+        uint64_t baseOffset = 0;
+        if (d.isRipRelative)
+        {
+            baseOffset = static_cast<uint64_t>(static_cast<int64_t>(origRip + d.length) + static_cast<int64_t>(d.ripDisp32));
+        }
+        else
+        {
+            int64_t ea = d.memDisp;
+            if (d.hasBase) ea += static_cast<int64_t>(cpu.gprs[d.baseReg]);
+            if (d.hasIndex) ea += static_cast<int64_t>(cpu.gprs[d.indexReg]) * static_cast<int64_t>(d.scale);
+            baseOffset = static_cast<uint64_t>(ea);
+        }
+
+        if (d.segOverride == SegOverride::GS)
+            return __readgsqword(0x30) + baseOffset; // Win64 TEB linear base + offset
+        if (d.segOverride == SegOverride::FS)
+            return baseOffset;
+        return baseOffset;
+    }
+
+    struct CompiledSlot
+    {
+        uint64_t opSig = 0;
+        uint8_t opcodes[16]{};
+        DecodedX64 decoded{};
+        void* rwxCode = nullptr;
+        uint8_t tempRegIdx = 0xFF; // For RIP-relative ModRM rewrite
+    };
+
+    class RwxArena
+    {
+    public:
+        static constexpr size_t kArenaBytes = 16u * 1024u * 1024u;
+        uint8_t* base = nullptr;
+        size_t offset = 0;
+
+        bool Init()
+        {
+            if (base) return true;
+            base = static_cast<uint8_t*>(VirtualAlloc(nullptr, kArenaBytes, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE));
+            offset = 0;
+            return base != nullptr;
+        }
+
+        void* AllocSlot(size_t bytes)
+        {
+            size_t aligned = (bytes + 15) & ~size_t(15);
+            if (offset + aligned > kArenaBytes)
+                offset = 0;
+            void* p = base + offset;
+            offset += aligned;
+            return p;
+        }
+
+        void Destroy()
+        {
+            if (base)
+            {
+                VirtualFree(base, 0, MEM_RELEASE);
+                base = nullptr;
+                offset = 0;
+            }
+        }
+    };
+
+    void AppendReturnJump(uint8_t* dst, size_t pos)
+    {
+        // jmp qword ptr [rip + 0]; dq &RunRelocatedInsnReturn
+        dst[pos + 0] = 0xFF;
+        dst[pos + 1] = 0x25;
+        dst[pos + 2] = 0x00;
+        dst[pos + 3] = 0x00;
+        dst[pos + 4] = 0x00;
+        dst[pos + 5] = 0x00;
+        uint64_t retTarget = reinterpret_cast<uint64_t>(&RunRelocatedInsnReturn);
+        std::memcpy(dst + pos + 6, &retTarget, 8);
+    }
+
+    CompiledSlot CompileSlot(RwxArena& arena, uint64_t rip, const uint8_t code[16])
+    {
+        CompiledSlot cs{};
+        std::memcpy(&cs.opSig, code, 8);
+        std::memcpy(cs.opcodes, code, 15);
+        cs.decoded = DecodeX64Instruction(code, 15);
+        const auto& d = cs.decoded;
+
+        if (!d.valid || d.flow != FlowKind::None)
+            return cs;
+
+        uint8_t slotBuf[32]{};
+        size_t outPos = 0;
+
+        if (d.isRipRelative && d.hasModRM && d.dispOffset != 0xFF && d.dispSize == 4)
+        {
+            // Rewrite [rip + disp32] -> [tempReg] picking RSI(6), RDI(7), or RBX(3) != modrmRegField
+            static constexpr uint8_t kCands[3] = { 6, 7, 3 };
+            uint8_t chosen = 6;
+            for (uint8_t c : kCands)
+            {
+                if ((d.modrmRegField & 7) != c)
+                {
+                    chosen = c;
+                    break;
+                }
+            }
+            cs.tempRegIdx = chosen;
+
+            bool isVex3 = (d.rexOffset == 0xFF && d.modrmOffset >= 4 && code[d.modrmOffset - 4] == 0xC4);
+            uint8_t vexBOffset = isVex3 ? static_cast<uint8_t>(d.modrmOffset - 3) : 0xFF;
+
+            for (uint8_t i = 0; i < d.length; ++i)
+            {
+                if (i >= d.dispOffset && i < d.dispOffset + 4)
+                    continue; // drop 4-byte RIP disp32
+                uint8_t b = code[i];
+                if (i == d.rexOffset)
+                    b &= ~0x01u; // clear REX.B so tempReg stays 6/7/3 rather than 14/15/11
+                else if (i == vexBOffset)
+                    b |= 0x20u; // set VEX.~B = 1 (B = 0) so tempReg stays 6/7/3
+                else if (i == d.modrmOffset)
+                    b = static_cast<uint8_t>((d.modrmValue & 0x38u) | chosen); // mod=0, rm=chosen
+                slotBuf[outPos++] = b;
+            }
+        }
+        else
+        {
+            std::memcpy(slotBuf, code, d.length);
+            outPos = d.length;
+        }
+
+        AppendReturnJump(slotBuf, outPos);
+        outPos += 14;
+
+        void* rwx = arena.AllocSlot(outPos);
+        std::memcpy(rwx, slotBuf, outPos);
+        cs.rwxCode = rwx;
+        return cs;
+    }
+
+    class RingWriter
+    {
+    public:
+        RingWriter(AgentSharedHeader* hdr, uint8_t* ringBase)
+            : m_hdr(hdr)
+            , m_ring(ringBase)
+            , m_cap(static_cast<uint32_t>(hdr->ringCapacity))
+        {
+            m_writeLocal = static_cast<uint32_t>(hdr->ringWritePos);
+        }
+
+        void WriteStep(uint32_t rowId, uint64_t rip, const uint8_t* opcodes, uint8_t opLen,
+                       const RecMemItem* mems, uint8_t memCount,
+                       const AgentCpuState& cpu, AgentCpuState& prevCpu,
+                       bool& hasPrev, bool captureXmm)
+        {
+            uint32_t scalarMask = 0;
+            uint64_t changedScalars[18]{};
+            uint8_t scalarCount = 0;
+
+            for (uint8_t r = 0; r < 16; ++r)
+            {
+                if (!hasPrev || cpu.gprs[r] != prevCpu.gprs[r])
+                {
+                    scalarMask |= (1u << r);
+                    changedScalars[scalarCount++] = cpu.gprs[r];
+                    prevCpu.gprs[r] = cpu.gprs[r];
+                }
+            }
+            if (!hasPrev || rip != prevCpu.rip)
+            {
+                scalarMask |= (1u << 16);
+                changedScalars[scalarCount++] = rip;
+                prevCpu.rip = rip;
+            }
+            uint64_t cleanFlags = cpu.rflags & ~0x100ULL;
+            if (!hasPrev || cleanFlags != prevCpu.rflags)
+            {
+                scalarMask |= (1u << 17);
+                changedScalars[scalarCount++] = cleanFlags;
+                prevCpu.rflags = cleanFlags;
+            }
+
+            uint16_t xmmMask = 0;
+            uint8_t changedXmms[16][16]{};
+            uint8_t xmmCount = 0;
+            if (captureXmm)
+            {
+                for (uint8_t x = 0; x < 16; ++x)
+                {
+                    if (!hasPrev || std::memcmp(cpu.xmm[x], prevCpu.xmm[x], 16) != 0)
+                    {
+                        xmmMask |= static_cast<uint16_t>(1u << x);
+                        std::memcpy(changedXmms[xmmCount++], cpu.xmm[x], 16);
+                        std::memcpy(prevCpu.xmm[x], cpu.xmm[x], 16);
+                    }
+                }
+            }
+            hasPrev = true;
+
+            uint32_t recSize = static_cast<uint32_t>(
+                sizeof(RecStepHeader) + opLen +
+                1 + memCount * sizeof(RecMemItem) +
+                4 + 2 +
+                scalarCount * 8 +
+                xmmCount * 16);
+
+            uint8_t* dst = ReserveSpace(recSize);
+            if (!dst) return;
+
+            size_t p = 0;
+            RecStepHeader sh{};
+            sh.recType = RecTypeStep;
+            sh.rowId = rowId;
+            sh.rip = rip;
+            sh.opLen = opLen;
+            std::memcpy(dst + p, &sh, sizeof(sh));
+            p += sizeof(sh);
+
+            if (opLen > 0)
+            {
+                std::memcpy(dst + p, opcodes, opLen);
+                p += opLen;
+            }
+
+            dst[p++] = memCount;
+            if (memCount > 0)
+            {
+                std::memcpy(dst + p, mems, memCount * sizeof(RecMemItem));
+                p += memCount * sizeof(RecMemItem);
+            }
+
+            std::memcpy(dst + p, &scalarMask, 4); p += 4;
+            std::memcpy(dst + p, &xmmMask, 2); p += 2;
+            if (scalarCount > 0)
+            {
+                std::memcpy(dst + p, changedScalars, scalarCount * 8);
+                p += scalarCount * 8;
+            }
+            if (xmmCount > 0)
+            {
+                std::memcpy(dst + p, changedXmms, xmmCount * 16);
+                p += xmmCount * 16;
+            }
+
+            CommitWrite(recSize);
+        }
+
+        void WriteApiCall(uint32_t rowId, uint64_t target, const AgentCpuState& cpu, bool postEntry)
+        {
+            uint32_t recSize = sizeof(RecApiCall);
+            uint8_t* dst = ReserveSpace(recSize);
+            if (!dst) return;
+
+            uint64_t off5 = postEntry ? 0x28 : 0x20;
+            uint64_t off6 = postEntry ? 0x30 : 0x28;
+            uint64_t a5 = 0, a6 = 0;
+            SafeReadScalar(cpu.gprs[4] + off5, 8, a5);
+            SafeReadScalar(cpu.gprs[4] + off6, 8, a6);
+
+            RecApiCall rec{};
+            rec.recType = RecTypeApiCall;
+            rec.rowId = rowId;
+            rec.target = target;
+            rec.rcx = cpu.gprs[1];
+            rec.rdx = cpu.gprs[2];
+            rec.r8 = cpu.gprs[8];
+            rec.r9 = cpu.gprs[9];
+            rec.stackArg5 = a5;
+            rec.stackArg6 = a6;
+            std::memcpy(dst, &rec, recSize);
+            CommitWrite(recSize);
+        }
+
+        void WriteApiRet(uint32_t rowId, uint64_t raxRet)
+        {
+            uint32_t recSize = sizeof(RecApiRet);
+            uint8_t* dst = ReserveSpace(recSize);
+            if (!dst) return;
+
+            RecApiRet rec{};
+            rec.recType = RecTypeApiRet;
+            rec.rowId = rowId;
+            rec.raxRet = raxRet;
+            std::memcpy(dst, &rec, recSize);
+            CommitWrite(recSize);
+        }
+
+        void FlushCursor()
+        {
+            MemoryBarrier();
+            InterlockedExchange64(reinterpret_cast<volatile LONG64*>(&m_hdr->ringWritePos), static_cast<LONG64>(m_writeLocal));
+        }
+
+    private:
+        uint8_t* ReserveSpace(uint32_t recSize)
+        {
+            // Ensure contiguous chunk before wrap; insert RecWrap sentinel at tail if needed
+            if (m_writeLocal + recSize + 4 > m_cap)
+            {
+                WaitUntilFree(m_cap - m_writeLocal + 1);
+                if (m_hdr->stopRequested) return nullptr;
+                m_ring[m_writeLocal] = RecTypeWrap;
+                m_writeLocal = 0;
+                FlushCursor();
+            }
+
+            if (m_pendingFlushBytes >= 16384)
+            {
+                FlushCursor();
+                m_pendingFlushBytes = 0;
+            }
+
+            WaitUntilFree(recSize + 64);
+            if (m_hdr->stopRequested) return nullptr;
+            return m_ring + m_writeLocal;
+        }
+
+        void CommitWrite(uint32_t recSize)
+        {
+            m_writeLocal += recSize;
+            m_pendingFlushBytes += recSize;
+            if (m_pendingFlushBytes >= 32768)
+            {
+                FlushCursor();
+                m_pendingFlushBytes = 0;
+            }
+        }
+
+        void WaitUntilFree(uint32_t needed)
+        {
+            for (;;)
+            {
+                uint32_t r = static_cast<uint32_t>(InterlockedCompareExchange64(
+                    reinterpret_cast<volatile LONG64*>(&m_hdr->ringReadPos), 0, 0));
+                uint32_t freeBytes = (r > m_writeLocal) ? (r - m_writeLocal) : (m_cap - (m_writeLocal - r));
+                if (freeBytes > needed)
+                    return;
+
+                FlushCursor();
+                if (m_hdr->stopRequested)
+                    return;
+                Sleep(0);
+            }
+        }
+
+        AgentSharedHeader* m_hdr;
+        uint8_t* m_ring;
+        uint32_t m_cap;
+        uint32_t m_writeLocal = 0;
+        uint32_t m_pendingFlushBytes = 0;
+    };
+
+    void ExecuteAgentLoop(AgentSharedHeader* hdr)
+    {
+        uint8_t* ringBase = reinterpret_cast<uint8_t*>(hdr) + kHeaderSize;
+        RingWriter ring(hdr, ringBase);
+
+        RwxArena arena;
+        if (!arena.Init())
+        {
+            hdr->exitReasonCode = ExitInvalidState;
+            return;
+        }
+
+        PVOID veh = AddVectoredExceptionHandler(1, AgentVectoredHandler);
+
+        std::unordered_map<uint64_t, CompiledSlot> slotCache;
+        slotCache.reserve(16384);
+
+        AgentCpuState cpu = hdr->cpu;
+        AgentCpuState prevCpu{};
+        bool hasPrev = false;
+
+        uint32_t rowId = 0;
+        uint32_t lastRecordedRowId = 0;
+        bool hasRecordedRow = false;
+        uint64_t skippedApis = 0;
+        int32_t exitReason = ExitMaxSteps;
+
+        const bool skipAny = (hdr->skipSystemDlls != 0) || (hdr->skipNonMainModule != 0);
+        const bool capXmm = (hdr->captureXmm != 0);
+
+        for (;;)
+        {
+            if (InterlockedCompareExchange(&hdr->stopRequested, 0, 0) != 0)
+            {
+                exitReason = ExitStopRequested;
+                break;
+            }
+
+            if (hdr->maxSteps > 0 && rowId >= hdr->maxSteps)
+            {
+                exitReason = ExitMaxSteps;
+                break;
+            }
+
+            uint64_t origRip = cpu.rip;
+            if (rowId > 0 && hdr->stopAddress != 0 && origRip == hdr->stopAddress)
+            {
+                exitReason = ExitStopAddress;
+                break;
+            }
+
+            if (rowId > 0 && IsUserBreakpoint(hdr, origRip))
+            {
+                exitReason = ExitUserBreakpoint;
+                break;
+            }
+
+            // Case B Native System-DLL Skip: jumped via jmp [iat] / push+ret directly into skipped DLL
+            if (skipAny && rowId > 0 && ShouldSkipAddress(hdr, origRip))
+            {
+                uint64_t retAddr = 0;
+                if (SafeReadScalar(cpu.gprs[4], 8, retAddr) && retAddr >= 0x10000 && !ShouldSkipAddress(hdr, retAddr))
+                {
+                    if (hasRecordedRow)
+                        ring.WriteApiCall(lastRecordedRowId, origRip, cpu, true);
+
+                    cpu.gprs[4] += 8; // pop origRet so CallNativeApiStub pushes a clean return frame (RSP % 16 == 8)
+                    if (!SafeCallNativeApi(&cpu, origRip))
+                    {
+                        cpu.rip = origRip;
+                        exitReason = ExitException;
+                        break;
+                    }
+
+                    if (hasRecordedRow)
+                        ring.WriteApiRet(lastRecordedRowId, cpu.gprs[0]);
+
+                    ++skippedApis;
+                    cpu.rip = retAddr;
+                    continue;
+                }
+            }
+
+            uint8_t opBuf[16]{};
+            if (!SafeCopyCode15(origRip, opBuf))
+            {
+                exitReason = ExitException;
+                break;
+            }
+
+            uint64_t sig = 0;
+            std::memcpy(&sig, opBuf, 8);
+            auto it = slotCache.find(origRip);
+            if (it == slotCache.end() || it->second.opSig != sig)
+            {
+                if (slotCache.size() >= 131072)
+                    slotCache.clear();
+                CompiledSlot compiled = CompileSlot(arena, origRip, opBuf);
+                it = slotCache.insert_or_assign(origRip, compiled).first;
+            }
+
+            const CompiledSlot& slot = it->second;
+            const DecodedX64& d = slot.decoded;
+            if (!d.valid)
+            {
+                exitReason = ExitUnsupportedInsn;
+                break;
+            }
+
+            uint64_t nextIp = origRip + d.length;
+            uint32_t thisRow = rowId;
+            RecMemItem mems[2]{};
+            uint8_t memCount = 0;
+
+            // Handle Control-Flow, Special, and Normal instructions
+            switch (d.flow)
+            {
+                case FlowKind::SyscallOrTrap:
+                {
+                    exitReason = ExitSyscallOrTrap;
+                    goto done_loop;
+                }
+                case FlowKind::JmpRel:
+                {
+                    ring.WriteStep(thisRow, origRip, slot.opcodes, d.length, nullptr, 0, cpu, prevCpu, hasPrev, capXmm);
+                    cpu.rip = static_cast<uint64_t>(static_cast<int64_t>(nextIp) + d.imm);
+                    break;
+                }
+                case FlowKind::JccRel:
+                {
+                    ring.WriteStep(thisRow, origRip, slot.opcodes, d.length, nullptr, 0, cpu, prevCpu, hasPrev, capXmm);
+                    cpu.rip = EvalJcc(d.jccCode, cpu.rflags)
+                        ? static_cast<uint64_t>(static_cast<int64_t>(nextIp) + d.imm)
+                        : nextIp;
+                    break;
+                }
+                case FlowKind::Jrcxz:
+                {
+                    ring.WriteStep(thisRow, origRip, slot.opcodes, d.length, nullptr, 0, cpu, prevCpu, hasPrev, capXmm);
+                    cpu.rip = (cpu.gprs[1] == 0)
+                        ? static_cast<uint64_t>(static_cast<int64_t>(nextIp) + d.imm)
+                        : nextIp;
+                    break;
+                }
+                case FlowKind::Loop:
+                case FlowKind::Loope:
+                case FlowKind::Loopne:
+                {
+                    cpu.gprs[1] -= 1;
+                    ring.WriteStep(thisRow, origRip, slot.opcodes, d.length, nullptr, 0, cpu, prevCpu, hasPrev, capXmm);
+                    bool zf = (cpu.rflags & 0x40ULL) != 0;
+                    bool cond = (d.flow == FlowKind::Loop) ? true : (d.flow == FlowKind::Loope ? zf : !zf);
+                    cpu.rip = (cpu.gprs[1] != 0 && cond)
+                        ? static_cast<uint64_t>(static_cast<int64_t>(nextIp) + d.imm)
+                        : nextIp;
+                    break;
+                }
+                case FlowKind::LeaRipRel:
+                {
+                    uint64_t absTarget = static_cast<uint64_t>(static_cast<int64_t>(nextIp) + static_cast<int64_t>(d.ripDisp32));
+                    ring.WriteStep(thisRow, origRip, slot.opcodes, d.length, nullptr, 0, cpu, prevCpu, hasPrev, capXmm);
+                    cpu.gprs[d.dstReg] = (d.rexValue & 8) ? absTarget : (absTarget & 0xFFFFFFFFULL);
+                    cpu.rip = nextIp;
+                    break;
+                }
+                case FlowKind::Pushfq:
+                {
+                    uint64_t maskedFlags = MaskBySize(cpu.rflags & ~0x100ULL, d.memSize);
+                    mems[0] = { 1, d.memSize, cpu.gprs[4] - d.memSize, maskedFlags };
+                    ring.WriteStep(thisRow, origRip, slot.opcodes, d.length, mems, 1, cpu, prevCpu, hasPrev, capXmm);
+                    cpu.gprs[4] -= d.memSize;
+                    bool writeOk = (d.memSize == 2)
+                        ? SafeWriteWord(cpu.gprs[4], static_cast<uint16_t>(maskedFlags))
+                        : SafeWriteQword(cpu.gprs[4], maskedFlags);
+                    if (!writeOk) { exitReason = ExitException; goto done_loop; }
+                    cpu.rip = nextIp;
+                    break;
+                }
+                case FlowKind::Popfq:
+                {
+                    uint64_t v = 0;
+                    if (!SafeReadScalar(cpu.gprs[4], d.memSize, v)) { exitReason = ExitException; goto done_loop; }
+                    mems[0] = { 0, d.memSize, cpu.gprs[4], v };
+                    ring.WriteStep(thisRow, origRip, slot.opcodes, d.length, mems, 1, cpu, prevCpu, hasPrev, capXmm);
+                    cpu.gprs[4] += d.memSize;
+                    if (d.memSize == 2)
+                        cpu.rflags = (cpu.rflags & ~0xFFFFULL) | ((v & 0x7FD5ULL) | 0x202ULL);
+                    else
+                        cpu.rflags = (v & 0x3F7FD5ULL) | 0x202ULL;
+                    cpu.rip = nextIp;
+                    break;
+                }
+                case FlowKind::Ret:
+                case FlowKind::RetImm:
+                {
+                    uint64_t retAddr = 0;
+                    if (!SafeReadScalar(cpu.gprs[4], 8, retAddr)) { exitReason = ExitException; goto done_loop; }
+                    mems[0] = { 0, 8, cpu.gprs[4], retAddr };
+                    ring.WriteStep(thisRow, origRip, slot.opcodes, d.length, mems, 1, cpu, prevCpu, hasPrev, capXmm);
+                    cpu.gprs[4] += 8 + (d.flow == FlowKind::RetImm ? static_cast<uint64_t>(d.imm) : 0ULL);
+                    cpu.rip = retAddr;
+                    break;
+                }
+                case FlowKind::CallRel:
+                case FlowKind::CallIndirectReg:
+                case FlowKind::CallIndirectMem:
+                {
+                    uint64_t target = 0;
+                    if (d.flow == FlowKind::CallRel)
+                    {
+                        target = static_cast<uint64_t>(static_cast<int64_t>(nextIp) + d.imm);
+                    }
+                    else if (d.flow == FlowKind::CallIndirectReg)
+                    {
+                        target = cpu.gprs[d.dstReg];
+                    }
+                    else
+                    {
+                        uint64_t ea = EvalEffectiveAddr(d, cpu, origRip);
+                        if (!SafeReadScalar(ea, 8, target)) { exitReason = ExitException; goto done_loop; }
+                        mems[memCount++] = { 0, 8, ea, target };
+                    }
+                    mems[memCount++] = { 1, 8, cpu.gprs[4] - 8, nextIp };
+
+                    ring.WriteStep(thisRow, origRip, slot.opcodes, d.length, mems, memCount, cpu, prevCpu, hasPrev, capXmm);
+
+                    if (skipAny && ShouldSkipAddress(hdr, target))
+                    {
+                        ring.WriteApiCall(thisRow, target, cpu, false);
+                        if (!SafeCallNativeApi(&cpu, target))
+                        {
+                            cpu.rip = target;
+                            exitReason = ExitException;
+                            goto done_loop;
+                        }
+                        ring.WriteApiRet(thisRow, cpu.gprs[0]);
+                        ++skippedApis;
+                        cpu.rip = nextIp;
+                    }
+                    else
+                    {
+                        cpu.gprs[4] -= 8;
+                        if (!SafeWriteQword(cpu.gprs[4], nextIp)) { exitReason = ExitException; goto done_loop; }
+                        cpu.rip = target;
+                    }
+                    break;
+                }
+                case FlowKind::JmpIndirectReg:
+                case FlowKind::JmpIndirectMem:
+                {
+                    uint64_t target = 0;
+                    if (d.flow == FlowKind::JmpIndirectReg)
+                    {
+                        target = cpu.gprs[d.dstReg];
+                    }
+                    else
+                    {
+                        uint64_t ea = EvalEffectiveAddr(d, cpu, origRip);
+                        if (!SafeReadScalar(ea, 8, target)) { exitReason = ExitException; goto done_loop; }
+                        mems[0] = { 0, 8, ea, target };
+                        memCount = 1;
+                    }
+                    ring.WriteStep(thisRow, origRip, slot.opcodes, d.length, mems, memCount, cpu, prevCpu, hasPrev, capXmm);
+                    cpu.rip = target;
+                    break;
+                }
+                case FlowKind::None:
+                default:
+                {
+                    if (!slot.rwxCode)
+                    {
+                        exitReason = ExitUnsupportedInsn;
+                        goto done_loop;
+                    }
+
+                    uint64_t ea = 0;
+                    bool hasDeferredPostWrite = false;
+                    if (d.memKind != MemAccessKind::None)
+                    {
+                        if (d.memKind == MemAccessKind::Push)
+                        {
+                            ea = cpu.gprs[4] - d.memSize;
+                            uint64_t known = d.hasSrcReg
+                                ? MaskBySize(cpu.gprs[d.srcReg], d.memSize)
+                                : (d.hasImmWrite ? MaskBySize(static_cast<uint64_t>(d.memWriteImm), d.memSize) : 0);
+                            mems[0] = { 1, d.memSize, ea, known };
+                            memCount = 1;
+                            hasDeferredPostWrite = (!d.hasSrcReg && !d.hasImmWrite);
+                        }
+                        else if (d.memKind == MemAccessKind::Pop)
+                        {
+                            ea = cpu.gprs[4];
+                            uint64_t v = 0;
+                            SafeReadScalar(ea, d.memSize, v);
+                            mems[0] = { 0, d.memSize, ea, v };
+                            memCount = 1;
+                        }
+                        else
+                        {
+                            ea = EvalEffectiveAddr(d, cpu, origRip);
+                            if (d.memKind == MemAccessKind::Read)
+                            {
+                                uint64_t v = 0;
+                                SafeReadScalar(ea, d.memSize, v);
+                                mems[0] = { 0, d.memSize, ea, v };
+                                memCount = 1;
+                            }
+                            else if (d.memKind == MemAccessKind::Write)
+                            {
+                                uint64_t known = d.hasSrcReg
+                                    ? MaskBySize(cpu.gprs[d.srcReg], d.memSize)
+                                    : (d.hasImmWrite ? MaskBySize(static_cast<uint64_t>(d.memWriteImm), d.memSize) : 0);
+                                mems[0] = { 1, d.memSize, ea, known };
+                                memCount = 1;
+                                hasDeferredPostWrite = (!d.hasSrcReg && !d.hasImmWrite);
+                            }
+                            else if (d.memKind == MemAccessKind::Rmw)
+                            {
+                                uint64_t v = 0;
+                                SafeReadScalar(ea, d.memSize, v);
+                                mems[0] = { 0, d.memSize, ea, v };
+                                mems[1] = { 1, d.memSize, ea, 0 };
+                                memCount = 2;
+                                hasDeferredPostWrite = true;
+                            }
+                        }
+                    }
+
+                    // Emit pre-step record BEFORE executing, then patch post-write scalar if RMW/unknown write!
+                    uint64_t savedTempRegVal = 0;
+                    if (slot.tempRegIdx < 16)
+                    {
+                        savedTempRegVal = cpu.gprs[slot.tempRegIdx];
+                        cpu.gprs[slot.tempRegIdx] = static_cast<uint64_t>(static_cast<int64_t>(nextIp) + static_cast<int64_t>(d.ripDisp32));
+                    }
+
+                    // Capture pre-execution row state & opcodes first? Wait: TraceViewer associates row[i].Regs with BEFORE instruction i executes!
+                    // IMPORTANT: WriteStep records pre-execution CPU state (just like x64dbg trace rows)!
+                    if (slot.tempRegIdx < 16)
+                    {
+                        // Temporarily restore before recording pre-execution GPRs so tempReg isn't polluted in trace!
+                        uint64_t absTarget = cpu.gprs[slot.tempRegIdx];
+                        cpu.gprs[slot.tempRegIdx] = savedTempRegVal;
+
+                        if (!hasDeferredPostWrite)
+                            ring.WriteStep(thisRow, origRip, slot.opcodes, d.length, mems, memCount, cpu, prevCpu, hasPrev, capXmm);
+
+                        cpu.gprs[slot.tempRegIdx] = absTarget;
+                    }
+                    else if (!hasDeferredPostWrite)
+                    {
+                        ring.WriteStep(thisRow, origRip, slot.opcodes, d.length, mems, memCount, cpu, prevCpu, hasPrev, capXmm);
+                    }
+
+                    // Snapshot pre-exec registers only if post-exec write needs delayed ring emission
+                    AgentCpuState preExecCpu;
+                    if (hasDeferredPostWrite)
+                    {
+                        preExecCpu = cpu;
+                        if (slot.tempRegIdx < 16)
+                            preExecCpu.gprs[slot.tempRegIdx] = savedTempRegVal;
+                    }
+
+                    InterlockedExchange(&g_inRelocatedSlot, 1);
+                    uint32_t execOk = RunRelocatedInsn(&cpu, slot.rwxCode);
+                    InterlockedExchange(&g_inRelocatedSlot, 0);
+
+                    if (slot.tempRegIdx < 16)
+                        cpu.gprs[slot.tempRegIdx] = savedTempRegVal;
+
+                    if (!execOk)
+                    {
+                        if (hasDeferredPostWrite) cpu = preExecCpu;
+                        cpu.rip = origRip;
+                        exitReason = ExitException;
+                        goto done_loop;
+                    }
+
+                    if (hasDeferredPostWrite)
+                    {
+                        uint64_t postVal = 0;
+                        SafeReadScalar(ea, d.memSize, postVal);
+                        mems[memCount - 1].value = MaskBySize(postVal, d.memSize);
+                        ring.WriteStep(thisRow, origRip, slot.opcodes, d.length, mems, memCount, preExecCpu, prevCpu, hasPrev, capXmm);
+                    }
+
+                    cpu.rip = nextIp;
+                    break;
+                }
+            }
+
+            lastRecordedRowId = thisRow;
+            hasRecordedRow = true;
+            ++rowId;
+        }
+
+    done_loop:
+        if (veh)
+            RemoveVectoredExceptionHandler(veh);
+
+        hdr->cpu = cpu;
+        InterlockedExchange64(reinterpret_cast<volatile LONG64*>(&hdr->totalSteps), static_cast<LONG64>(rowId));
+        InterlockedExchange64(reinterpret_cast<volatile LONG64*>(&hdr->skippedApiCalls), static_cast<LONG64>(skippedApis));
+        ring.FlushCursor();
+        InterlockedExchange(&hdr->exitReasonCode, exitReason);
+        InterlockedExchange(&hdr->agentDone, 1);
+        arena.Destroy();
+    }
+}
+
+extern "C" __declspec(dllexport) void AgentMain(uint64_t hostPid)
+{
+    wchar_t shmName[64]{};
+    std::swprintf(shmName, 64, L"Local\\TraceViewerAgent_%llu", static_cast<unsigned long long>(hostPid));
+
+    HANDLE hMap = OpenFileMappingW(FILE_MAP_ALL_ACCESS, FALSE, shmName);
+    if (!hMap)
+        return;
+
+    auto* hdr = static_cast<AgentSharedHeader*>(MapViewOfFile(hMap, FILE_MAP_ALL_ACCESS, 0, 0, kSharedMemSize));
+    if (!hdr || hdr->magic != kAgentMagic)
+    {
+        if (hdr) UnmapViewOfFile(hdr);
+        CloseHandle(hMap);
+        return;
+    }
+
+    ExecuteAgentLoop(hdr);
+
+    UnmapViewOfFile(hdr);
+    CloseHandle(hMap);
+}
+
+extern "C" __declspec(dllexport) void RunAgentOnLocalState(AgentSharedHeader* hdr)
+{
+    if (!hdr || hdr->magic != kAgentMagic)
+        return;
+    ExecuteAgentLoop(hdr);
+}
+
+BOOL APIENTRY DllMain(HMODULE, DWORD, LPVOID)
+{
+    return TRUE;
+}

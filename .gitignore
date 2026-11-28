@@ -361,3 +361,30 @@ MigrationBackup/
 
 # Fody - auto-generated XML schema
 FodyWeavers.xsd
+
+# CMake / Native C++ Plugin Build Artifacts
+TraceViewerPlugin/build/
+CMakeFiles/
+CMakeCache.txt
+cmake_install.cmake
+*.tlog
+*.lastbuildstate
+*.unsuccessfulbuild
+*.dp64
+*.dp32
+*.exp
+*.lib
+
+# Local Trace & Reversing Data Files
+*.trace64
+*.trace32
+*.tvproj
+*.dmp
+*.dd64
+*.dd32
+
+# Editor & OS Files
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db

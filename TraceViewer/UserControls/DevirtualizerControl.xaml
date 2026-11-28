@@ -1,0 +1,229 @@
+<UserControl x:Class="TraceViewer.UserControls.DevirtualizerControl"
+             xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"
+             xmlns:d="http://schemas.microsoft.com/expression/blend/2008"
+             xmlns:userWindows="clr-namespace:TraceViewer.UserWindows"
+             mc:Ignorable="d"
+             d:DesignHeight="650" d:DesignWidth="1100"
+             Background="{StaticResource PrimaryBackgroundBrush}">
+
+    <UserControl.Resources>
+        <Style x:Key="ToolbarButtonStyle" TargetType="Border">
+            <Setter Property="CornerRadius" Value="2"/>
+            <Setter Property="Background" Value="#202020"/>
+            <Setter Property="BorderBrush" Value="{StaticResource ViewBorderBrighterBrush}"/>
+            <Setter Property="BorderThickness" Value="1"/>
+            <Setter Property="Cursor" Value="Hand"/>
+            <Style.Triggers>
+                <Trigger Property="IsMouseOver" Value="True">
+                    <Setter Property="Background" Value="{StaticResource ViewBackgroundHoverBrush}"/>
+                    <Setter Property="BorderBrush" Value="{StaticResource PrimaryForegroundBrush}"/>
+                </Trigger>
+            </Style.Triggers>
+        </Style>
+
+        <Style x:Key="ModeTabStyle" TargetType="Border">
+            <Setter Property="CornerRadius" Value="2"/>
+            <Setter Property="Background" Value="Transparent"/>
+            <Setter Property="BorderBrush" Value="{StaticResource ViewBorderBrighterBrush}"/>
+            <Setter Property="BorderThickness" Value="1"/>
+            <Setter Property="Cursor" Value="Hand"/>
+            <Style.Triggers>
+                <Trigger Property="IsMouseOver" Value="True">
+                    <Setter Property="Background" Value="{StaticResource ViewBackgroundHoverBrush}"/>
+                    <Setter Property="BorderBrush" Value="{StaticResource PrimaryForegroundBrush}"/>
+                </Trigger>
+            </Style.Triggers>
+        </Style>
+    </UserControl.Resources>
+
+    <Grid>
+        <Grid.RowDefinitions>
+            <RowDefinition Height="Auto"/>
+            <RowDefinition Height="*"/>
+            <RowDefinition Height="Auto"/>
+        </Grid.RowDefinitions>
+
+        <!-- 0: COMPACT MONOCHROME TOOLBAR -->
+        <Border Grid.Row="0" Background="#141414" BorderBrush="{StaticResource ViewBorderBrighterBrush}" BorderThickness="0,0,0,1" Padding="8,6">
+            <DockPanel LastChildFill="True">
+                <!-- Right: View Tabs + Copy -->
+                <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" VerticalAlignment="Center">
+                    <Border x:Name="Btn_TabAsm" Style="{StaticResource ModeTabStyle}" Margin="0,0,4,0" MouseDown="Btn_TabAsm_MouseDown">
+                        <TextBlock x:Name="Txt_TabAsm" Text="ASM" Foreground="White" FontFamily="Consolas" FontWeight="Bold" FontSize="11" Margin="10,4"/>
+                    </Border>
+                    <Border x:Name="Btn_TabPseudoC" Style="{StaticResource ModeTabStyle}" Margin="0,0,4,0" MouseDown="Btn_TabPseudoC_MouseDown">
+                        <TextBlock x:Name="Txt_TabPseudoC" Text="PSEUDO-C" Foreground="#888888" FontFamily="Consolas" FontWeight="Bold" FontSize="11" Margin="10,4"/>
+                    </Border>
+                    <Border x:Name="Btn_TabCfg" Style="{StaticResource ModeTabStyle}" Margin="0,0,8,0" MouseDown="Btn_TabCfg_MouseDown">
+                        <TextBlock x:Name="Txt_TabCfg" Text="CFG" Foreground="#888888" FontFamily="Consolas" FontWeight="Bold" FontSize="11" Margin="10,4"/>
+                    </Border>
+                    <Rectangle Width="1" Height="16" Fill="#333333" Margin="0,0,8,0" VerticalAlignment="Center"/>
+                    <Border x:Name="Btn_Copy" Style="{StaticResource ToolbarButtonStyle}" MouseDown="Btn_Copy_MouseDown" ToolTip="Copy active output to clipboard">
+                        <TextBlock Text="COPY" Foreground="#CCCCCC" FontFamily="Consolas" FontWeight="Bold" FontSize="11" Margin="10,4"/>
+                    </Border>
+                </StackPanel>
+
+                <!-- Left: Target Address + Action + Binary -->
+                <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                    <TextBlock Text="TARGET:" Foreground="{StaticResource PrimaryForegroundBrush}" FontFamily="Consolas" FontWeight="Bold" FontSize="12" VerticalAlignment="Center" Margin="0,0,8,0"/>
+                    <TextBox x:Name="Txt_TargetAddress"
+                             Width="165"
+                             Height="26"
+                             Background="#0C0C0C"
+                             Foreground="#FFFFFF"
+                             CaretBrush="#FFFFFF"
+                             BorderBrush="{StaticResource ViewBorderBrighterBrush}"
+                             BorderThickness="1"
+                             FontFamily="Consolas"
+                             FontSize="12"
+                             Padding="5,3"
+                             VerticalContentAlignment="Center"
+                             PreviewKeyDown="Txt_TargetAddress_PreviewKeyDown"
+                             ToolTip="Exact function RVA, PE VA, or ASLR trace VA (e.g. 0x1000)"/>
+                    <Border x:Name="Btn_Devirtualize" Style="{StaticResource ToolbarButtonStyle}" Margin="6,0,0,0" MouseDown="Btn_Devirtualize_MouseDown" ToolTip="Devirtualize the specified function (or press Enter)">
+                        <TextBlock Text="DEVIRTUALIZE" Foreground="White" FontFamily="Consolas" FontWeight="Bold" FontSize="11" Margin="10,4"/>
+                    </Border>
+                    <Rectangle Width="1" Height="16" Fill="#333333" Margin="10,0" VerticalAlignment="Center"/>
+                    <TextBlock x:Name="Txt_ModuleName" Text="(no binary)" Foreground="#888888" FontFamily="Consolas" FontSize="11" VerticalAlignment="Center" MaxWidth="220" TextTrimming="CharacterEllipsis" Margin="0,0,8,0"/>
+                    <Border x:Name="Btn_SelectPe" Style="{StaticResource ToolbarButtonStyle}" MouseDown="Btn_SelectPe_MouseDown" ToolTip="Select or override PE64 binary">
+                        <TextBlock Text="BINARY..." Foreground="#CCCCCC" FontFamily="Consolas" FontWeight="Bold" FontSize="11" Margin="8,4"/>
+                    </Border>
+                </StackPanel>
+            </DockPanel>
+        </Border>
+
+        <!-- 1: MAIN OUTPUT VIEW -->
+        <Grid Grid.Row="1">
+            <!-- ASM LIST VIEW -->
+            <Grid x:Name="Panel_Asm" Visibility="Visible">
+                <Grid.RowDefinitions>
+                    <RowDefinition Height="Auto"/>
+                    <RowDefinition Height="*"/>
+                </Grid.RowDefinitions>
+
+                <Grid Grid.Row="0" Background="#151515" Height="26">
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="50"/>
+                        <ColumnDefinition Width="1.5*"/>
+                        <ColumnDefinition Width="*"/>
+                    </Grid.ColumnDefinitions>
+                    <Label Grid.Column="0" Style="{StaticResource InstructionsViewTitles}" Content="#" FontSize="12" Padding="4,2"/>
+                    <Label Grid.Column="1" Style="{StaticResource InstructionsViewTitles}" Content="DISASM" FontSize="12" Padding="4,2"/>
+                    <Label Grid.Column="2" Style="{StaticResource InstructionsViewTitles}" Content="COMMENT" FontSize="12" Padding="4,2"/>
+                </Grid>
+
+                <ListBox x:Name="List_Asm" Grid.Row="1"
+                         Background="Transparent"
+                         BorderThickness="0"
+                         ScrollViewer.VerticalScrollBarVisibility="Auto"
+                         ScrollViewer.HorizontalScrollBarVisibility="Disabled"
+                         VirtualizingStackPanel.IsVirtualizing="True"
+                         VirtualizingStackPanel.VirtualizationMode="Recycling"
+                         SelectionMode="Single"
+                         MouseDoubleClick="List_Asm_MouseDoubleClick"
+                         PreviewKeyDown="List_Asm_PreviewKeyDown">
+                    <ListBox.ContextMenu>
+                        <ContextMenu Style="{StaticResource DisasmContextMenu}">
+                            <MenuItem Header="Copy Line" Click="AsmCopyLine_Click"/>
+                            <MenuItem Header="Copy All" Click="AsmCopyAll_Click"/>
+                            <MenuItem Header="Jump to Disasm" Click="AsmJumpToDisasm_Click"/>
+                        </ContextMenu>
+                    </ListBox.ContextMenu>
+                    <ListBox.ItemContainerStyle>
+                        <Style TargetType="ListBoxItem">
+                            <Setter Property="Background" Value="Transparent"/>
+                            <Setter Property="BorderThickness" Value="0,0,0,0.5"/>
+                            <Setter Property="BorderBrush" Value="{StaticResource ViewBorderBrush}"/>
+                            <Setter Property="Padding" Value="0"/>
+                            <Setter Property="Margin" Value="0"/>
+                            <Setter Property="HorizontalContentAlignment" Value="Stretch"/>
+                            <Setter Property="Template">
+                                <Setter.Value>
+                                    <ControlTemplate TargetType="ListBoxItem">
+                                        <Border x:Name="ItemBorder" Background="{TemplateBinding Background}" BorderBrush="{TemplateBinding BorderBrush}" BorderThickness="{TemplateBinding BorderThickness}">
+                                            <ContentPresenter/>
+                                        </Border>
+                                        <ControlTemplate.Triggers>
+                                            <Trigger Property="IsMouseOver" Value="True">
+                                                <Setter TargetName="ItemBorder" Property="Background" Value="{StaticResource ViewBackgroundHoverBrush}"/>
+                                            </Trigger>
+                                            <Trigger Property="IsSelected" Value="True">
+                                                <Setter TargetName="ItemBorder" Property="Background" Value="#303030"/>
+                                                <Setter TargetName="ItemBorder" Property="BorderBrush" Value="White"/>
+                                            </Trigger>
+                                        </ControlTemplate.Triggers>
+                                    </ControlTemplate>
+                                </Setter.Value>
+                            </Setter>
+                        </Style>
+                    </ListBox.ItemContainerStyle>
+                    <ListBox.ItemTemplate>
+                        <DataTemplate>
+                            <Grid Height="22">
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="50"/>
+                                    <ColumnDefinition Width="1.5*"/>
+                                    <ColumnDefinition Width="*"/>
+                                </Grid.ColumnDefinitions>
+                                <Border Grid.Column="0" Style="{StaticResource DisasmTextBlockBorder}">
+                                    <TextBlock Style="{StaticResource DisasmTextBlock}" Text="{Binding Index}" Foreground="White" FontSize="11"/>
+                                </Border>
+                                <Border Grid.Column="1" Style="{StaticResource DisasmTextBlockBorder}">
+                                    <TextBlock Style="{StaticResource DisasmTextBlock}" userWindows:DisasmHighlighter.DisasmText="{Binding Assembly}" FontSize="12" TextTrimming="CharacterEllipsis"/>
+                                </Border>
+                                <Border Grid.Column="2" Style="{StaticResource DisasmTextBlockBorder}">
+                                    <TextBlock Style="{StaticResource DisasmTextBlock}" Text="{Binding Comment}" Foreground="#888888" FontSize="11" TextTrimming="CharacterEllipsis"/>
+                                </Border>
+                            </Grid>
+                        </DataTemplate>
+                    </ListBox.ItemTemplate>
+                </ListBox>
+
+                <TextBlock x:Name="Txt_EmptyHint" Grid.Row="1"
+                           Text="Right-click a function in DISASM or enter an address above."
+                           Foreground="#666666"
+                           FontFamily="Consolas"
+                           FontSize="12"
+                           HorizontalAlignment="Center"
+                           VerticalAlignment="Center"/>
+            </Grid>
+
+            <!-- PSEUDO-C VIEW -->
+            <TextBox x:Name="Txt_PseudoC"
+                     Visibility="Collapsed"
+                     IsReadOnly="True"
+                     AcceptsReturn="True"
+                     TextWrapping="NoWrap"
+                     VerticalScrollBarVisibility="Auto"
+                     HorizontalScrollBarVisibility="Auto"
+                     Background="#0E0E0E"
+                     Foreground="{StaticResource PrimaryForegroundBrush}"
+                     BorderThickness="0"
+                     Padding="12"
+                     FontFamily="Consolas"
+                     FontSize="13"/>
+
+            <!-- CFG / EQUIVALENCE REPORT VIEW -->
+            <TextBox x:Name="Txt_CfgReport"
+                     Visibility="Collapsed"
+                     IsReadOnly="True"
+                     AcceptsReturn="True"
+                     TextWrapping="NoWrap"
+                     VerticalScrollBarVisibility="Auto"
+                     HorizontalScrollBarVisibility="Auto"
+                     Background="#0E0E0E"
+                     Foreground="{StaticResource PrimaryForegroundBrush}"
+                     BorderThickness="0"
+                     Padding="12"
+                     FontFamily="Consolas"
+                     FontSize="12"/>
+        </Grid>
+
+        <!-- 2: SINGLE STATUS LINE -->
+        <Border Grid.Row="2" Background="#141414" BorderBrush="{StaticResource ViewBorderBrighterBrush}" BorderThickness="0,1,0,0" Padding="10,4">
+            <TextBlock x:Name="Txt_Status" Text="Ready." Foreground="#AAAAAA" FontFamily="Consolas" FontSize="11.5" TextTrimming="CharacterEllipsis"/>
+        </Border>
+    </Grid>
+</UserControl>

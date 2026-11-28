@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Collections.Generic;
 using System.Collections.ObjectModel;
 using System.ComponentModel;
@@ -38,22 +38,31 @@ namespace TraceViewer
     public partial class MainWindow : Window
     {
         // MainWindow
-        private bool _toggleFpu = true;
+        public bool _toggleFpu = true;
 
         public bool _toggleMnemonic = true;
         public bool _toggleStack = true;
 
         private string _current_project_path = "";
         private string original_title = "survivalizeed's Trace Viewer";
-        public ScrollViewer InstructionsScrollViewer { get; private set; }
+        public ScrollViewer InstructionsScrollViewer { get; set; }
+        public WPF_TraceRow? CurrentHoveredRow;
+        public int CurrentHoveredTraceRowId = -1;
+        public int CurrentTopIndex = 0;
         public ObservableCollection<WPF_TraceRow> InstructionViewItems = new();
         public ObservableCollection<WPF_RegisterRow> RegisterViewItems = new();
 
         // BookmarksView
-        public ObservableCollection<WPF_Bookmark> BookmarkViewItems = new();
+        public ObservableCollection<BookmarkItem> BookmarkViewItems = new();
+
+        // Multi-trace tabs (ImHex-style)
+        public ObservableCollection<TraceDocument> OpenTraces { get; } = new();
+        public TraceDocument? ActiveTrace { get; private set; }
+        private readonly object _saveLock = new();
+        private bool _isLoadingTraceOrProject;
 
         // InstructionsView
-        public int index = TraceHandler.load_count; // Initial index for trace loading
+        public int index = TraceHandler.load_count; // Maintained for backwards compatibility
 
         // Appearance
         private const int DWMWA_USE_IMMERSIVE_DARK_MODE = 20;
@@ -61,10 +70,10 @@ namespace TraceViewer
 
         // Graph
         private List<Node> nodes = new List<Node>();
-        private Node currentlyDraggingNode = null;
+        private Node? currentlyDraggingNode = null;
         private Point dragStartPoint;
         private Point initialNodePosition;
-        private Node selectedNode = null;
+        private Node? selectedNode = null;
         private Brush defaultLineBrush = Brushes.White;
         private Brush defaultArrowFillBrush = Brushes.Coral;
         private Brush defaultArrowStrokeBrush = Brushes.Coral;
@@ -90,6 +99,15 @@ namespace TraceViewer
         public Option uselessAssignmentsAnalysis = true;
         public Option commentKnownObfuscations = true;
         public Option blockSlicing = true;
+        public Option constantFolding = true;
+        public Option runtimeNoOpDetection = true;
+        public Option deadMemoryStoreDetection = true;
+        public Option indirectControlFlowResolution = true;
+        public Option mbaSimplification = true;
+        public Option moveChainAndSpillFolding = true;
+        public Option loopCollapsing = false;
+        public Option stringAndCryptoDetection = true;
+        public Option antiDebugAndExternalCalls = true;
 
         // EditorSettings
         public Option addressBasedCommenting = false;
