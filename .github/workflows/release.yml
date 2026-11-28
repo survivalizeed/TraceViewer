@@ -72,12 +72,17 @@ jobs:
           $ErrorActionPreference = 'Stop'
           $headers = @{ 'User-Agent' = 'TraceViewer-Release-Workflow' }
           $release = Invoke-RestMethod -Uri 'https://api.github.com/repos/x64dbg/x64dbg/releases/latest' -Headers $headers
-          $asset = $release.assets | Where-Object { $_.name -like 'snapshot_*.zip' } | Select-Object -First 1
-          if (-not $asset) { throw 'Could not locate x64dbg snapshot ZIP in latest release.' }
+          $asset = $release.assets | Where-Object { $_.name -eq 'x64dbg-pluginsdk.zip' } | Select-Object -First 1
+          if (-not $asset) {
+            $asset = $release.assets | Where-Object { $_.name -like 'snapshot_*.zip' } | Select-Object -First 1
+          }
+          if (-not $asset) { throw 'Could not locate x64dbg SDK ZIP in latest release.' }
           Write-Host "Downloading $($asset.name)..."
-          Invoke-WebRequest -Uri $asset.browser_download_url -OutFile 'x64dbg_snapshot.zip'
-          Expand-Archive -Path 'x64dbg_snapshot.zip' -DestinationPath 'x64dbg_sdk_root' -Force
-          $sdkDir = (Resolve-Path 'x64dbg_sdk_root/release/pluginsdk').Path
+          Invoke-WebRequest -Uri $asset.browser_download_url -OutFile 'x64dbg_sdk.zip'
+          Expand-Archive -Path 'x64dbg_sdk.zip' -DestinationPath 'x64dbg_sdk_root' -Force
+          $hdrFile = Get-ChildItem -Path 'x64dbg_sdk_root' -Recurse -Filter '_plugins.h' | Select-Object -First 1
+          if (-not $hdrFile) { throw 'Could not find _plugins.h inside downloaded x64dbg SDK.' }
+          $sdkDir = $hdrFile.DirectoryName
           Write-Host "Resolved x64dbg SDK: $sdkDir"
           "X64DBG_SDK_DIR=$sdkDir" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
 
@@ -102,20 +107,21 @@ jobs:
           New-Item -ItemType Directory -Force -Path dist/plugin, dist/packages | Out-Null
           Copy-Item "TraceViewerPlugin/build/Release/TraceViewerPlugin.dp64" "dist/plugin/"
           Copy-Item "TraceViewerPlugin/build/Release/TraceAgent64.dll" "dist/plugin/"
-          @"
-TraceViewer Bridge Plugin for x64dbg (${{ inputs.version }})
-============================================================
-
-Installation:
-1. Copy BOTH files into your x64dbg x64 plugins folder:
-   - TraceViewerPlugin.dp64
-   - TraceAgent64.dll
-   (e.g. <x64dbg>\release\x64\plugins\)
-2. Restart x64dbg and launch TraceViewer.
-3. In x64dbg, open:
-   Plugins -> TraceViewer Bridge -> Start Ultra-Fast Trace (In-Process JIT)
-   (or run 'tvtrace' in the x64dbg command bar).
-"@ | Set-Content -Path "dist/plugin/INSTALL.txt" -Encoding UTF8
+          $installLines = @(
+            "TraceViewer Bridge Plugin for x64dbg (${{ inputs.version }})",
+            "============================================================",
+            "",
+            "Installation:",
+            "1. Copy BOTH files into your x64dbg x64 plugins folder:",
+            "   - TraceViewerPlugin.dp64",
+            "   - TraceAgent64.dll",
+            "   (e.g. <x64dbg>\release\x64\plugins\)",
+            "2. Restart x64dbg and launch TraceViewer.",
+            "3. In x64dbg, open:",
+            "   Plugins -> TraceViewer Bridge -> Start Ultra-Fast Trace (In-Process JIT)",
+            "   (or run 'tvtrace' in the x64dbg command bar)."
+          )
+          $installLines | Set-Content -Path "dist/plugin/INSTALL.txt" -Encoding UTF8
 
           $zipName = "TraceViewerPlugin-${{ inputs.version }}-x64dbg.zip"
           Compress-Archive -Path "dist/plugin/*" -DestinationPath "dist/packages/$zipName" -Force
