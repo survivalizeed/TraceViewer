@@ -194,6 +194,23 @@ namespace TraceViewer.Core.Diff
             return v;
         }
 
+        private static int ClassifyUserPointerBand(ulong val, ulong rsp0)
+        {
+            if (rsp0 != 0)
+            {
+                long d = unchecked((long)(val - rsp0));
+                if (Math.Abs(d) < 0x1000000L) // within 16 MB of thread stack
+                    return 1; // Stack
+            }
+            if (val >= 0x00007FF000000000UL && val <= 0x00007FFFFFFFFFFFUL)
+                return 3; // x64 DLL / EXE image range
+            if (val >= 0x0000010000000000UL && val <= 0x000007FFFFFFFFFFUL)
+                return 2; // x64 Heap / VirtualAlloc range
+            if (val >= 0x0000000100000000UL && val <= 0x000000FFFFFFFFFFUL)
+                return 1; // x64 Stack / low allocation range
+            return 0;
+        }
+
         private static bool IsRelativePointerMatch(ulong valA, ulong valB, ulong baseA, ulong baseB, ulong rsp0A, ulong rsp0B)
         {
             if (baseA != 0 && baseB != 0 && baseA != baseB &&
@@ -211,6 +228,12 @@ namespace TraceViewer.Core.Diff
                 if (Math.Abs(diffA) < 0x100000L && Math.Abs(diffB) < 0x100000L && diffA == diffB)
                     return true;
             }
+
+            // Filter dynamic x64 heap/stack/DLL pointer differences between separate runs
+            // (two addresses in the same Windows x64 runtime pointer band)
+            int bandA = ClassifyUserPointerBand(valA, rsp0A);
+            if (bandA != 0 && bandA == ClassifyUserPointerBand(valB, rsp0B))
+                return true;
 
             return false;
         }

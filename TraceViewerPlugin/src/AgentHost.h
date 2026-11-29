@@ -36,6 +36,8 @@ namespace tvbridge
 
         bool StartTrace(const AgentTraceConfig& config);
         void RequestStop();
+        void RequestStopFromUser();
+        void LogDetailedStatus();
         bool IsTracing() const { return m_tracing.load(std::memory_order_acquire); }
         bool IsAgentRunning() const { return m_agentActive.load(std::memory_order_acquire); }
         uint32_t CurrentStepCount() const { return m_streamedRows.load(std::memory_order_acquire); }
@@ -62,7 +64,7 @@ namespace tvbridge
         void StartDrainerAndRun();
         void DrainerThreadProc();
         void EmitTraceBatchFrame(std::vector<uint8_t>& batchBuf, uint32_t rowCount, uint32_t sessionId);
-        std::string ResolveApiName(duint target);
+        std::string ResolveApiName(HANDLE hProc, duint target);
         std::string FormatApiCallText(HANDLE hProc, const tvagent::RecApiCall& ac);
         std::string FormatArgWithOptionalString(HANDLE hProc, uint64_t val) const;
         void FinishAgentTrace(bool fromCallback, const char* fallbackReason);
@@ -104,6 +106,16 @@ namespace tvbridge
         duint m_loadedRemoteBase = 0;
         CONTEXT m_origCtx{};
 
+        struct RemoteExportEntry
+        {
+            uint64_t addr = 0;
+            std::string name;
+        };
+
+        const std::vector<RemoteExportEntry>& EnsureModuleExportsLoaded(HANDLE hProc, duint modBase, duint modEnd);
+
+        std::mutex m_symbolCacheMutex;
         std::unordered_map<duint, std::string> m_apiSymbolCache;
+        std::unordered_map<duint, std::vector<RemoteExportEntry>> m_moduleExportCache;
     };
 }

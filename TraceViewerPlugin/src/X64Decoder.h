@@ -63,6 +63,7 @@ namespace tvagent
         bool hasModRM = false;
         bool hasSIB = false;
         bool isRipRelative = false;
+        bool addr32 = false;
         int32_t ripDisp32 = 0;
         int64_t imm = 0;
 
@@ -212,7 +213,8 @@ namespace tvagent
             }
             else if (mod == 0 && rm == 5)
             {
-                out.isRipRelative = !addr32; // note: in x64 both mod=0,rm=5 with/without 67 use 32-bit disp (RIP+disp32 / EIP+disp32)
+                (void)addr32;
+                out.isRipRelative = true; // in x64 mode mod=0,rm=5 is ALWAYS RIP-relative (RIP+disp32 or zero-ext EIP+disp32)
                 dispSz = 4;
             }
             else
@@ -283,6 +285,7 @@ namespace tvagent
 
         if (pos >= maxLen) return d;
 
+        d.addr32 = has67;
         bool rexW = (rex & 8) != 0;
         uint8_t rexB = (rex & 1) ? 8 : 0;
         uint8_t rexR = (rex & 4) ? 8 : 0;
@@ -316,6 +319,14 @@ namespace tvagent
             pos += headerExtra;
             if (pos >= maxLen) return d;
             uint8_t vop = code[pos++];
+
+            // VEX map 1 opcode 0x77 is VZEROUPPER / VZEROALL — has NO ModRM byte!
+            if (map == 1 && vop == 0x77 && op != 0x62)
+            {
+                d.length = static_cast<uint8_t>(pos);
+                d.valid = pos <= 15;
+                return d;
+            }
 
             if (!detail::DecodeModRmAndSib(code, maxLen, pos, rex, has67, d))
                 return d;

@@ -77,7 +77,14 @@ namespace TraceViewer.Core.Bridge
             {
                 await foreach (var work in _dispatchChannel.Reader.ReadAllAsync(ct).ConfigureAwait(false))
                 {
-                    try { work(); } catch { }
+                    try
+                    {
+                        work();
+                    }
+                    catch (Exception ex)
+                    {
+                        try { StatusMessageReceived?.Invoke($"Bridge dispatch error: {ex.GetType().Name}: {ex.Message}"); } catch { }
+                    }
                 }
             }
             catch (OperationCanceledException) { }

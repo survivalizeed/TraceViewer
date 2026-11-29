@@ -452,6 +452,64 @@ namespace tvbridge
             InterlockedExchange(&m_hdr->stopRequested, 1);
     }
 
+    void AgentHost::RequestStopFromUser()
+    {
+        RequestStop();
+        if (!m_tracing.load(std::memory_order_acquire))
+            return;
+
+        LogDetailedStatus();
+        // If agent is currently blocked inside a native Windows API (e.g. WaitForSingleObject/GetMessage),
+        // give it a brief moment to return on its own before pausing the debuggee.
+        for (int i = 0; i < 10 && m_agentActive.load(std::memory_order_acquire); ++i)
+            Sleep(25);
+
+        if (m_agentActive.load(std::memory_order_acquire) && DbgIsDebugging() && DbgIsRunning())
+        {
+            _plugin_logputs("[TraceViewerPlugin] Agent did not exit immediately (likely blocked in native API); pausing debuggee...");
+            Script::Debug::Pause();
+        }
+    }
+
+    void AgentHost::LogDetailedStatus()
+    {
+        if (!m_hdr)
+        {
+            _plugin_logprintf("[TraceViewerPlugin] JIT Status: active=%d, streamed=%u, pipe=%s\n",
+                m_tracing.load(std::memory_order_acquire) ? 1 : 0,
+                m_streamedRows.load(std::memory_order_acquire),
+                m_pipeClient.IsConnected() ? "yes" : "no");
+            return;
+        }
+
+        uint64_t agentSteps = static_cast<uint64_t>(InterlockedCompareExchange64(
+            reinterpret_cast<volatile LONG64*>(&m_hdr->totalSteps), 0, 0));
+        uint64_t rW = static_cast<uint64_t>(InterlockedCompareExchange64(
+            reinterpret_cast<volatile LONG64*>(&m_hdr->ringWritePos), 0, 0));
+        uint64_t rR = static_cast<uint64_t>(InterlockedCompareExchange64(
+            reinterpret_cast<volatile LONG64*>(&m_hdr->ringReadPos), 0, 0));
+        uint64_t liveRip = static_cast<uint64_t>(InterlockedCompareExchange64(
+            reinterpret_cast<volatile LONG64*>(&m_hdr->liveRip), 0, 0));
+        uint64_t activeApi = static_cast<uint64_t>(InterlockedCompareExchange64(
+            reinterpret_cast<volatile LONG64*>(&m_hdr->activeApiTarget), 0, 0));
+        LONG done = InterlockedCompareExchange(&m_hdr->agentDone, 0, 0);
+        LONG exitCode = InterlockedCompareExchange(&m_hdr->exitReasonCode, 0, 0);
+        LONG stopReq = InterlockedCompareExchange(&m_hdr->stopRequested, 0, 0);
+
+        std::string apiStr = activeApi ? ResolveApiName(m_hProc, static_cast<duint>(activeApi)) : "none";
+        _plugin_logprintf("[TraceViewerPlugin] JIT Status: agentSteps=%llu, streamed=%u, ringW=%llu, ringR=%llu, liveRip=0x%llX, activeApi=%s, done=%ld, exit=%s, stopReq=%ld, pipe=%s\n",
+            static_cast<unsigned long long>(agentSteps),
+            m_streamedRows.load(std::memory_order_acquire),
+            static_cast<unsigned long long>(rW),
+            static_cast<unsigned long long>(rR),
+            static_cast<unsigned long long>(liveRip),
+            apiStr.c_str(),
+            done,
+            ExitReasonToString(exitCode),
+            stopReq,
+            m_pipeClient.IsConnected() ? "yes" : "no");
+    }
+
     void AgentHost::ForceStopOnDebugEnd(const char* reason)
     {
         if (!m_tracing.load(std::memory_order_acquire))
@@ -475,7 +533,11 @@ namespace tvbridge
 
     void AgentHost::StartDrainerAndRun()
     {
-        m_apiSymbolCache.clear();
+        {
+            std::lock_guard symLock(m_symbolCacheMutex);
+            m_apiSymbolCache.clear();
+            m_moduleExportCache.clear();
+        }
         m_disabledStartBpAddr = 0;
 
         m_hProc = DbgGetProcessHandle();
@@ -549,17 +611,7 @@ namespace tvbridge
             m_pipeClient.EnqueuePacket(MsgType::StatusLog, logPayload, false);
         }
 
-        // Disable GUI updates & logging during active ring draining
-        if (!GuiIsUpdateDisabled())
-        {
-            GuiUpdateDisable();
-            m_guiDisabledByUs = true;
-        }
-        if (GuiIsLogEnabled())
-        {
-            GuiDisableLog();
-            m_logDisabledByUs = true;
-        }
+        // Keep x64dbg GUI and log responsive during in-process JIT execution (zero debugger stepping overhead)
 
         wchar_t shmName[64]{};
         std::swprintf(shmName, 64, L"Local\\TraceViewerAgent_%u", GetCurrentProcessId());
@@ -699,26 +751,101 @@ namespace tvbridge
         Script::Debug::Run();
         Script::Debug::Wait();
 
-        // Handle external pause or unrelated thread event cleanly while AgentMain is active
-        for (int waitRetry = 0;
-             waitRetry < 4 && DbgIsDebugging() && m_hdr &&
-             InterlockedCompareExchange(&m_hdr->agentDone, 0, 0) == 0;
-             ++waitRetry)
+        // Handle external pause, first-chance exceptions, or unrelated thread events cleanly while AgentMain is active
+        auto resumeOrPassException = [](duint rip) {
+            // Pass first-chance exceptions to the debuggee's own SEH/VEH handlers (e.g. Cinema 4D C++ catch
+            // or TraceAgent64's __except / AgentVectoredHandler) instead of swallowing them with DBG_CONTINUE!
+            if ((DbgGetBpxTypeAt(rip) & bp_normal) != 0)
+                Script::Debug::Run();
+            else if (!DbgCmdExecDirect("erun"))
+                Script::Debug::Run();
+        };
+
+        int unrelatedContinues = 0;
+        int agentExcPasses = 0;
+        int stopRetries = 0;
+        bool loggedUnrelatedStop = false;
+        while (DbgIsDebugging() && m_hdr &&
+               InterlockedCompareExchange(&m_hdr->agentDone, 0, 0) == 0)
         {
+            DWORD curTid = DbgGetThreadId();
             duint curRip = Script::Register::GetRIP();
-            if (DbgGetThreadId() != m_traceThreadId)
+            uint64_t activeApi = static_cast<uint64_t>(InterlockedCompareExchange64(
+                reinterpret_cast<volatile LONG64*>(&m_hdr->activeApiTarget), 0, 0));
+            uint64_t arenaBase = static_cast<uint64_t>(InterlockedCompareExchange64(
+                reinterpret_cast<volatile LONG64*>(&m_hdr->arenaBase), 0, 0));
+            uint64_t arenaSize = static_cast<uint64_t>(InterlockedCompareExchange64(
+                reinterpret_cast<volatile LONG64*>(&m_hdr->arenaSize), 0, 0));
+
+            if (curTid != m_traceThreadId)
             {
-                Script::Debug::Run();
+                bool stopping = InterlockedCompareExchange(&m_hdr->stopRequested, 0, 0) != 0;
+                if (stopping)
+                {
+                    if (!loggedUnrelatedStop)
+                    {
+                        _plugin_logprintf("[TraceViewerPlugin] Unrelated thread event (tid=%u != %u) during stop; waiting for trace thread...\n",
+                            static_cast<unsigned>(curTid), static_cast<unsigned>(m_traceThreadId));
+                        loggedUnrelatedStop = true;
+                    }
+                    if (++stopRetries > 32)
+                        break;
+                }
+                else if (++unrelatedContinues > 2048)
+                {
+                    _plugin_logprintf("[TraceViewerPlugin] Aborting JIT wait after %d unrelated thread events (last tid=%u).\n",
+                        unrelatedContinues - 1, static_cast<unsigned>(curTid));
+                    InterlockedExchange(&m_hdr->stopRequested, 1);
+                    break;
+                }
+                resumeOrPassException(curRip);
                 Script::Debug::Wait();
                 continue;
             }
-            if (curRip >= m_remoteBase && curRip < m_remoteBase + 0x200000ULL)
+
+            bool inAgentDll = (curRip >= m_remoteBase && curRip < m_remoteBase + 0x200000ULL);
+            bool inRwxArena = (arenaBase != 0 && curRip >= arenaBase && curRip < arenaBase + arenaSize);
+            if (inAgentDll || inRwxArena)
             {
-                InterlockedExchange(&m_hdr->stopRequested, 1);
-                Script::Debug::Run();
+                // First-chance exception inside TraceAgent64 (e.g. SafeReadScalar/SafeCallNativeApi) or RWX slot:
+                // pass it via erun so __except / AgentVectoredHandler catches it and exits cleanly to AgentDoneTrap!
+                _plugin_logprintf("[TraceViewerPlugin] Paused inside %s @ 0x%llX (done=%ld, activeApi=0x%llX); passing to agent handler...\n",
+                    inRwxArena ? "RWX arena" : "TraceAgent64",
+                    static_cast<unsigned long long>(curRip),
+                    InterlockedCompareExchange(&m_hdr->agentDone, 0, 0),
+                    static_cast<unsigned long long>(activeApi));
+                if (++agentExcPasses > 24)
+                {
+                    InterlockedExchange(&m_hdr->stopRequested, 1);
+                    break;
+                }
+                if (agentExcPasses >= 4)
+                    InterlockedExchange(&m_hdr->stopRequested, 1);
+                resumeOrPassException(curRip);
                 Script::Debug::Wait();
                 continue;
             }
+
+            // Paused on trace thread outside TraceAgent64/arena (e.g. inside a skipped Windows API):
+            // if it's a first-chance exception (not a user BP and not user-requested stop), pass it to the API/SEH!
+            if (activeApi != 0 &&
+                InterlockedCompareExchange(&m_hdr->stopRequested, 0, 0) == 0 &&
+                (DbgGetBpxTypeAt(curRip) & bp_normal) == 0 &&
+                ++agentExcPasses <= 24)
+            {
+                _plugin_logprintf("[TraceViewerPlugin] Exception/event inside skipped API @ 0x%llX (activeApi=0x%llX); passing via erun...\n",
+                    static_cast<unsigned long long>(curRip),
+                    static_cast<unsigned long long>(activeApi));
+                resumeOrPassException(curRip);
+                Script::Debug::Wait();
+                continue;
+            }
+
+            _plugin_logprintf("[TraceViewerPlugin] Paused outside TraceAgent64 @ 0x%llX (tid=%u, done=%ld, activeApi=0x%llX).\n",
+                static_cast<unsigned long long>(curRip),
+                static_cast<unsigned>(curTid),
+                InterlockedCompareExchange(&m_hdr->agentDone, 0, 0),
+                static_cast<unsigned long long>(activeApi));
             break;
         }
 
@@ -728,41 +855,198 @@ namespace tvbridge
         FinishAgentTrace(true, nullptr);
     }
 
-    std::string AgentHost::ResolveApiName(duint target)
+    const std::vector<AgentHost::RemoteExportEntry>& AgentHost::EnsureModuleExportsLoaded(HANDLE hProc, duint modBase, duint modEnd)
     {
+        auto it = m_moduleExportCache.find(modBase);
+        if (it != m_moduleExportCache.end())
+            return it->second;
+
+        auto& entries = m_moduleExportCache[modBase];
+        if (!hProc || modBase == 0 || modEnd <= modBase)
+            return entries;
+
+        const uint64_t modSize = static_cast<uint64_t>(modEnd - modBase);
+        IMAGE_DOS_HEADER dos{};
+        SIZE_T got = 0;
+        if (!ReadProcessMemory(hProc, reinterpret_cast<LPCVOID>(modBase), &dos, sizeof(dos), &got) ||
+            got != sizeof(dos) || dos.e_magic != IMAGE_DOS_SIGNATURE ||
+            dos.e_lfanew <= 0 || static_cast<uint64_t>(dos.e_lfanew) + sizeof(IMAGE_NT_HEADERS64) > modSize)
+        {
+            return entries;
+        }
+
+        IMAGE_NT_HEADERS64 nt{};
+        if (!ReadProcessMemory(hProc, reinterpret_cast<LPCVOID>(modBase + dos.e_lfanew), &nt, sizeof(nt), &got) ||
+            got != sizeof(nt) || nt.Signature != IMAGE_NT_SIGNATURE ||
+            nt.OptionalHeader.Magic != IMAGE_NT_OPTIONAL_HDR64_MAGIC)
+        {
+            return entries;
+        }
+
+        const auto& expDirData = nt.OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXPORT];
+        if (expDirData.VirtualAddress == 0 || expDirData.Size < sizeof(IMAGE_EXPORT_DIRECTORY) ||
+            static_cast<uint64_t>(expDirData.VirtualAddress) + sizeof(IMAGE_EXPORT_DIRECTORY) > modSize)
+        {
+            return entries;
+        }
+
+        IMAGE_EXPORT_DIRECTORY expDir{};
+        if (!ReadProcessMemory(hProc, reinterpret_cast<LPCVOID>(modBase + expDirData.VirtualAddress), &expDir, sizeof(expDir), &got) ||
+            got != sizeof(expDir) || expDir.NumberOfFunctions == 0 || expDir.NumberOfFunctions > 65536 ||
+            expDir.NumberOfNames > 65536)
+        {
+            return entries;
+        }
+
+        std::vector<uint32_t> funcRvas(expDir.NumberOfFunctions);
+        if (!ReadProcessMemory(hProc, reinterpret_cast<LPCVOID>(modBase + expDir.AddressOfFunctions),
+                funcRvas.data(), funcRvas.size() * sizeof(uint32_t), &got) ||
+            got != funcRvas.size() * sizeof(uint32_t))
+        {
+            return entries;
+        }
+
+        if (expDir.NumberOfNames > 0 && expDir.AddressOfNames != 0 && expDir.AddressOfNameOrdinals != 0)
+        {
+            std::vector<uint32_t> nameRvas(expDir.NumberOfNames);
+            std::vector<uint16_t> nameOrds(expDir.NumberOfNames);
+            if (ReadProcessMemory(hProc, reinterpret_cast<LPCVOID>(modBase + expDir.AddressOfNames),
+                    nameRvas.data(), nameRvas.size() * sizeof(uint32_t), &got) &&
+                got == nameRvas.size() * sizeof(uint32_t) &&
+                ReadProcessMemory(hProc, reinterpret_cast<LPCVOID>(modBase + expDir.AddressOfNameOrdinals),
+                    nameOrds.data(), nameOrds.size() * sizeof(uint16_t), &got) &&
+                got == nameOrds.size() * sizeof(uint16_t))
+            {
+                // Bulk-read the export name string table in one ReadProcessMemory call when contiguous
+                uint32_t minRva = UINT32_MAX;
+                uint32_t maxRva = 0;
+                for (uint32_t rva : nameRvas)
+                {
+                    if (rva > 0 && static_cast<uint64_t>(rva) < modSize)
+                    {
+                        if (rva < minRva) minRva = rva;
+                        if (rva > maxRva) maxRva = rva;
+                    }
+                }
+
+                std::vector<char> nameBlob;
+                uint64_t blobBaseRva = 0;
+                if (minRva < UINT32_MAX && maxRva >= minRva)
+                {
+                    uint64_t span = static_cast<uint64_t>(maxRva - minRva) + 256ULL;
+                    if (minRva + span > modSize) span = modSize - minRva;
+                    if (span <= 8ULL * 1024ULL * 1024ULL)
+                    {
+                        nameBlob.resize(static_cast<size_t>(span));
+                        SIZE_T blobGot = 0;
+                        if (ReadProcessMemory(hProc, reinterpret_cast<LPCVOID>(modBase + minRva),
+                                nameBlob.data(), nameBlob.size(), &blobGot) && blobGot > 0)
+                        {
+                            nameBlob.resize(static_cast<size_t>(blobGot));
+                            blobBaseRva = minRva;
+                        }
+                        else
+                        {
+                            nameBlob.clear();
+                        }
+                    }
+                }
+
+                entries.reserve(expDir.NumberOfNames);
+                const uint32_t expStart = expDirData.VirtualAddress;
+                const uint32_t expEnd = expDirData.VirtualAddress + expDirData.Size;
+
+                for (uint32_t i = 0; i < expDir.NumberOfNames; ++i)
+                {
+                    uint16_t ord = nameOrds[i];
+                    if (ord >= funcRvas.size()) continue;
+                    uint32_t fRva = funcRvas[ord];
+                    if (fRva == 0 || (fRva >= expStart && fRva < expEnd))
+                        continue; // skip forwarded/empty export
+
+                    std::string symName;
+                    uint32_t nRva = nameRvas[i];
+                    if (!nameBlob.empty() && nRva >= blobBaseRva && (nRva - blobBaseRva) < nameBlob.size())
+                    {
+                        size_t start = static_cast<size_t>(nRva - blobBaseRva);
+                        size_t end = start;
+                        size_t limit = std::min<size_t>(nameBlob.size(), start + 192);
+                        while (end < limit && nameBlob[end] != '\0') ++end;
+                        symName.assign(nameBlob.data() + start, end - start);
+                    }
+                    else if (nRva > 0 && static_cast<uint64_t>(nRva) < modSize)
+                    {
+                        char tmp[192]{};
+                        SIZE_T nGot = 0;
+                        if (ReadProcessMemory(hProc, reinterpret_cast<LPCVOID>(modBase + nRva), tmp, sizeof(tmp) - 1, &nGot) && nGot > 0)
+                        {
+                            tmp[nGot] = '\0';
+                            symName = tmp;
+                        }
+                    }
+
+                    if (!symName.empty())
+                        entries.push_back({ static_cast<uint64_t>(modBase) + fRva, std::move(symName) });
+                }
+            }
+        }
+
+        std::sort(entries.begin(), entries.end(), [](const RemoteExportEntry& a, const RemoteExportEntry& b) {
+            return a.addr < b.addr;
+        });
+        return entries;
+    }
+
+    std::string AgentHost::ResolveApiName(HANDLE hProc, duint target)
+    {
+        std::lock_guard symLock(m_symbolCacheMutex);
         auto it = m_apiSymbolCache.find(target);
         if (it != m_apiSymbolCache.end())
             return it->second;
 
-        char mod[MAX_MODULE_SIZE]{};
-        char lbl[MAX_LABEL_SIZE]{};
+        // 100% lock-free with respect to x64dbg! Never call DbgGetModuleAt/DbgGetLabelAt/DbgGetSymbolInfoAt
+        // from DrainerThreadProc while the debuggee is running under GleeBug/TitanEngine.
         std::string name;
-        if (DbgGetModuleAt(target, mod) && mod[0])
+        CachedModule mod{};
+        if (m_moduleCache.FindModule(target, mod))
         {
-            name = mod;
+            name = mod.name;
+            size_t dot = name.rfind('.');
+            if (dot != std::string::npos && dot > 0)
+                name.resize(dot);
             name.push_back('!');
-        }
-        if (DbgGetLabelAt(target, SEG_DEFAULT, lbl) && lbl[0])
-        {
-            name += lbl;
-        }
-        else
-        {
-            SYMBOLINFOCPP sym{};
-            if (DbgGetSymbolInfoAt(target, &sym))
+
+            const auto& exports = EnsureModuleExportsLoaded(hProc, mod.base, mod.end);
+            if (!exports.empty())
             {
-                if (sym.undecoratedSymbol && sym.undecoratedSymbol[0])
-                    name += sym.undecoratedSymbol;
-                else if (sym.decoratedSymbol && sym.decoratedSymbol[0])
-                    name += sym.decoratedSymbol;
-            }
-            if (name.empty() || name.back() == '!')
-            {
-                char buf[32]{};
-                std::snprintf(buf, sizeof(buf), "0x%llX", static_cast<unsigned long long>(target));
-                name += buf;
+                auto ub = std::upper_bound(exports.begin(), exports.end(), static_cast<uint64_t>(target),
+                    [](uint64_t addr, const RemoteExportEntry& e) { return addr < e.addr; });
+                if (ub != exports.begin())
+                {
+                    --ub;
+                    uint64_t delta = static_cast<uint64_t>(target) - ub->addr;
+                    if (delta == 0)
+                    {
+                        name += ub->name;
+                    }
+                    else if (delta < 0x4000ULL)
+                    {
+                        char offBuf[32]{};
+                        std::snprintf(offBuf, sizeof(offBuf), "+0x%llX", static_cast<unsigned long long>(delta));
+                        name += ub->name;
+                        name += offBuf;
+                    }
+                }
             }
         }
+
+        if (name.empty() || name.back() == '!')
+        {
+            char buf[32]{};
+            std::snprintf(buf, sizeof(buf), "0x%llX", static_cast<unsigned long long>(target));
+            name += buf;
+        }
+
         if (m_apiSymbolCache.size() < 16384)
             m_apiSymbolCache.emplace(target, name);
         return name;
@@ -806,7 +1090,7 @@ namespace tvbridge
     std::string AgentHost::FormatApiCallText(HANDLE hProc, const tvagent::RecApiCall& ac)
     {
         std::string out = "[API: ";
-        out += ResolveApiName(static_cast<duint>(ac.target));
+        out += ResolveApiName(hProc, static_cast<duint>(ac.target));
         out += "(rcx=" + FormatArgWithOptionalString(hProc, ac.rcx);
         out += ", rdx=" + FormatArgWithOptionalString(hProc, ac.rdx);
         out += ", r8=" + FormatArgWithOptionalString(hProc, ac.r8);
@@ -911,6 +1195,7 @@ namespace tvbridge
                 }
             }
 
+            bool ringCorrupt = false;
             while (rPos != wPos)
             {
                 uint8_t recType = m_ring[rPos];
@@ -924,6 +1209,13 @@ namespace tvbridge
                 {
                     tvagent::RecStepHeader sh{};
                     std::memcpy(&sh, m_ring + rPos, sizeof(sh));
+                    if (sh.opLen > 15)
+                    {
+                        _plugin_logprintf("[TraceViewerPlugin] Drainer error: invalid opLen=%u at rPos=%u, wPos=%u.\n",
+                            static_cast<unsigned>(sh.opLen), rPos, wPos);
+                        ringCorrupt = true;
+                        break;
+                    }
                     size_t p = rPos + sizeof(sh);
 
                     const uint8_t* opcodes = m_ring + p;
@@ -1041,11 +1333,17 @@ namespace tvbridge
                 }
                 else
                 {
+                    _plugin_logprintf("[TraceViewerPlugin] Drainer error: unexpected recType=0x%02X at rPos=%u, wPos=%u, streamed=%u.\n",
+                        static_cast<unsigned>(recType), rPos, wPos, m_streamedRows.load(std::memory_order_acquire));
+                    ringCorrupt = true;
                     break;
                 }
 
                 if (rPos >= cap) rPos = 0;
             }
+
+            if (ringCorrupt)
+                break;
 
             MemoryBarrier();
             InterlockedExchange64(reinterpret_cast<volatile LONG64*>(&m_hdr->ringReadPos), static_cast<LONG64>(rPos));
@@ -1062,9 +1360,17 @@ namespace tvbridge
         if (!m_tracing.load(std::memory_order_acquire))
             return;
 
-        if (m_hdr && InterlockedCompareExchange(&m_hdr->agentDone, 0, 0) != 0 && m_hThread && DbgIsDebugging())
+        if (m_hdr && InterlockedCompareExchange(&m_hdr->agentDone, 0, 0) != 0 && DbgIsDebugging())
         {
-            WritePausedCpuState(m_hThread, m_hdr->cpu, m_origCtx);
+            if (DbgGetThreadId() != m_traceThreadId && m_traceThreadId != 0)
+            {
+                char swCmd[32]{};
+                std::snprintf(swCmd, sizeof(swCmd), "switchthread %X", static_cast<unsigned>(m_traceThreadId));
+                DbgCmdExecDirect(swCmd);
+            }
+            HANDLE curThread = DbgGetThreadHandle();
+            if (!curThread) curThread = m_hThread;
+            WritePausedCpuState(curThread, m_hdr->cpu, m_origCtx);
         }
 
         m_stopDrainer.store(true, std::memory_order_release);
@@ -1097,6 +1403,17 @@ namespace tvbridge
 
         double rateK = static_cast<double>(totalRows) / static_cast<double>(elapsedMs);
         duint curRip = m_hdr ? static_cast<duint>(m_hdr->cpu.rip) : 0;
+        if (m_hdr && InterlockedCompareExchange(&m_hdr->agentDone, 0, 0) == 0)
+        {
+            uint64_t liveRip = static_cast<uint64_t>(InterlockedCompareExchange64(
+                reinterpret_cast<volatile LONG64*>(&m_hdr->liveRip), 0, 0));
+            uint64_t activeApi = static_cast<uint64_t>(InterlockedCompareExchange64(
+                reinterpret_cast<volatile LONG64*>(&m_hdr->activeApiTarget), 0, 0));
+            _plugin_logprintf("[TraceViewerPlugin] JIT Trace interrupted before AgentDoneTrap (liveRip=0x%llX, activeApi=0x%llX, streamed=%u).\n",
+                static_cast<unsigned long long>(liveRip),
+                static_cast<unsigned long long>(activeApi),
+                m_streamedRows.load(std::memory_order_acquire));
+        }
         _plugin_logprintf("[TraceViewerPlugin] JIT Trace finished @ 0x%llX: %u rows in %u ms (%.1f k steps/s, %u skipped API calls) - %s\n",
             static_cast<unsigned long long>(curRip), totalRows, elapsedMs, rateK, skippedApis, reason);
 

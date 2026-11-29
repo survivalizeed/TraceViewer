@@ -143,6 +143,7 @@ namespace
             0x49, 0x89, 0xC4,                                     // mov r12, rax
             0x48, 0x8B, 0x15, 0xDE, 0x07, 0x00, 0x00,             // mov rdx, [rip+0x7DE] -> 0x800
             0x48, 0x83, 0x05, 0xD6, 0x07, 0x00, 0x00, 0x07,       // add qword ptr [rip+0x7D6], 7 -> 0x800
+            0xC5, 0xF8, 0x77,                                     // vzeroupper (regression test: must NOT eat ret!)
             0xC3                                                  // ret
         };
         std::memcpy(mem, stub, sizeof(stub));
@@ -260,7 +261,7 @@ namespace
         double kPerSec = static_cast<double>(hdr->totalSteps) / ms;
 
         uint64_t actualTid = GetCurrentThreadId();
-        uint64_t expectedSteps = 2 + 50000ULL * 3 + 5;
+        uint64_t expectedSteps = 2 + 50000ULL * 3 + 6;
 
         bool ok =
             hdr->exitReasonCode == ExitStopAddress &&
@@ -288,6 +289,134 @@ namespace
 
         VirtualFree(shmBuf, 0, MEM_RELEASE);
         VirtualFree(mem, 0, MEM_RELEASE);
+
+        if (!ok)
+            return false;
+
+        // Verify full 256-bit YMM0 preservation across step round-trips + TEB LastError preservation
+        if (IsProcessorFeaturePresent(PF_AVX_INSTRUCTIONS_AVAILABLE))
+        {
+            uint8_t* avxMem = static_cast<uint8_t*>(VirtualAlloc(nullptr, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE));
+            auto* avxShm = static_cast<uint8_t*>(VirtualAlloc(nullptr, kSharedMemSize, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
+            std::vector<uint8_t> avxStack(65536, 0);
+            if (!avxMem || !avxShm) return false;
+
+            uint64_t* aData = reinterpret_cast<uint64_t*>(avxMem + 0x800);
+            aData[0] = reinterpret_cast<uint64_t>(&GetLastError);
+            for (int b = 0; b < 32; ++b)
+            {
+                avxMem[0x840 + b] = static_cast<uint8_t>(0xA0 + b);
+                avxMem[0x860 + b] = 0;
+            }
+
+            uint8_t avxStub[] = {
+                0xC5, 0xFE, 0x6F, 0x05, 0x38, 0x08, 0x00, 0x00, // vmovdqu ymm0, [rip+0x838] -> 0x840 (nextIp=8)
+                0x90,                                           // nop (forces C++ round-trip!)
+                0xC5, 0xFE, 0x7F, 0x05, 0x4F, 0x08, 0x00, 0x00, // vmovdqu [rip+0x84F], ymm0 -> 0x860 (nextIp=17)
+                0xFF, 0x15, 0xE9, 0x07, 0x00, 0x00,             // call [rip+0x7E9] -> &GetLastError (nextIp=23)
+                0x48, 0x89, 0xC3,                               // mov rbx, rax
+                0xC5, 0xF8, 0x77,                               // vzeroupper
+                0xC3                                            // ret
+            };
+            std::memcpy(avxMem, avxStub, sizeof(avxStub));
+            uint64_t avxDone = reinterpret_cast<uint64_t>(avxMem + 0x100);
+            avxMem[0x100] = 0xCC;
+
+            uint64_t aRsp = (reinterpret_cast<uint64_t>(avxStack.data() + avxStack.size() - 64)) & ~15ULL;
+            *reinterpret_cast<uint64_t*>(aRsp) = avxDone;
+
+            auto* aHdr = reinterpret_cast<AgentSharedHeader*>(avxShm);
+            aHdr->magic = kAgentMagic;
+            aHdr->version = kAgentVersion;
+            aHdr->sessionId = 2;
+            aHdr->stopAddress = avxDone;
+            aHdr->skipSystemDlls = 1;
+            aHdr->ringCapacity = kRingCapacity;
+            aHdr->moduleCount = 0;
+            for (const char* name : sysMods)
+            {
+                HMODULE hm = GetModuleHandleA(name);
+                if (hm && aHdr->moduleCount < kMaxModules)
+                {
+                    auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(hm);
+                    auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS*>(reinterpret_cast<const uint8_t*>(hm) + dos->e_lfanew);
+                    aHdr->modules[aHdr->moduleCount++] = {
+                        reinterpret_cast<uint64_t>(hm),
+                        reinterpret_cast<uint64_t>(hm) + nt->OptionalHeader.SizeOfImage,
+                        1
+                    };
+                }
+            }
+            std::sort(aHdr->modules, aHdr->modules + aHdr->moduleCount, [](const auto& a, const auto& b) { return a.base < b.base; });
+            aHdr->cpu.gprs[4] = aRsp;
+            aHdr->cpu.rip = reinterpret_cast<uint64_t>(avxMem);
+            aHdr->cpu.rflags = 0x202;
+
+            SetLastError(0x1337BEEFu);
+            runFn(aHdr);
+
+            bool ymmMatch = (std::memcmp(avxMem + 0x840, avxMem + 0x860, 32) == 0);
+            bool gleMatch = (aHdr->cpu.gprs[3] == 0x1337BEEFULL);
+            ok = ymmMatch && gleMatch && (aHdr->exitReasonCode == ExitStopAddress);
+            std::printf("  [%s] AVX2 256-bit YMM + TEB LastError preservation (ymmMatch=%d, gle=0x%llX).\n",
+                ok ? "PASS" : "FAIL", ymmMatch ? 1 : 0, static_cast<unsigned long long>(aHdr->cpu.gprs[3]));
+
+            VirtualFree(avxShm, 0, MEM_RELEASE);
+            VirtualFree(avxMem, 0, MEM_RELEASE);
+        }
+
+        if (!ok)
+            return false;
+
+        // Verify SafeCopyCode15 across a 4 KB page boundary followed by PAGE_NOACCESS (no fault / clean ret at +0xFFF!)
+        {
+            uint8_t* pagePair = static_cast<uint8_t*>(VirtualAlloc(nullptr, 8192, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE));
+            auto* pbShm = static_cast<uint8_t*>(VirtualAlloc(nullptr, kSharedMemSize, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
+            std::vector<uint8_t> pbStack(65536, 0);
+            if (!pagePair || !pbShm) return false;
+
+            DWORD oldProt = 0;
+            VirtualProtect(pagePair + 4096, 4096, PAGE_NOACCESS, &oldProt);
+
+            // Place a 3-byte instruction + 1-byte ret right at the very end of page 0 (+0xFFC..+0xFFF)
+            pagePair[0xFFC] = 0x48; // xor rax, rax (48 31 C0)
+            pagePair[0xFFD] = 0x31;
+            pagePair[0xFFE] = 0xC0;
+            pagePair[0xFFF] = 0xC3; // ret at last byte before PAGE_NOACCESS!
+
+            uint64_t pbDone = reinterpret_cast<uint64_t>(pagePair + 0x100);
+            pagePair[0x100] = 0xCC;
+
+            uint64_t pRsp = (reinterpret_cast<uint64_t>(pbStack.data() + pbStack.size() - 64)) & ~15ULL;
+            *reinterpret_cast<uint64_t*>(pRsp) = pbDone;
+
+            auto* pHdr = reinterpret_cast<AgentSharedHeader*>(pbShm);
+            pHdr->magic = kAgentMagic;
+            pHdr->version = kAgentVersion;
+            pHdr->sessionId = 3;
+            pHdr->stopAddress = pbDone;
+            pHdr->skipSystemDlls = 1;
+            pHdr->ringCapacity = kRingCapacity;
+            pHdr->cpu.gprs[0] = 0xDEADBEEFULL;
+            pHdr->cpu.gprs[4] = pRsp;
+            pHdr->cpu.rip = reinterpret_cast<uint64_t>(pagePair + 0xFFC);
+            pHdr->cpu.rflags = 0x202;
+
+            runFn(pHdr);
+
+            ok = (pHdr->exitReasonCode == ExitStopAddress) &&
+                 (pHdr->totalSteps == 2) &&
+                 (pHdr->cpu.gprs[0] == 0) &&
+                 (pHdr->cpu.rip == pbDone);
+            std::printf("  [%s] 4 KB page-boundary code fetch before PAGE_NOACCESS (steps=%llu, exit=%ld).\n",
+                ok ? "PASS" : "FAIL",
+                static_cast<unsigned long long>(pHdr->totalSteps),
+                pHdr->exitReasonCode);
+
+            VirtualFree(pbShm, 0, MEM_RELEASE);
+            VirtualFree(pagePair, 0, MEM_RELEASE);
+        }
+
         return ok;
     }
 
@@ -757,6 +886,20 @@ int main(int argc, char** argv)
         ++failures;
     if (!VerifyDecoderOnTrace64("F:\\Tools\\Reversing\\x64dbg\\release\\x64\\db\\vmp_if_test_2.trace64", count2))
         ++failures;
+
+    {
+        const uint8_t vzUpper[4] = { 0xC5, 0xF8, 0x77, 0xC3 };
+        const uint8_t vzAll[4]   = { 0xC5, 0xFC, 0x77, 0xC3 };
+        const uint8_t vzVex3[5]  = { 0xC4, 0xE1, 0x78, 0x77, 0xC3 };
+        auto d1 = DecodeX64Instruction(vzUpper, sizeof(vzUpper));
+        auto d2 = DecodeX64Instruction(vzAll, sizeof(vzAll));
+        auto d3 = DecodeX64Instruction(vzVex3, sizeof(vzVex3));
+        bool vzOk = d1.valid && d1.length == 3 && d1.flow == FlowKind::None &&
+                    d2.valid && d2.length == 3 && d2.flow == FlowKind::None &&
+                    d3.valid && d3.length == 4 && d3.flow == FlowKind::None;
+        std::printf("  [%s] VZEROUPPER/VZEROALL no-ModRM edge-case regression check.\n", vzOk ? "PASS" : "FAIL");
+        if (!vzOk) ++failures;
+    }
 
     std::printf("[SELF-TEST 2] TraceAgent64.dll live JIT execution + API skip + throughput...\n");
     if (!TestLiveJitAndBenchmark())

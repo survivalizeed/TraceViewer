@@ -15,6 +15,9 @@ extern "C"
     void RunRelocatedInsnReturn();
     void RunRelocatedInsnFaulted();
     uint32_t CallNativeApiStub(AgentCpuState* cpu, void* apiTarget);
+    void AgentInitAvxState(const AgentCpuState* cpu);
+    void AgentFinishAvxState();
+    void AgentRecoverAfterFault();
     void AgentEntry();
     void AgentDoneTrap();
 }
@@ -22,10 +25,13 @@ extern "C"
 namespace
 {
     volatile LONG g_inRelocatedSlot = 0;
+    volatile DWORD g_traceThreadId = 0;
 
     LONG CALLBACK AgentVectoredHandler(PEXCEPTION_POINTERS ep)
     {
-        if (InterlockedCompareExchange(&g_inRelocatedSlot, 0, 0) != 0 && ep && ep->ExceptionRecord && ep->ContextRecord)
+        if (InterlockedCompareExchange(&g_inRelocatedSlot, 0, 0) != 0 &&
+            GetCurrentThreadId() == g_traceThreadId &&
+            ep && ep->ExceptionRecord && ep->ContextRecord)
         {
             DWORD code = ep->ExceptionRecord->ExceptionCode;
             if (code != DBG_PRINTEXCEPTION_C && code != DBG_PRINTEXCEPTION_WIDE_C)
@@ -65,18 +71,66 @@ namespace
         }
     }
 
+    inline bool IsReadableProtection(DWORD protect)
+    {
+        if (protect == 0 || (protect & (PAGE_NOACCESS | PAGE_GUARD)) != 0)
+            return false;
+        DWORD base = protect & 0xFFu;
+        return base == PAGE_READONLY || base == PAGE_READWRITE || base == PAGE_WRITECOPY ||
+               base == PAGE_EXECUTE_READ || base == PAGE_EXECUTE_READWRITE || base == PAGE_EXECUTE_WRITECOPY;
+    }
+
     bool SafeCopyCode15(uint64_t rip, uint8_t out[16])
     {
         if (rip < 0x10000) return false;
+
+        // Fast path (99.6% of instructions): all 15 bytes reside on the same 4 KB page
+        uint64_t pageOff = rip & 0xFFFULL;
+        if (pageOff <= (0x1000ULL - 15ULL))
+        {
+            __try
+            {
+                std::memcpy(out, reinterpret_cast<const void*>(rip), 15);
+                out[15] = 0;
+                return true;
+            }
+            __except (EXCEPTION_EXECUTE_HANDLER)
+            {
+                return false;
+            }
+        }
+
+        // Page-boundary path: NEVER fault on an unmapped/PAGE_NOACCESS next page when fetching
+        // a short instruction (e.g. ret/jmp) near the end of a code page!
+        std::memset(out, 0, 16);
+        size_t firstLen = static_cast<size_t>(0x1000ULL - pageOff);
         __try
         {
-            std::memcpy(out, reinterpret_cast<const void*>(rip), 15);
-            return true;
+            std::memcpy(out, reinterpret_cast<const void*>(rip), firstLen);
         }
         __except (EXCEPTION_EXECUTE_HANDLER)
         {
             return false;
         }
+
+        if (firstLen < 15)
+        {
+            uint64_t nextPage = rip + firstLen;
+            MEMORY_BASIC_INFORMATION mbi{};
+            if (VirtualQuery(reinterpret_cast<LPCVOID>(nextPage), &mbi, sizeof(mbi)) == sizeof(mbi) &&
+                mbi.State == MEM_COMMIT && IsReadableProtection(mbi.Protect))
+            {
+                __try
+                {
+                    std::memcpy(out + firstLen, reinterpret_cast<const void*>(nextPage), 15 - firstLen);
+                }
+                __except (EXCEPTION_EXECUTE_HANDLER)
+                {
+                    // Keep firstLen bytes from page 1 cleanly
+                }
+            }
+        }
+        return true;
     }
 
     bool SafeWriteWord(uint64_t addr, uint16_t val)
@@ -116,6 +170,7 @@ namespace
         }
         __except (EXCEPTION_EXECUTE_HANDLER)
         {
+            AgentRecoverAfterFault();
             return false;
         }
     }
@@ -173,6 +228,8 @@ namespace
             if (d.hasIndex) ea += static_cast<int64_t>(cpu.gprs[d.indexReg]) * static_cast<int64_t>(d.scale);
             baseOffset = static_cast<uint64_t>(ea);
         }
+        if (d.addr32)
+            baseOffset &= 0xFFFFFFFFULL;
 
         if (d.segOverride == SegOverride::GS)
             return __readgsqword(0x30) + baseOffset; // Win64 TEB linear base + offset
@@ -255,12 +312,22 @@ namespace
 
         if (d.isRipRelative && d.hasModRM && d.dispOffset != 0xFF && d.dispSize == 4)
         {
-            // Rewrite [rip + disp32] -> [tempReg] picking RSI(6), RDI(7), or RBX(3) != modrmRegField
-            static constexpr uint8_t kCands[3] = { 6, 7, 3 };
+            bool isVex2 = (d.rexOffset == 0xFF && d.modrmOffset >= 3 && code[d.modrmOffset - 3] == 0xC5);
+            bool isVex3 = (d.rexOffset == 0xFF && d.modrmOffset >= 4 && code[d.modrmOffset - 4] == 0xC4);
+            bool isEvex = (d.rexOffset == 0xFF && d.modrmOffset >= 5 && code[d.modrmOffset - 5] == 0x62);
+            uint8_t vvvv = 0xFF;
+            if (isVex2 || isVex3)
+                vvvv = static_cast<uint8_t>((~code[d.modrmOffset - 2] >> 3) & 0x0Fu);
+            else if (isEvex)
+                vvvv = static_cast<uint8_t>((~code[d.modrmOffset - 3] >> 3) & 0x0Fu);
+
+            // Rewrite [rip + disp32] -> [tempReg] picking RSI(6), RDI(7), RBX(3), or RCX(1)
+            // avoiding modrmRegField and VEX/EVEX vvvv operand register
+            static constexpr uint8_t kCands[4] = { 6, 7, 3, 1 };
             uint8_t chosen = 6;
             for (uint8_t c : kCands)
             {
-                if ((d.modrmRegField & 7) != c)
+                if ((d.modrmRegField & 7) != c && vvvv != c)
                 {
                     chosen = c;
                     break;
@@ -268,8 +335,8 @@ namespace
             }
             cs.tempRegIdx = chosen;
 
-            bool isVex3 = (d.rexOffset == 0xFF && d.modrmOffset >= 4 && code[d.modrmOffset - 4] == 0xC4);
-            uint8_t vexBOffset = isVex3 ? static_cast<uint8_t>(d.modrmOffset - 3) : 0xFF;
+            uint8_t vexBOffset = isVex3 ? static_cast<uint8_t>(d.modrmOffset - 3)
+                               : (isEvex ? static_cast<uint8_t>(d.modrmOffset - 4) : 0xFF);
 
             for (uint8_t i = 0; i < d.length; ++i)
             {
@@ -277,9 +344,9 @@ namespace
                     continue; // drop 4-byte RIP disp32
                 uint8_t b = code[i];
                 if (i == d.rexOffset)
-                    b &= ~0x01u; // clear REX.B so tempReg stays 6/7/3 rather than 14/15/11
+                    b &= ~0x01u; // clear REX.B so tempReg stays 6/7/3/1 rather than 14/15/11/9
                 else if (i == vexBOffset)
-                    b |= 0x20u; // set VEX.~B = 1 (B = 0) so tempReg stays 6/7/3
+                    b |= isEvex ? 0x60u : 0x20u; // set VEX.~B (and EVEX.~X) = 1 so tempReg stays in 0..7
                 else if (i == d.modrmOffset)
                     b = static_cast<uint8_t>((d.modrmValue & 0x38u) | chosen); // mod=0, rm=chosen
                 slotBuf[outPos++] = b;
@@ -432,6 +499,8 @@ namespace
             rec.stackArg6 = a6;
             std::memcpy(dst, &rec, recSize);
             CommitWrite(recSize);
+            FlushCursor();
+            m_pendingFlushBytes = 0;
         }
 
         void WriteApiRet(uint32_t rowId, uint64_t raxRet)
@@ -446,6 +515,8 @@ namespace
             rec.raxRet = raxRet;
             std::memcpy(dst, &rec, recSize);
             CommitWrite(recSize);
+            FlushCursor();
+            m_pendingFlushBytes = 0;
         }
 
         void FlushCursor()
@@ -522,15 +593,20 @@ namespace
         if (!arena.Init())
         {
             hdr->exitReasonCode = ExitInvalidState;
+            InterlockedExchange(&hdr->agentDone, 1);
             return;
         }
+        InterlockedExchange64(reinterpret_cast<volatile LONG64*>(&hdr->arenaBase), reinterpret_cast<LONG64>(arena.base));
+        InterlockedExchange64(reinterpret_cast<volatile LONG64*>(&hdr->arenaSize), static_cast<LONG64>(RwxArena::kArenaBytes));
 
+        g_traceThreadId = GetCurrentThreadId();
         PVOID veh = AddVectoredExceptionHandler(1, AgentVectoredHandler);
 
         std::unordered_map<uint64_t, CompiledSlot> slotCache;
         slotCache.reserve(16384);
 
         AgentCpuState cpu = hdr->cpu;
+        AgentInitAvxState(&cpu);
         AgentCpuState prevCpu{};
         bool hasPrev = false;
 
@@ -558,6 +634,11 @@ namespace
             }
 
             uint64_t origRip = cpu.rip;
+            if ((rowId & 0xFFu) == 0)
+            {
+                hdr->liveRip = origRip;
+                hdr->totalSteps = rowId;
+            }
             if (rowId > 0 && hdr->stopAddress != 0 && origRip == hdr->stopAddress)
             {
                 exitReason = ExitStopAddress;
@@ -579,9 +660,16 @@ namespace
                     if (hasRecordedRow)
                         ring.WriteApiCall(lastRecordedRowId, origRip, cpu, true);
 
+                    uint64_t savedRsp = cpu.gprs[4];
                     cpu.gprs[4] += 8; // pop origRet so CallNativeApiStub pushes a clean return frame (RSP % 16 == 8)
-                    if (!SafeCallNativeApi(&cpu, origRip))
+                    hdr->liveRip = origRip;
+                    hdr->totalSteps = rowId;
+                    InterlockedExchange64(reinterpret_cast<volatile LONG64*>(&hdr->activeApiTarget), static_cast<LONG64>(origRip));
+                    bool apiOk = SafeCallNativeApi(&cpu, origRip);
+                    InterlockedExchange64(reinterpret_cast<volatile LONG64*>(&hdr->activeApiTarget), 0);
+                    if (!apiOk)
                     {
+                        cpu.gprs[4] = savedRsp;
                         cpu.rip = origRip;
                         exitReason = ExitException;
                         break;
@@ -742,7 +830,12 @@ namespace
                     if (skipAny && ShouldSkipAddress(hdr, target))
                     {
                         ring.WriteApiCall(thisRow, target, cpu, false);
-                        if (!SafeCallNativeApi(&cpu, target))
+                        hdr->liveRip = origRip;
+                        hdr->totalSteps = thisRow + 1;
+                        InterlockedExchange64(reinterpret_cast<volatile LONG64*>(&hdr->activeApiTarget), static_cast<LONG64>(target));
+                        bool apiOk = SafeCallNativeApi(&cpu, target);
+                        InterlockedExchange64(reinterpret_cast<volatile LONG64*>(&hdr->activeApiTarget), 0);
+                        if (!apiOk)
                         {
                             cpu.rip = target;
                             exitReason = ExitException;
@@ -912,13 +1005,17 @@ namespace
     done_loop:
         if (veh)
             RemoveVectoredExceptionHandler(veh);
+        g_traceThreadId = 0;
 
         hdr->cpu = cpu;
+        hdr->liveRip = cpu.rip;
+        InterlockedExchange64(reinterpret_cast<volatile LONG64*>(&hdr->activeApiTarget), 0);
         InterlockedExchange64(reinterpret_cast<volatile LONG64*>(&hdr->totalSteps), static_cast<LONG64>(rowId));
         InterlockedExchange64(reinterpret_cast<volatile LONG64*>(&hdr->skippedApiCalls), static_cast<LONG64>(skippedApis));
         ring.FlushCursor();
         InterlockedExchange(&hdr->exitReasonCode, exitReason);
         InterlockedExchange(&hdr->agentDone, 1);
+        AgentFinishAvxState();
         arena.Destroy();
     }
 }
@@ -936,6 +1033,14 @@ extern "C" __declspec(dllexport) void AgentMain(uint64_t hostPid)
     if (!hdr || hdr->magic != kAgentMagic)
     {
         if (hdr) UnmapViewOfFile(hdr);
+        CloseHandle(hMap);
+        return;
+    }
+    if (hdr->version != kAgentVersion)
+    {
+        InterlockedExchange(&hdr->exitReasonCode, ExitInvalidState);
+        InterlockedExchange(&hdr->agentDone, 1);
+        UnmapViewOfFile(hdr);
         CloseHandle(hMap);
         return;
     }

@@ -237,7 +237,7 @@ namespace
 
     void StopAllTraces()
     {
-        if (g_agentHost) g_agentHost->RequestStop();
+        if (g_agentHost) g_agentHost->RequestStopFromUser();
         if (g_fastTracer) g_fastTracer->RequestStop();
     }
 
@@ -468,6 +468,8 @@ namespace
             IsAnyTraceActive() ? "yes" : "no",
             (g_agentHost && g_agentHost->IsTracing()) ? "JIT" : "TitanEngine",
             steps);
+        if (g_agentHost && g_agentHost->IsTracing())
+            g_agentHost->LogDetailedStatus();
         return true;
     }
 }

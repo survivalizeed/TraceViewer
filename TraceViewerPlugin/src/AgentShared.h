@@ -7,11 +7,11 @@
 namespace tvagent
 {
     constexpr uint32_t kAgentMagic = 0x54564131u; // 'TVA1'
-    constexpr uint32_t kAgentVersion = 1u;
+    constexpr uint32_t kAgentVersion = 2u;
     constexpr uint32_t kSharedMemSize = 32u * 1024u * 1024u; // 32 MB
     constexpr uint32_t kHeaderSize = 65536u;                 // 64 KB
     constexpr uint32_t kRingCapacity = kSharedMemSize - kHeaderSize;
-    constexpr size_t kMaxModules = 512;
+    constexpr size_t kMaxModules = 2048;
     constexpr size_t kMaxUserBps = 256;
 
     enum ExitReason : int32_t
@@ -90,6 +90,11 @@ namespace tvagent
         volatile ULONG64 ringWritePos; // monotonically increasing cursor mod ringCapacity
         volatile ULONG64 ringReadPos;  // updated by host drainer
         uint64_t ringCapacity;
+
+        volatile ULONG64 liveRip;         // periodically updated by agent for live diagnostics
+        volatile ULONG64 activeApiTarget; // non-zero while agent is executing a skipped native API
+        volatile ULONG64 arenaBase;       // RWX relocated-instruction arena base in target process
+        volatile ULONG64 arenaSize;       // RWX arena size in bytes
     };
 #pragma pack(pop)
 
