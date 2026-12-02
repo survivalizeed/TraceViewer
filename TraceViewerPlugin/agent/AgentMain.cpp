@@ -18,6 +18,7 @@ extern "C"
     void AgentInitAvxState(const AgentCpuState* cpu);
     void AgentFinishAvxState();
     void AgentRecoverAfterFault();
+    extern AgentCpuState g_detachCpu;
     void AgentEntry();
     void AgentDoneTrap();
 }
@@ -26,6 +27,159 @@ namespace
 {
     volatile LONG g_inRelocatedSlot = 0;
     volatile DWORD g_traceThreadId = 0;
+    uint64_t g_unwindApis[64]{};
+    uint32_t g_unwindApiCount = 0;
+
+    void ResolveUnwindApis()
+    {
+        g_unwindApiCount = 0;
+        auto addApi = [](const char* dll, const char* fn) {
+            if (g_unwindApiCount >= 64) return;
+            HMODULE hm = GetModuleHandleA(dll);
+            if (!hm) return;
+            FARPROC fp = GetProcAddress(hm, fn);
+            if (!fp) return;
+            uint64_t addr = reinterpret_cast<uint64_t>(fp);
+            for (uint32_t i = 0; i < g_unwindApiCount; ++i)
+            {
+                if (g_unwindApis[i] == addr) return;
+            }
+            g_unwindApis[g_unwindApiCount++] = addr;
+        };
+
+        const char* kb[] = { "RaiseException", "RtlUnwind", "RtlUnwindEx" };
+        for (const char* f : kb) { addApi("kernelbase.dll", f); addApi("kernel32.dll", f); }
+
+        const char* nt[] = {
+            "RtlRaiseException", "RtlRaiseStatus", "NtRaiseException", "ZwRaiseException",
+            "RtlUnwind", "RtlUnwindEx", "RtlRestoreContext",
+            "NtContinue", "ZwContinue", "NtContinueEx", "ZwContinueEx", "RtlLongJmp"
+        };
+        for (const char* f : nt) addApi("ntdll.dll", f);
+
+        const char* crt[] = { "_CxxThrowException", "CxxThrowException", "longjmp", "_longjmp", "__CxxLongjmpUnwind" };
+        for (const char* f : crt)
+        {
+            addApi("vcruntime140.dll", f);
+            addApi("vcruntime140_1.dll", f);
+            addApi("ucrtbase.dll", f);
+            addApi("msvcrt.dll", f);
+        }
+    }
+
+    inline bool IsUnwindApi(uint64_t addr)
+    {
+        for (uint32_t i = 0; i < g_unwindApiCount; ++i)
+        {
+            if (g_unwindApis[i] == addr)
+                return true;
+        }
+        return false;
+    }
+
+    enum BlockingWaitKind : uint8_t
+    {
+        WaitAlways = 0,
+        WaitArg1Dword,
+        WaitArg2Dword,
+        WaitArg3Dword,
+        WaitArg4Dword,
+        WaitArg3NtTimeoutPtr,
+    };
+
+    struct BlockingWaitEntry
+    {
+        uint64_t addr;
+        BlockingWaitKind kind;
+    };
+
+    BlockingWaitEntry g_blockingApis[64]{};
+    uint32_t g_blockingApiCount = 0;
+
+    void ResolveBlockingWaitApis()
+    {
+        g_blockingApiCount = 0;
+        auto addWait = [](const char* dll, const char* fn, BlockingWaitKind kind) {
+            if (g_blockingApiCount >= 64) return;
+            HMODULE hm = GetModuleHandleA(dll);
+            if (!hm) return;
+            FARPROC fp = GetProcAddress(hm, fn);
+            if (!fp) return;
+            uint64_t addr = reinterpret_cast<uint64_t>(fp);
+            for (uint32_t i = 0; i < g_blockingApiCount; ++i)
+            {
+                if (g_blockingApis[i].addr == addr) return;
+            }
+            g_blockingApis[g_blockingApiCount++] = { addr, kind };
+        };
+
+        // kernelbase / kernel32 waits & condition variables
+        const char* k32Wait1[] = { "Sleep", "SleepEx" };
+        for (const char* f : k32Wait1) { addWait("kernelbase.dll", f, WaitArg1Dword); addWait("kernel32.dll", f, WaitArg1Dword); }
+
+        const char* k32Wait2[] = { "WaitForSingleObject", "WaitForSingleObjectEx" };
+        for (const char* f : k32Wait2) { addWait("kernelbase.dll", f, WaitArg2Dword); addWait("kernel32.dll", f, WaitArg2Dword); }
+
+        const char* k32Wait3[] = { "SleepConditionVariableCS", "SleepConditionVariableSRW", "SignalObjectAndWait" };
+        for (const char* f : k32Wait3) { addWait("kernelbase.dll", f, WaitArg3Dword); addWait("kernel32.dll", f, WaitArg3Dword); }
+
+        const char* k32Wait4[] = { "WaitForMultipleObjects", "WaitForMultipleObjectsEx", "WaitOnAddress" };
+        for (const char* f : k32Wait4) { addWait("kernelbase.dll", f, WaitArg4Dword); addWait("kernel32.dll", f, WaitArg4Dword); }
+
+        // user32 blocking waits
+        const char* u32WaitAlways[] = { "GetMessageA", "GetMessageW", "WaitMessage" };
+        for (const char* f : u32WaitAlways) addWait("user32.dll", f, WaitAlways);
+        const char* u32Wait4[] = { "MsgWaitForMultipleObjects", "MsgWaitForMultipleObjectsEx" };
+        for (const char* f : u32Wait4) addWait("user32.dll", f, WaitArg4Dword);
+
+        // ntdll waits & condition variables
+        const char* ntWaitAlways[] = { "NtWaitForMultipleObjects", "ZwWaitForMultipleObjects", "NtDelayExecution", "ZwDelayExecution" };
+        for (const char* f : ntWaitAlways) addWait("ntdll.dll", f, WaitAlways);
+
+        const char* ntWait3Ptr[] = {
+            "RtlSleepConditionVariableCS", "RtlSleepConditionVariableSRW",
+            "NtWaitForSingleObject", "ZwWaitForSingleObject",
+            "NtWaitForAlertByThreadId", "ZwWaitForAlertByThreadId"
+        };
+        for (const char* f : ntWait3Ptr) addWait("ntdll.dll", f, WaitArg3NtTimeoutPtr);
+    }
+
+    bool SafeReadScalar(uint64_t addr, uint8_t sz, uint64_t& out);
+
+    inline bool IsBlockingWaitCall(uint64_t addr, const AgentCpuState& cpu)
+    {
+        for (uint32_t i = 0; i < g_blockingApiCount; ++i)
+        {
+            if (g_blockingApis[i].addr != addr)
+                continue;
+
+            switch (g_blockingApis[i].kind)
+            {
+                case WaitAlways:
+                    return true;
+                case WaitArg1Dword:
+                    return (cpu.gprs[1] & 0xFFFFFFFFULL) != 0;
+                case WaitArg2Dword:
+                    return (cpu.gprs[2] & 0xFFFFFFFFULL) != 0;
+                case WaitArg3Dword:
+                    return (cpu.gprs[8] & 0xFFFFFFFFULL) != 0;
+                case WaitArg4Dword:
+                    return (cpu.gprs[9] & 0xFFFFFFFFULL) != 0;
+                case WaitArg3NtTimeoutPtr:
+                {
+                    if (cpu.gprs[8] == 0)
+                        return true; // NULL PLARGE_INTEGER = infinite wait
+                    uint64_t timeoutVal = 0;
+                    if (!SafeReadScalar(cpu.gprs[8], 8, timeoutVal))
+                        return true;
+                    return timeoutVal != 0;
+                }
+                default:
+                    return false;
+            }
+        }
+        return false;
+    }
 
     LONG CALLBACK AgentVectoredHandler(PEXCEPTION_POINTERS ep)
     {
@@ -584,8 +738,11 @@ namespace
         uint32_t m_pendingFlushBytes = 0;
     };
 
-    void ExecuteAgentLoop(AgentSharedHeader* hdr)
+    bool ExecuteAgentLoop(AgentSharedHeader* hdr)
     {
+        AgentCpuState cpu = hdr->cpu;
+        AgentInitAvxState(&cpu);
+
         uint8_t* ringBase = reinterpret_cast<uint8_t*>(hdr) + kHeaderSize;
         RingWriter ring(hdr, ringBase);
 
@@ -594,26 +751,28 @@ namespace
         {
             hdr->exitReasonCode = ExitInvalidState;
             InterlockedExchange(&hdr->agentDone, 1);
-            return;
+            AgentFinishAvxState();
+            return false;
         }
         InterlockedExchange64(reinterpret_cast<volatile LONG64*>(&hdr->arenaBase), reinterpret_cast<LONG64>(arena.base));
         InterlockedExchange64(reinterpret_cast<volatile LONG64*>(&hdr->arenaSize), static_cast<LONG64>(RwxArena::kArenaBytes));
 
+        ResolveUnwindApis();
+        ResolveBlockingWaitApis();
         g_traceThreadId = GetCurrentThreadId();
         PVOID veh = AddVectoredExceptionHandler(1, AgentVectoredHandler);
 
         std::unordered_map<uint64_t, CompiledSlot> slotCache;
         slotCache.reserve(16384);
 
-        AgentCpuState cpu = hdr->cpu;
-        AgentInitAvxState(&cpu);
         AgentCpuState prevCpu{};
         bool hasPrev = false;
 
-        uint32_t rowId = 0;
-        uint32_t lastRecordedRowId = 0;
-        bool hasRecordedRow = false;
-        uint64_t skippedApis = 0;
+        uint32_t rowId = static_cast<uint32_t>(hdr->totalSteps);
+        uint32_t localSteps = 0;
+        uint32_t lastRecordedRowId = (rowId > 0) ? (rowId - 1) : 0;
+        bool hasRecordedRow = (rowId > 0);
+        uint64_t skippedApis = hdr->skippedApiCalls;
         int32_t exitReason = ExitMaxSteps;
 
         const bool skipAny = (hdr->skipSystemDlls != 0) || (hdr->skipNonMainModule != 0);
@@ -649,6 +808,39 @@ namespace
             {
                 exitReason = ExitUserBreakpoint;
                 break;
+            }
+
+            // Native SEH / C++ EH / longjmp unwind handoff via tail-jump or trampoline
+            if (localSteps > 0 && IsUnwindApi(origRip))
+            {
+                uint64_t retAddr = 0;
+                if (SafeReadScalar(cpu.gprs[4], 8, retAddr) && retAddr >= 0x10000)
+                {
+                    if (hasRecordedRow)
+                        ring.WriteApiCall(lastRecordedRowId, origRip, cpu, true);
+                    hdr->handoffReturnIp = retAddr;
+                    hdr->handoffTarget = origRip;
+                    ++skippedApis;
+                    exitReason = ExitHandoffUnwind;
+                    break;
+                }
+            }
+
+            // Native blocking wait API handoff via tail-jump into system DLL
+            if (skipAny && localSteps > 0 && IsBlockingWaitCall(origRip, cpu))
+            {
+                uint64_t retAddr = 0;
+                if (SafeReadScalar(cpu.gprs[4], 8, retAddr) && retAddr >= 0x10000 && !ShouldSkipAddress(hdr, retAddr))
+                {
+                    if (hasRecordedRow)
+                        ring.WriteApiCall(lastRecordedRowId, origRip, cpu, true);
+                    hdr->handoffReturnIp = retAddr;
+                    hdr->handoffTarget = origRip;
+                    hdr->handoffApiRowId = lastRecordedRowId;
+                    ++skippedApis;
+                    exitReason = ExitHandoffBlockingApi;
+                    break;
+                }
             }
 
             // Case B Native System-DLL Skip: jumped via jmp [iat] / push+ret directly into skipped DLL
@@ -827,7 +1019,35 @@ namespace
 
                     ring.WriteStep(thisRow, origRip, slot.opcodes, d.length, mems, memCount, cpu, prevCpu, hasPrev, capXmm);
 
-                    if (skipAny && ShouldSkipAddress(hdr, target))
+                    if (IsUnwindApi(target))
+                    {
+                        ring.WriteApiCall(thisRow, target, cpu, false);
+                        cpu.gprs[4] -= 8;
+                        if (!SafeWriteQword(cpu.gprs[4], nextIp)) { exitReason = ExitException; goto done_loop; }
+                        cpu.rip = target;
+                        hdr->handoffReturnIp = nextIp;
+                        hdr->handoffTarget = target;
+                        hdr->handoffApiRowId = thisRow;
+                        ++skippedApis;
+                        ++rowId;
+                        exitReason = ExitHandoffUnwind;
+                        goto done_loop;
+                    }
+                    else if (skipAny && ShouldSkipAddress(hdr, target) && IsBlockingWaitCall(target, cpu))
+                    {
+                        ring.WriteApiCall(thisRow, target, cpu, false);
+                        cpu.gprs[4] -= 8;
+                        if (!SafeWriteQword(cpu.gprs[4], nextIp)) { exitReason = ExitException; goto done_loop; }
+                        cpu.rip = target;
+                        hdr->handoffReturnIp = nextIp;
+                        hdr->handoffTarget = target;
+                        hdr->handoffApiRowId = thisRow;
+                        ++skippedApis;
+                        ++rowId;
+                        exitReason = ExitHandoffBlockingApi;
+                        goto done_loop;
+                    }
+                    else if (skipAny && ShouldSkipAddress(hdr, target))
                     {
                         ring.WriteApiCall(thisRow, target, cpu, false);
                         hdr->liveRip = origRip;
@@ -939,7 +1159,10 @@ namespace
                     if (slot.tempRegIdx < 16)
                     {
                         savedTempRegVal = cpu.gprs[slot.tempRegIdx];
-                        cpu.gprs[slot.tempRegIdx] = static_cast<uint64_t>(static_cast<int64_t>(nextIp) + static_cast<int64_t>(d.ripDisp32));
+                        uint64_t absEa = static_cast<uint64_t>(static_cast<int64_t>(nextIp) + static_cast<int64_t>(d.ripDisp32));
+                        if (d.addr32)
+                            absEa &= 0xFFFFFFFFULL;
+                        cpu.gprs[slot.tempRegIdx] = absEa;
                     }
 
                     // Capture pre-execution row state & opcodes first? Wait: TraceViewer associates row[i].Regs with BEFORE instruction i executes!
@@ -1000,6 +1223,7 @@ namespace
             lastRecordedRowId = thisRow;
             hasRecordedRow = true;
             ++rowId;
+            ++localSteps;
         }
 
     done_loop:
@@ -1007,34 +1231,41 @@ namespace
             RemoveVectoredExceptionHandler(veh);
         g_traceThreadId = 0;
 
+        bool detachNative = (InterlockedCompareExchange(&hdr->stopRequested, 0, 0) == 2);
         hdr->cpu = cpu;
         hdr->liveRip = cpu.rip;
+        InterlockedExchange64(reinterpret_cast<volatile LONG64*>(&hdr->arenaBase), 0);
+        InterlockedExchange64(reinterpret_cast<volatile LONG64*>(&hdr->arenaSize), 0);
         InterlockedExchange64(reinterpret_cast<volatile LONG64*>(&hdr->activeApiTarget), 0);
         InterlockedExchange64(reinterpret_cast<volatile LONG64*>(&hdr->totalSteps), static_cast<LONG64>(rowId));
         InterlockedExchange64(reinterpret_cast<volatile LONG64*>(&hdr->skippedApiCalls), static_cast<LONG64>(skippedApis));
         ring.FlushCursor();
         InterlockedExchange(&hdr->exitReasonCode, exitReason);
-        InterlockedExchange(&hdr->agentDone, 1);
+        if (detachNative)
+            g_detachCpu = cpu;
+        else
+            InterlockedExchange(&hdr->agentDone, 1);
         AgentFinishAvxState();
         arena.Destroy();
+        return detachNative;
     }
 }
 
-extern "C" __declspec(dllexport) void AgentMain(uint64_t hostPid)
+extern "C" __declspec(dllexport) uint32_t AgentMain(uint64_t hostPid)
 {
     wchar_t shmName[64]{};
     std::swprintf(shmName, 64, L"Local\\TraceViewerAgent_%llu", static_cast<unsigned long long>(hostPid));
 
     HANDLE hMap = OpenFileMappingW(FILE_MAP_ALL_ACCESS, FALSE, shmName);
     if (!hMap)
-        return;
+        return 0;
 
     auto* hdr = static_cast<AgentSharedHeader*>(MapViewOfFile(hMap, FILE_MAP_ALL_ACCESS, 0, 0, kSharedMemSize));
     if (!hdr || hdr->magic != kAgentMagic)
     {
         if (hdr) UnmapViewOfFile(hdr);
         CloseHandle(hMap);
-        return;
+        return 0;
     }
     if (hdr->version != kAgentVersion)
     {
@@ -1042,13 +1273,14 @@ extern "C" __declspec(dllexport) void AgentMain(uint64_t hostPid)
         InterlockedExchange(&hdr->agentDone, 1);
         UnmapViewOfFile(hdr);
         CloseHandle(hMap);
-        return;
+        return 0;
     }
 
-    ExecuteAgentLoop(hdr);
+    bool detachNative = ExecuteAgentLoop(hdr);
 
     UnmapViewOfFile(hdr);
     CloseHandle(hMap);
+    return detachNative ? 1u : 0u;
 }
 
 extern "C" __declspec(dllexport) void RunAgentOnLocalState(AgentSharedHeader* hdr)

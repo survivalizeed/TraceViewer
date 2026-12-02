@@ -14,6 +14,7 @@ PUBLIC AgentDoneTrap
 PUBLIC AgentInitAvxState
 PUBLIC AgentFinishAvxState
 PUBLIC AgentRecoverAfterFault
+PUBLIC g_detachCpu
 PUBLIC RunRelocatedInsn
 PUBLIC RunRelocatedInsnReturn
 PUBLIC RunRelocatedInsnFaulted
@@ -35,6 +36,7 @@ g_agentLastError  DWORD 0
 
 ALIGN 16
 g_targetYmm       BYTE 512 DUP (0) ; 16 x 32 bytes for full YMM0..YMM15 preservation
+g_detachCpu       BYTE 424 DUP (0) ; AgentCpuState snapshot for native detach resume
 
 ; Dedicated 128 KB stack for agent C++ code so the debuggee's RSP stays 100% untouched
 ALIGN 16
@@ -185,7 +187,8 @@ AgentEntry PROC
 @@:
     call AgentMain
 
-    ; Restore original thread TEB stack bounds, LastError, and full YMM state before AgentDoneTrap
+    ; Preserve AgentMain return code across register/YMM restoration (0=AgentDoneTrap, 1=DetachNative)
+    mov r10d, eax
     mov qword ptr [g_usingAgentStack], 0
     mov rax, qword ptr [g_origStackBase]
     mov qword ptr gs:[08h], rax
@@ -214,6 +217,9 @@ AgentEntry PROC
     vmovdqu ymm14, ymmword ptr [rax + 448]
     vmovdqu ymm15, ymmword ptr [rax + 480]
 @@:
+    ; If AgentMain returned non-zero (StopDetachNative), resume native execution at g_detachCpu.rip!
+    test r10d, r10d
+    jnz AgentDetachNative
     ; Fall through to AgentDoneTrap cleanly
 AgentEntry ENDP
 
@@ -224,6 +230,29 @@ AgentDoneTrap PROC
     int 3
     jmp AgentDoneTrap
 AgentDoneTrap ENDP
+
+AgentDetachNative PROC
+    lea rax, [g_detachCpu]
+    push qword ptr [rax + 088h]
+    popfq
+    mov rcx, qword ptr [rax + 008h]
+    mov rdx, qword ptr [rax + 010h]
+    mov rbx, qword ptr [rax + 018h]
+    mov rsp, qword ptr [rax + 020h]
+    mov rbp, qword ptr [rax + 028h]
+    mov rsi, qword ptr [rax + 030h]
+    mov rdi, qword ptr [rax + 038h]
+    mov r8,  qword ptr [rax + 040h]
+    mov r9,  qword ptr [rax + 048h]
+    mov r10, qword ptr [rax + 050h]
+    mov r11, qword ptr [rax + 058h]
+    mov r12, qword ptr [rax + 060h]
+    mov r13, qword ptr [rax + 068h]
+    mov r14, qword ptr [rax + 070h]
+    mov r15, qword ptr [rax + 078h]
+    mov rax, qword ptr [rax + 000h]
+    jmp qword ptr [g_detachCpu + 080h]
+AgentDetachNative ENDP
 
 ; uint32_t RunRelocatedInsn(AgentCpuState* cpu, void* rwxSlot)
 ; RCX = cpu, RDX = rwxSlot

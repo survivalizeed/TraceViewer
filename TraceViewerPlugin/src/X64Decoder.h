@@ -276,7 +276,7 @@ namespace tvagent
         }
 
         uint8_t rex = 0;
-        if (pos < maxLen && (code[pos] & 0xF0) == 0x40)
+        while (pos < maxLen && (code[pos] & 0xF0) == 0x40)
         {
             d.rexOffset = static_cast<uint8_t>(pos);
             rex = code[pos++];

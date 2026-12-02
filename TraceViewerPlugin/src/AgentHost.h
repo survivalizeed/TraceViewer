@@ -38,6 +38,8 @@ namespace tvbridge
         void RequestStop();
         void RequestStopFromUser();
         void LogDetailedStatus();
+        void DumpProcessThreadsSummary();
+        void OnDebugEvent(const PLUG_CB_DEBUGEVENT* info);
         bool IsTracing() const { return m_tracing.load(std::memory_order_acquire); }
         bool IsAgentRunning() const { return m_agentActive.load(std::memory_order_acquire); }
         uint32_t CurrentStepCount() const { return m_streamedRows.load(std::memory_order_acquire); }
@@ -69,16 +71,28 @@ namespace tvbridge
         std::string FormatArgWithOptionalString(HANDLE hProc, uint64_t val) const;
         void FinishAgentTrace(bool fromCallback, const char* fallbackReason);
         void RestoreUiAndLog();
+        void ResetLastDebugEvent();
+        bool HasEnabledUserBreakpointAt(duint addr) const;
+        bool ShouldPassLastException(DWORD curTid, duint curRip) const;
 
         ModuleCache& m_moduleCache;
         PipeClient& m_pipeClient;
 
         std::atomic<bool> m_tracing{ false };
         std::atomic<bool> m_agentActive{ false };
+        std::atomic<bool> m_inNativeHandoff{ false };
         std::atomic<bool> m_stopDrainer{ false };
         std::atomic<bool> m_agentDoneSignaled{ false };
         std::atomic<uint32_t> m_sessionId{ 0 };
         std::atomic<uint32_t> m_streamedRows{ 0 };
+        std::atomic<uint64_t> m_nativeHandoffTarget{ 0 };
+        std::atomic<DWORD> m_lastEventCode{ 0 };
+        std::atomic<DWORD> m_lastEventTid{ 0 };
+        std::atomic<DWORD> m_lastExcCode{ 0 };
+        std::atomic<DWORD> m_lastExcFirstChance{ 0 };
+        std::atomic<uint64_t> m_lastExcAddr{ 0 };
+        std::atomic<uint32_t> m_unrelatedEventCount{ 0 };
+        std::atomic<uint32_t> m_handoffCount{ 0 };
 
         std::mutex m_startMutex;
         std::mutex m_finishMutex;

@@ -7,7 +7,7 @@
 namespace tvagent
 {
     constexpr uint32_t kAgentMagic = 0x54564131u; // 'TVA1'
-    constexpr uint32_t kAgentVersion = 2u;
+    constexpr uint32_t kAgentVersion = 4u;
     constexpr uint32_t kSharedMemSize = 32u * 1024u * 1024u; // 32 MB
     constexpr uint32_t kHeaderSize = 65536u;                 // 64 KB
     constexpr uint32_t kRingCapacity = kSharedMemSize - kHeaderSize;
@@ -25,6 +25,8 @@ namespace tvagent
         ExitException = 6,
         ExitUnsupportedInsn = 7,
         ExitInvalidState = 8,
+        ExitHandoffUnwind = 9,
+        ExitHandoffBlockingApi = 10,
     };
 
     enum RingRecordType : uint8_t
@@ -95,6 +97,10 @@ namespace tvagent
         volatile ULONG64 activeApiTarget; // non-zero while agent is executing a skipped native API
         volatile ULONG64 arenaBase;       // RWX relocated-instruction arena base in target process
         volatile ULONG64 arenaSize;       // RWX arena size in bytes
+        uint64_t handoffReturnIp;         // normal return IP when agent yields for native SEH/unwind or blocking API
+        uint64_t handoffTarget;           // API target IP when ExitHandoffUnwind / ExitHandoffBlockingApi triggers
+        uint32_t handoffApiRowId;         // trace row ID associated with the active blocking API call
+        uint32_t handoffPad;
     };
 #pragma pack(pop)
 

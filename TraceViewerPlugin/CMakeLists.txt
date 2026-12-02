@@ -20,6 +20,7 @@ add_library(TraceViewerPlugin SHARED
     src/AgentShared.h
     src/BridgeProtocol.h
     src/CodePageCache.h
+    src/X64Decoder.h
     src/ModuleCache.h
     src/ModuleCache.cpp
     src/PipeClient.h

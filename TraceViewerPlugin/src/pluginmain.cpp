@@ -230,7 +230,10 @@ namespace
 
         if (g_fastTracer && g_fastTracer->StartTrace(fcfg))
         {
-            _plugin_logputs("[TraceViewerPlugin] Safe TitanEngine trace started.");
+            DEBUG_ENGINE eng = DbgGetDebugEngine();
+            const char* engName = (eng == DebugEngineTitanEngine) ? "TitanEngine" : (eng == DebugEngineGleeBug ? "GleeBug" : "Static");
+            _plugin_logprintf("[TraceViewerPlugin] Safe Fast-Callback trace started (engine=%s, max=%u [0=Unlim], stop=0x%llX, skipSys=%d).\n",
+                engName, fcfg.maxSteps, static_cast<unsigned long long>(fcfg.stopAddress), fcfg.skipSystemDlls ? 1 : 0);
             SendDebugStatePacket();
         }
     }
@@ -238,7 +241,7 @@ namespace
     void StopAllTraces()
     {
         if (g_agentHost) g_agentHost->RequestStopFromUser();
-        if (g_fastTracer) g_fastTracer->RequestStop();
+        if (g_fastTracer) g_fastTracer->RequestStopFromUser();
     }
 
     void cbTraceExecute(CBTYPE, void* callbackInfo)
@@ -311,6 +314,14 @@ namespace
     void cbLoadUnloadDll(CBTYPE, void*)
     {
         g_moduleCache.Refresh();
+        if (g_fastTracer && g_fastTracer->IsTracing())
+            g_fastTracer->OnModulesChanged();
+    }
+
+    void cbDebugEvent(CBTYPE, void* callbackInfo)
+    {
+        if (g_agentHost)
+            g_agentHost->OnDebugEvent(static_cast<const PLUG_CB_DEBUGEVENT*>(callbackInfo));
     }
 
     void cbMenuEntry(CBTYPE, void* callbackInfo)
@@ -472,6 +483,23 @@ namespace
             g_agentHost->LogDetailedStatus();
         return true;
     }
+
+    bool cmdTvThreads(int, char**)
+    {
+        if (!DbgIsDebugging())
+        {
+            _plugin_logputs("[TraceViewerPlugin] Not debugging.");
+            return false;
+        }
+        if (DbgIsRunning())
+        {
+            _plugin_logputs("[TraceViewerPlugin] Debuggee is running; pause first before running tvthreads.");
+            return false;
+        }
+        if (g_agentHost)
+            g_agentHost->DumpProcessThreadsSummary();
+        return true;
+    }
 }
 
 extern "C" __declspec(dllexport) bool pluginit(PLUG_INITSTRUCT* initStruct)
@@ -496,6 +524,7 @@ extern "C" __declspec(dllexport) bool pluginit(PLUG_INITSTRUCT* initStruct)
     _plugin_registercallback(g_pluginHandle, CB_STEPPED, cbStepped);
     _plugin_registercallback(g_pluginHandle, CB_LOADDLL, cbLoadUnloadDll);
     _plugin_registercallback(g_pluginHandle, CB_UNLOADDLL, cbLoadUnloadDll);
+    _plugin_registercallback(g_pluginHandle, CB_DEBUGEVENT, cbDebugEvent);
     _plugin_registercallback(g_pluginHandle, CB_MENUENTRY, cbMenuEntry);
 
     _plugin_registercommand(g_pluginHandle, "tvtrace", cmdTvTrace, true);
@@ -503,6 +532,7 @@ extern "C" __declspec(dllexport) bool pluginit(PLUG_INITSTRUCT* initStruct)
     _plugin_registercommand(g_pluginHandle, "tvto", cmdTvTo, true);
     _plugin_registercommand(g_pluginHandle, "tvstop", cmdTvStop, false);
     _plugin_registercommand(g_pluginHandle, "tvstatus", cmdTvStatus, false);
+    _plugin_registercommand(g_pluginHandle, "tvthreads", cmdTvThreads, false);
 
     g_pipeClient.Start([]() {
         g_moduleCache.Refresh();
@@ -520,6 +550,7 @@ extern "C" __declspec(dllexport) bool plugstop()
     _plugin_unregistercommand(g_pluginHandle, "tvto");
     _plugin_unregistercommand(g_pluginHandle, "tvstop");
     _plugin_unregistercommand(g_pluginHandle, "tvstatus");
+    _plugin_unregistercommand(g_pluginHandle, "tvthreads");
 
     StopAllTraces();
     g_agentHost.reset();
@@ -535,7 +566,7 @@ extern "C" __declspec(dllexport) void plugsetup(PLUG_SETUPSTRUCT* setupStruct)
     g_hMenuDisasm = setupStruct->hMenuDisasm;
 
     _plugin_menuaddentry(g_hMenu, MENU_TRACE_START_JIT, "Start Ultra-Fast Trace (In-Process JIT)");
-    _plugin_menuaddentry(g_hMenu, MENU_TRACE_START_SAFE, "Start Safe Debugger Trace (TitanEngine)");
+    _plugin_menuaddentry(g_hMenu, MENU_TRACE_START_SAFE, "Start Safe Debugger Trace (Fast Stepping)");
     _plugin_menuaddentry(g_hMenu, MENU_TRACE_STOP, "Stop Live Trace");
     _plugin_menuaddseparator(g_hMenu);
     _plugin_menuaddentry(g_hMenu, MENU_SET_MAX_STEPS, "Set Max Steps (Current: Unlimited)...");

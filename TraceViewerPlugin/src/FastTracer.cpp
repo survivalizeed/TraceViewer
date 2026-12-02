@@ -1,5 +1,6 @@
 #include "FastTracer.h"
 #include "_scriptapi_debug.h"
+#include "_scriptapi_module.h"
 #include <algorithm>
 #include <cctype>
 #include <cstdio>
@@ -10,7 +11,7 @@ namespace tvbridge
 
     namespace
     {
-        constexpr DWORD kUeSingleShoot = 1;
+        constexpr DWORD kUeBreakPoint = 0; // persistent software BP (singleshoot = false)
         using TitanStepFn = void(__stdcall*)(void(*traceCallBack)());
         using TitanSetBpxFn = bool(__stdcall*)(ULONG_PTR bpxAddress, DWORD bpxType, void(*bpxCallBack)());
         using TitanDeleteBpxFn = bool(__stdcall*)(ULONG_PTR bpxAddress);
@@ -45,6 +46,7 @@ namespace tvbridge
             static TitanApi api;
             return api;
         }
+
         inline uint64_t ReadGprByIdx(const CONTEXT& ctx, uint8_t idx)
         {
             switch (idx)
@@ -118,386 +120,58 @@ namespace tvbridge
             }
         }
 
-        struct DecodedMemDetails
+        bool HasEnabledUserBpAt(duint addr)
         {
-            FastTracer::MemKind kind = FastTracer::MemKind::SlowFallback;
-            bool needSlow = true;
-            bool ripRel = false;
-            bool hasBase = false;
-            bool hasIndex = false;
-            bool hasSrcReg = false;
-            bool hasImmWrite = false;
-            uint8_t baseReg = 0;
-            uint8_t indexReg = 0;
-            uint8_t srcReg = 0;
-            uint8_t scale = 1;
-            int64_t disp = 0;
-            int64_t immVal = 0;
-        };
+            if (addr == 0)
+                return false;
+            if (DbgFunctions() && DbgFunctions()->GetBridgeBp)
+            {
+                BRIDGEBP bp{};
+                if (DbgFunctions()->GetBridgeBp(bp_normal, addr, &bp) && bp.enabled)
+                    return true;
+                if (DbgFunctions()->GetBridgeBp(bp_hardware, addr, &bp) && bp.enabled)
+                    return true;
+                return false;
+            }
+            return (DbgGetBpxTypeAt(addr) & (bp_normal | bp_hardware)) != 0;
+        }
 
-        DecodedMemDetails DecodeSimpleX64Mem(const uint8_t* bytes, uint8_t len, bool isCall, uint8_t memSize)
+        bool IsRepStringInstruction(const uint8_t* bytes, uint8_t len)
         {
-            DecodedMemDetails d{};
-            if (len == 0) return d;
-
+            bool hasRep = false;
             size_t i = 0;
-            uint8_t rex = 0;
-            bool hasSegOverride = false;
-            bool addr32 = false;
-            bool has66 = false;
-            bool hasPrefix = true;
-
-            while (i < len && hasPrefix)
+            while (i < len)
             {
                 uint8_t b = bytes[i];
-                switch (b)
+                if (b == 0xF2 || b == 0xF3)
                 {
-                    case 0x64: case 0x65: case 0x26: case 0x2E: case 0x36: case 0x3E:
-                        hasSegOverride = true;
-                        ++i;
-                        break;
-                    case 0x67:
-                        addr32 = true;
-                        ++i;
-                        break;
-                    case 0x66:
-                        has66 = true;
-                        ++i;
-                        break;
-                    case 0xF0: case 0xF2: case 0xF3:
-                        ++i;
-                        break;
-                    default:
-                        hasPrefix = false;
-                        break;
-                }
-            }
-
-            if (i < len && (bytes[i] & 0xF0) == 0x40)
-                rex = bytes[i++];
-
-            if (i >= len) return d;
-            uint8_t op = bytes[i++];
-            uint8_t rexB = (rex & 1) ? 8 : 0;
-            uint8_t rexX = (rex & 2) ? 8 : 0;
-            uint8_t rexR = (rex & 4) ? 8 : 0;
-
-            // Direct stack operations without ModRM
-            if (op >= 0x50 && op <= 0x57)
-            {
-                d.kind = FastTracer::MemKind::PushReg;
-                d.srcReg = static_cast<uint8_t>((op - 0x50) | rexB);
-                d.hasSrcReg = true;
-                d.needSlow = false;
-                return d;
-            }
-            if (op == 0x6A && i < len)
-            {
-                d.kind = FastTracer::MemKind::PushImm;
-                d.immVal = static_cast<int8_t>(bytes[i]);
-                d.hasImmWrite = true;
-                d.needSlow = false;
-                return d;
-            }
-            if (op == 0x68 && i + 4 <= len)
-            {
-                int32_t imm32 = 0;
-                std::memcpy(&imm32, bytes + i, 4);
-                d.kind = FastTracer::MemKind::PushImm;
-                d.immVal = imm32;
-                d.hasImmWrite = true;
-                d.needSlow = false;
-                return d;
-            }
-            if (op == 0x9C)
-            {
-                // pushfq (write value unknown directly without full rflags recomputation -> defer 8 bytes read)
-                d.kind = FastTracer::MemKind::ModRmWrite;
-                d.hasImmWrite = false;
-                d.needSlow = true; // fallback handles pushfq safely
-                return d;
-            }
-            if ((op >= 0x58 && op <= 0x5F) || op == 0x9D)
-            {
-                d.kind = FastTracer::MemKind::Pop;
-                d.needSlow = false;
-                return d;
-            }
-            if (op == 0xE8)
-            {
-                d.kind = FastTracer::MemKind::Call;
-                d.needSlow = false;
-                return d;
-            }
-            if (op == 0xC3 || op == 0xC2 || op == 0xCB || op == 0xCA)
-            {
-                d.kind = FastTracer::MemKind::Ret;
-                d.needSlow = false;
-                return d;
-            }
-
-            if (hasSegOverride || addr32 || op == 0xC4 || op == 0xC5 || op == 0x62)
-                return d;
-
-            bool twoByte = false;
-            if (op == 0x0F)
-            {
-                if (i >= len) return d;
-                twoByte = true;
-                op = bytes[i++];
-                if (op == 0x38 || op == 0x3A)
-                    return d;
-            }
-
-            bool hasModRm = false;
-            bool isMemWrite = false;
-            bool isMemRead = false;
-            bool regIsMemDestCheck = false;
-            bool canUseSrcRegFastWrite = false;
-            bool checkImmWrite = false;
-            uint8_t immSize = 0;
-
-            if (!twoByte)
-            {
-                if (op == 0x8D) // LEA: computes EA, no memory access
-                {
-                    d.kind = FastTracer::MemKind::None;
-                    d.needSlow = false;
-                    return d;
-                }
-                if (op == 0x88 || op == 0x89)
-                {
-                    hasModRm = true;
-                    isMemWrite = true;
-                    canUseSrcRegFastWrite = true;
-                }
-                else if (op == 0x8A || op == 0x8B || op == 0x63) // MOV r, r/m ; MOVSXD
-                {
-                    hasModRm = true;
-                    isMemRead = true;
-                }
-                else if (op == 0xC6)
-                {
-                    hasModRm = true;
-                    isMemWrite = true;
-                    checkImmWrite = true;
-                    immSize = 1;
-                }
-                else if (op == 0xC7)
-                {
-                    hasModRm = true;
-                    isMemWrite = true;
-                    checkImmWrite = true;
-                    immSize = has66 && !(rex & 8) ? 2 : 4;
-                }
-                else if (op == 0x86 || op == 0x87) // XCHG
-                {
-                    hasModRm = true;
-                    isMemRead = true;
-                    isMemWrite = true;
-                }
-                else if (op == 0x38 || op == 0x39 || op == 0x3A || op == 0x3B || op == 0x84 || op == 0x85)
-                {
-                    hasModRm = true;
-                    isMemRead = true;
-                }
-                else if (op <= 0x3F && (op & 0x04) == 0)
-                {
-                    hasModRm = true;
-                    if ((op & 0x02) == 0) { isMemRead = true; isMemWrite = true; }
-                    else { isMemRead = true; }
-                }
-                else if (op >= 0x80 && op <= 0x83)
-                {
-                    hasModRm = true;
-                    regIsMemDestCheck = true;
-                }
-                else if (op == 0xC0 || op == 0xC1 || (op >= 0xD0 && op <= 0xD3))
-                {
-                    hasModRm = true;
-                    isMemRead = true;
-                    isMemWrite = true;
-                }
-                else if (op == 0xF6 || op == 0xF7)
-                {
-                    hasModRm = true;
-                    if (i < len && ((bytes[i] >> 3) & 7) <= 1) isMemRead = true;
-                    else { isMemRead = true; isMemWrite = true; }
-                }
-                else if (op == 0xFE || op == 0xFF)
-                {
-                    hasModRm = true;
-                    uint8_t regField = (i < len) ? ((bytes[i] >> 3) & 7) : 7;
-                    if (regField <= 1) { isMemRead = true; isMemWrite = true; }
-                    else if (regField == 2 || regField == 4) { isMemRead = true; }
-                    else if (regField == 6) { return d; } // push [mem]
-                    else return d;
-                }
-                else if (op == 0x69 || op == 0x6B)
-                {
-                    hasModRm = true;
-                    isMemRead = true;
-                }
-                else
-                {
-                    return d;
-                }
-            }
-            else
-            {
-                if (op == 0xB6 || op == 0xB7 || op == 0xBE || op == 0xBF || op == 0xAF ||
-                    (op >= 0x40 && op <= 0x4F) || op == 0xBC || op == 0xBD || op == 0xA3)
-                {
-                    hasModRm = true;
-                    isMemRead = true;
-                }
-                else if (op == 0xAB || op == 0xB3 || op == 0xBB || op == 0xB0 || op == 0xB1 || op == 0xC0 || op == 0xC1)
-                {
-                    hasModRm = true;
-                    isMemRead = true;
-                    isMemWrite = true;
-                }
-                else if (op >= 0x90 && op <= 0x9F) // SETcc
-                {
-                    hasModRm = true;
-                    isMemWrite = true;
-                }
-                else
-                {
-                    return d;
-                }
-            }
-
-            if (!hasModRm || i >= len) return d;
-
-            uint8_t modrm = bytes[i++];
-            uint8_t mod = (modrm >> 6) & 3;
-            uint8_t regField = (modrm >> 3) & 7;
-            uint8_t rm = modrm & 7;
-
-            if (regIsMemDestCheck)
-            {
-                if (regField == 7) isMemRead = true;
-                else { isMemRead = true; isMemWrite = true; }
-            }
-
-            if (mod == 3)
-            {
-                if (isCall && !twoByte && op == 0xFF && regField == 2)
-                {
-                    d.kind = FastTracer::MemKind::CallIndirectReg;
-                    d.srcReg = rm | rexB;
-                    d.hasSrcReg = true;
-                    d.needSlow = false;
-                }
-                else
-                {
-                    d.kind = FastTracer::MemKind::None;
-                    d.needSlow = false;
-                }
-                return d;
-            }
-
-            if (rm == 4)
-            {
-                if (i >= len) return d;
-                uint8_t sib = bytes[i++];
-                uint8_t ss = (sib >> 6) & 3;
-                uint8_t idx = ((sib >> 3) & 7) | rexX;
-                uint8_t base = (sib & 7) | rexB;
-
-                if (idx != 4)
-                {
-                    d.hasIndex = true;
-                    d.indexReg = idx;
-                    d.scale = static_cast<uint8_t>(1u << ss);
-                }
-
-                if ((base & 7) == 5 && mod == 0)
-                {
-                    d.hasBase = false;
-                    mod = 2;
-                }
-                else
-                {
-                    d.hasBase = true;
-                    d.baseReg = base;
-                }
-            }
-            else if (mod == 0 && rm == 5)
-            {
-                d.ripRel = true;
-                if (i + 4 > len) return d;
-                int32_t d32 = 0;
-                std::memcpy(&d32, bytes + i, 4);
-                d.disp = d32;
-                i += 4;
-            }
-            else
-            {
-                d.hasBase = true;
-                d.baseReg = rm | rexB;
-            }
-
-            if (!d.ripRel)
-            {
-                if (mod == 1)
-                {
-                    if (i + 1 > len) return d;
-                    d.disp = static_cast<int8_t>(bytes[i]);
+                    hasRep = true;
                     ++i;
                 }
-                else if (mod == 2)
+                else if (b == 0x66 || b == 0x67 || b == 0x26 || b == 0x2E || b == 0x36 ||
+                         b == 0x3E || b == 0x64 || b == 0x65 || b == 0xF0)
                 {
-                    if (i + 4 > len) return d;
-                    int32_t d32 = 0;
-                    std::memcpy(&d32, bytes + i, 4);
-                    d.disp = d32;
-                    i += 4;
-                }
-            }
-
-            if (isCall)
-            {
-                d.kind = FastTracer::MemKind::CallIndirectMem;
-                d.needSlow = false;
-                return d;
-            }
-
-            if (isMemRead && isMemWrite) d.kind = FastTracer::MemKind::ModRmRmw;
-            else if (isMemWrite) d.kind = FastTracer::MemKind::ModRmWrite;
-            else if (isMemRead) d.kind = FastTracer::MemKind::ModRmRead;
-            else return d;
-
-            if (canUseSrcRegFastWrite && !(op == 0x88 && rex == 0 && regField >= 4))
-            {
-                d.srcReg = static_cast<uint8_t>(regField | rexR);
-                d.hasSrcReg = true;
-            }
-
-            if (checkImmWrite && regField == 0 && i + immSize <= len)
-            {
-                int64_t iv = 0;
-                if (immSize == 1) iv = static_cast<int8_t>(bytes[i]);
-                else if (immSize == 2)
-                {
-                    int16_t v16 = 0;
-                    std::memcpy(&v16, bytes + i, 2);
-                    iv = v16;
+                    ++i;
                 }
                 else
                 {
-                    int32_t v32 = 0;
-                    std::memcpy(&v32, bytes + i, 4);
-                    iv = v32;
+                    break;
                 }
-                d.immVal = iv;
-                d.hasImmWrite = true;
             }
+            if (!hasRep || i >= len)
+                return false;
+            if ((bytes[i] & 0xF0) == 0x40)
+            {
+                if (++i >= len)
+                    return false;
+            }
+            uint8_t op = bytes[i];
+            return (op >= 0xA4 && op <= 0xA7) || (op >= 0xAA && op <= 0xAF);
+        }
 
-            (void)memSize;
-            d.needSlow = false;
-            return d;
+        bool DbgMemReadCallback(uint64_t addr, void* buf, size_t len)
+        {
+            return DbgMemRead(static_cast<duint>(addr), buf, static_cast<duint>(len));
         }
     }
 
@@ -540,11 +214,160 @@ namespace tvbridge
         m_stopRequested.store(true, std::memory_order_release);
     }
 
+    void FastTracer::RequestStopFromUser()
+    {
+        RequestStop();
+        if (!m_tracing.load(std::memory_order_acquire))
+            return;
+
+        if (m_titanActive.load(std::memory_order_acquire) &&
+            m_titanSkipRetAddr.load(std::memory_order_acquire) != 0 &&
+            DbgIsDebugging() && DbgIsRunning())
+        {
+            _plugin_logputs("[TraceViewerPlugin] Safe tracer waiting on native API return; pausing debuggee...");
+            Script::Debug::Pause();
+        }
+    }
+
+    void FastTracer::OnModulesChanged()
+    {
+        m_modulesDirty.store(true, std::memory_order_release);
+    }
+
+    void FastTracer::RefreshFastSnapshots()
+    {
+        m_modulesDirty.store(false, std::memory_order_release);
+        m_moduleCache.Refresh();
+
+        m_fastModules.clear();
+        BridgeList<Script::Module::ModuleInfo> modList;
+        if (Script::Module::GetList(&modList))
+        {
+            int cnt = modList.Count();
+            m_fastModules.reserve(static_cast<size_t>(cnt));
+            for (int i = 0; i < cnt; ++i)
+            {
+                const auto& m = modList[i];
+                FastModRange r{};
+                r.base = m.base;
+                r.end = m.base + m.size;
+                r.isSystem = m_moduleCache.IsSystemAddress(m.base);
+                m_fastModules.push_back(r);
+            }
+            std::sort(m_fastModules.begin(), m_fastModules.end(), [](const FastModRange& a, const FastModRange& b) {
+                return a.base < b.base;
+            });
+        }
+        m_fastMainBase = m_moduleCache.MainBase();
+        m_fastMainEnd = m_fastMainBase + m_moduleCache.MainSize();
+        m_lastModBase = 0;
+        m_lastModEnd = 0;
+        m_lastModSkip = false;
+
+        m_userBps.clear();
+        {
+            BPMAP bpmap{};
+            if (DbgGetBpList(bp_normal, &bpmap) > 0 && bpmap.bp)
+            {
+                for (int i = 0; i < bpmap.count; ++i)
+                {
+                    if (bpmap.bp[i].enabled)
+                        m_userBps.push_back(bpmap.bp[i].addr);
+                }
+                BridgeFree(bpmap.bp);
+            }
+            if (DbgGetBpList(bp_hardware, &bpmap) > 0 && bpmap.bp)
+            {
+                for (int i = 0; i < bpmap.count; ++i)
+                {
+                    if (bpmap.bp[i].enabled)
+                        m_userBps.push_back(bpmap.bp[i].addr);
+                }
+                BridgeFree(bpmap.bp);
+            }
+        }
+
+        m_tebBase = 0;
+        if (m_hThread)
+        {
+            using NtQitFn = LONG(NTAPI*)(HANDLE, ULONG, PVOID, ULONG, PULONG);
+            HMODULE hNtdll = GetModuleHandleW(L"ntdll.dll");
+            auto pNtQit = hNtdll ? reinterpret_cast<NtQitFn>(GetProcAddress(hNtdll, "NtQueryInformationThread")) : nullptr;
+            struct ThreadBasicInfo { LONG ExitStatus; ULONG Pad0; uint64_t TebBaseAddress; uint64_t ClientId[2]; ULONG_PTR AffinityMask; LONG Priority; LONG BasePriority; };
+            ThreadBasicInfo tbi{};
+            if (pNtQit && pNtQit(m_hThread, 0, &tbi, sizeof(tbi), nullptr) == 0 && tbi.TebBaseAddress >= 0x10000)
+                m_tebBase = tbi.TebBaseAddress;
+        }
+    }
+
+    bool FastTracer::ShouldSkipFast(duint addr)
+    {
+        if (m_modulesDirty.load(std::memory_order_acquire))
+            RefreshFastSnapshots();
+
+        if (m_config.skipNonMainModule && m_fastMainBase != 0)
+        {
+            if (addr < m_fastMainBase || addr >= m_fastMainEnd)
+                return true;
+        }
+        if (!m_config.skipSystemDlls)
+            return false;
+
+        if (addr >= m_lastModBase && addr < m_lastModEnd)
+            return m_lastModSkip;
+
+        auto it = std::upper_bound(m_fastModules.begin(), m_fastModules.end(), addr,
+            [](duint a, const FastModRange& m) { return a < m.base; });
+        if (it != m_fastModules.begin())
+        {
+            --it;
+            if (addr >= it->base && addr < it->end)
+            {
+                m_lastModBase = it->base;
+                m_lastModEnd = it->end;
+                m_lastModSkip = it->isSystem;
+                return it->isSystem;
+            }
+        }
+        return false;
+    }
+
+    bool FastTracer::IsUserBpFast(duint addr) const
+    {
+        for (duint bp : m_userBps)
+        {
+            if (bp == addr)
+                return true;
+        }
+        return false;
+    }
+
+    bool FastTracer::PageHasUserBp(duint pageBase) const
+    {
+        duint pageEnd = pageBase + CodePageCache::kPageSize;
+        for (duint bp : m_userBps)
+        {
+            if (bp >= pageBase && bp < pageEnd)
+                return true;
+        }
+        return false;
+    }
+
+    void FastTracer::InvalidateCodeAndL1(duint addr)
+    {
+        m_codeCache.InvalidateAddress(addr);
+        size_t slot = ((addr >> 1) ^ (addr >> 13)) & (kL1InstrSize - 1);
+        if (m_l1Instr[slot].cip == addr)
+            m_l1Instr[slot] = {};
+    }
+
     void FastTracer::BeginBatchBuffer()
     {
         m_wireBuf.clear();
         m_wireBuf.resize(sizeof(FrameHeader) + 8, 0);
         m_batchRowCount = 0;
+        m_pendingApiRowInWireBuf = false;
+        m_pendingApiCommentLenOff = 0;
     }
 
     void FastTracer::ResolvePendingMemWrite(HANDLE hProc)
@@ -562,6 +385,7 @@ namespace tvbridge
 
     void FastTracer::FlushBatch()
     {
+        m_pendingApiRowInWireBuf = false;
         if (m_batchRowCount == 0 || m_wireBuf.size() < sizeof(FrameHeader) + 8)
             return;
 
@@ -583,6 +407,35 @@ namespace tvbridge
         m_lastFlushTick = GetTickCount64();
     }
 
+    void FastTracer::AppendApiReturnToLastRow(uint64_t raxVal)
+    {
+        char retBuf[40]{};
+        int addLen = std::snprintf(retBuf, sizeof(retBuf), " -> RAX=0x%llX", static_cast<unsigned long long>(raxVal));
+        if (addLen <= 0)
+        {
+            m_pendingApiRowInWireBuf = false;
+            return;
+        }
+
+        if (m_pendingApiRowInWireBuf && m_pendingApiCommentLenOff + 2 <= m_wireBuf.size())
+        {
+            uint16_t oldLen = 0;
+            std::memcpy(&oldLen, m_wireBuf.data() + m_pendingApiCommentLenOff, 2);
+            if (m_pendingApiCommentLenOff + 2 + oldLen == m_wireBuf.size() &&
+                static_cast<size_t>(oldLen) + static_cast<size_t>(addLen) <= 65535u)
+            {
+                uint16_t newLen = static_cast<uint16_t>(oldLen + static_cast<size_t>(addLen));
+                std::memcpy(m_wireBuf.data() + m_pendingApiCommentLenOff, &newLen, 2);
+                AppendBytes(m_wireBuf, retBuf, static_cast<size_t>(addLen));
+                m_pendingApiRowInWireBuf = false;
+                return;
+            }
+        }
+
+        m_pendingApiRowInWireBuf = false;
+        SendAnnotation(m_lastApiRowId, true, retBuf + 1);
+    }
+
     void FastTracer::SendAnnotation(uint32_t rowId, bool appendMode, const std::string& text)
     {
         std::vector<uint8_t> payload;
@@ -596,73 +449,104 @@ namespace tvbridge
 
     const FastTracer::CachedInstr& FastTracer::GetOrDecodeInstr(HANDLE hProc, duint cip)
     {
+        size_t l1Slot = ((cip >> 1) ^ (cip >> 13)) & (kL1InstrSize - 1);
+        const auto& l1 = m_l1Instr[l1Slot];
+        if (l1.cip == cip && l1.ptr != nullptr)
+            return *l1.ptr;
+
         uint8_t opBuf[16]{};
         size_t readBytes = 0;
-        m_codeCache.ReadCode(hProc, cip, opBuf, 15, readBytes);
+        auto dbgRead = PageHasUserBp(cip & ~static_cast<duint>(CodePageCache::kPageMask)) ? &DbgMemReadCallback : nullptr;
+        m_codeCache.ReadCode(hProc, cip, opBuf, 15, readBytes, dbgRead);
 
         uint64_t sig = 0;
         if (readBytes > 0)
             std::memcpy(&sig, opBuf, std::min<size_t>(readBytes, 8));
 
         auto it = m_instrCache.find(cip);
-        if (it != m_instrCache.end() && it->second.opSig == sig && it->second.length > 0)
+        if (it != m_instrCache.end() && it->second.opSig == sig && it->second.dec.length > 0)
+        {
+            m_l1Instr[l1Slot] = { cip, &it->second };
             return it->second;
+        }
 
         CachedInstr ci{};
         ci.opSig = sig;
         if (readBytes > 0)
             std::memcpy(ci.opcodes, opBuf, std::min<size_t>(readBytes, 15));
 
-        BASIC_INSTRUCTION_INFO basic{};
-        const auto* funcs = DbgFunctions();
-        if (funcs && funcs->DisasmFast && funcs->DisasmFast(ci.opcodes, cip, &basic) && basic.size > 0)
+        ci.dec = tvagent::DecodeX64Instruction(ci.opcodes, static_cast<uint8_t>(std::min<size_t>(readBytes, 15)));
+        if (ci.dec.valid && ci.dec.length > 0)
         {
-            ci.length = static_cast<uint8_t>(std::clamp(basic.size, 1, 15));
-            ci.isCall = basic.call;
-            ci.isBranch = basic.branch;
-            ci.hasMem = (basic.type & TYPE_MEMORY) != 0;
-            ci.memSize = ci.hasMem ? MemorySizeToBytes(basic.memory.size) : 8;
-            ci.directTarget = basic.addr;
-
-            DecodedMemDetails dm = DecodeSimpleX64Mem(ci.opcodes, ci.length, ci.isCall, ci.memSize);
-            ci.needSlowMemEval = dm.needSlow;
-            ci.memKind = dm.kind;
-            ci.memRipRel = dm.ripRel;
-            ci.hasBase = dm.hasBase;
-            ci.hasIndex = dm.hasIndex;
-            ci.hasSrcReg = dm.hasSrcReg;
-            ci.hasImmWrite = dm.hasImmWrite;
-            ci.baseReg = dm.baseReg;
-            ci.indexReg = dm.indexReg;
-            ci.srcReg = dm.srcReg;
-            ci.scale = dm.scale;
-            ci.disp = dm.disp;
-            ci.immVal = dm.immVal;
+            using tvagent::FlowKind;
+            ci.isCall = (ci.dec.flow == FlowKind::CallRel ||
+                         ci.dec.flow == FlowKind::CallIndirectReg ||
+                         ci.dec.flow == FlowKind::CallIndirectMem);
+            ci.isBranch = (ci.dec.flow == FlowKind::JmpRel ||
+                           ci.dec.flow == FlowKind::JccRel ||
+                           ci.dec.flow == FlowKind::Jrcxz ||
+                           ci.dec.flow == FlowKind::Loop ||
+                           ci.dec.flow == FlowKind::Loope ||
+                           ci.dec.flow == FlowKind::Loopne ||
+                           ci.dec.flow == FlowKind::JmpIndirectReg ||
+                           ci.dec.flow == FlowKind::JmpIndirectMem);
+            ci.directTarget = (ci.dec.flow == FlowKind::CallRel)
+                ? static_cast<duint>(static_cast<int64_t>(cip + ci.dec.length) + ci.dec.imm)
+                : 0;
+            ci.isRepString = IsRepStringInstruction(ci.opcodes, ci.dec.length);
+            ci.useSlowFallback = false;
         }
         else
         {
-            ci.length = static_cast<uint8_t>(std::max<size_t>(1, std::min<size_t>(readBytes, 15)));
-            ci.needSlowMemEval = true;
-            ci.memKind = MemKind::SlowFallback;
+            ci.useSlowFallback = true;
+            BASIC_INSTRUCTION_INFO basic{};
+            const auto* funcs = DbgFunctions();
+            if (funcs && funcs->DisasmFast && funcs->DisasmFast(ci.opcodes, cip, &basic) && basic.size > 0)
+            {
+                ci.dec.length = static_cast<uint8_t>(std::clamp(basic.size, 1, 15));
+                ci.isCall = basic.call;
+                ci.isBranch = basic.branch;
+                ci.fallbackMemSize = (basic.type & TYPE_MEMORY) ? MemorySizeToBytes(basic.memory.size) : 8;
+                ci.directTarget = basic.addr;
+            }
+            else
+            {
+                ci.dec.length = static_cast<uint8_t>(std::max<size_t>(1, std::min<size_t>(readBytes, 15)));
+            }
         }
 
         if (m_instrCache.size() > 131072)
+        {
             m_instrCache.clear();
+            m_l1Instr.fill({});
+        }
 
-        return m_instrCache.insert_or_assign(cip, ci).first->second;
+        auto inserted = m_instrCache.insert_or_assign(cip, ci).first;
+        m_l1Instr[l1Slot] = { cip, &inserted->second };
+        return inserted->second;
     }
 
-    uint64_t FastTracer::EvalMemAddress(const CachedInstr& instr, const CONTEXT& ctx, duint cip) const
+    uint64_t FastTracer::EvalMemAddress(const tvagent::DecodedX64& dec, const CONTEXT& ctx, duint cip) const
     {
-        if (instr.memRipRel)
-            return static_cast<uint64_t>(static_cast<int64_t>(cip) + static_cast<int64_t>(instr.length) + instr.disp);
-
-        int64_t ea = instr.disp;
-        if (instr.hasBase)
-            ea += static_cast<int64_t>(ReadGprByIdx(ctx, instr.baseReg));
-        if (instr.hasIndex)
-            ea += static_cast<int64_t>(ReadGprByIdx(ctx, instr.indexReg)) * static_cast<int64_t>(instr.scale);
-        return static_cast<uint64_t>(ea);
+        uint64_t baseOffset = 0;
+        if (dec.isRipRelative)
+        {
+            baseOffset = static_cast<uint64_t>(static_cast<int64_t>(cip) + static_cast<int64_t>(dec.length) + static_cast<int64_t>(dec.ripDisp32));
+        }
+        else
+        {
+            int64_t ea = dec.memDisp;
+            if (dec.hasBase)
+                ea += static_cast<int64_t>(ReadGprByIdx(ctx, dec.baseReg));
+            if (dec.hasIndex)
+                ea += static_cast<int64_t>(ReadGprByIdx(ctx, dec.indexReg)) * static_cast<int64_t>(dec.scale);
+            baseOffset = static_cast<uint64_t>(ea);
+        }
+        if (dec.addr32)
+            baseOffset &= 0xFFFFFFFFULL;
+        if (dec.segOverride == tvagent::SegOverride::GS && m_tebBase != 0)
+            return m_tebBase + baseOffset;
+        return baseOffset;
     }
 
     std::string FastTracer::FormatArgWithOptionalString(HANDLE hProc, uint64_t val) const
@@ -769,8 +653,14 @@ namespace tvbridge
         const std::string& targetName = ResolveApiName(target);
         uint64_t stackArg0Off = postEntry ? 0x28 : 0x20;
         uint64_t stackArg1Off = postEntry ? 0x30 : 0x28;
-        uint64_t a5 = ReadRemoteScalar(hProc, ctx.Rsp + stackArg0Off, 8);
-        uint64_t a6 = ReadRemoteScalar(hProc, ctx.Rsp + stackArg1Off, 8);
+        uint64_t stackArgs[2]{};
+        if (hProc && ctx.Rsp >= 0x10000)
+        {
+            SIZE_T gotStack = 0;
+            ReadProcessMemory(hProc, reinterpret_cast<LPCVOID>(ctx.Rsp + stackArg0Off), stackArgs, sizeof(stackArgs), &gotStack);
+        }
+        uint64_t a5 = stackArgs[0];
+        uint64_t a6 = stackArgs[1];
 
         std::string out;
         out.reserve(192);
@@ -800,7 +690,7 @@ namespace tvbridge
         return out;
     }
 
-    bool FastTracer::RecordAndCheckStep(duint cip, bool fromTraceCallback, bool& outShouldStopStepLoop, bool isFirstStep)
+    bool FastTracer::RecordAndCheckStep(duint cip, bool fromTraceCallback, bool& outShouldStopStepLoop, bool isFirstStep, const CONTEXT* preFetchedCtx)
     {
         outShouldStopStepLoop = false;
 
@@ -830,31 +720,38 @@ namespace tvbridge
             return false;
         }
 
-        CONTEXT ctx{};
-        ctx.ContextFlags = CONTEXT_INTEGER | CONTEXT_CONTROL;
-        if (m_config.captureXmm)
-            ctx.ContextFlags |= CONTEXT_FLOATING_POINT;
-
-        if (!GetThreadContext(hThread, &ctx))
+        CONTEXT localCtx{};
+        const CONTEXT* ctxPtr = preFetchedCtx;
+        if (!ctxPtr)
         {
-            outShouldStopStepLoop = true;
-            return false;
+            localCtx.ContextFlags = CONTEXT_INTEGER | CONTEXT_CONTROL;
+            if (m_config.captureXmm)
+                localCtx.ContextFlags |= CONTEXT_FLOATING_POINT;
+            if (!GetThreadContext(hThread, &localCtx))
+            {
+                outShouldStopStepLoop = true;
+                return false;
+            }
+            ctxPtr = &localCtx;
         }
+        const CONTEXT& ctx = *ctxPtr;
 
         // Complete deferred write for row N before checking batch flush or appending row N+1
         ResolvePendingMemWrite(hProc);
 
-        if (m_batchRowCount >= kBatchSize || (m_batchRowCount > 0 && (GetTickCount64() - m_lastFlushTick) >= 50))
+        if (m_batchRowCount >= kBatchSize ||
+            (m_batchRowCount > 0 && (m_batchRowCount & 63u) == 0 && (GetTickCount64() - m_lastFlushTick) >= 50))
+        {
             FlushBatch();
+        }
 
         // Fallback catch: indirect jmp / push+ret into skipped DLL without a CALL instruction
-        if (!isFirstStep && (m_config.skipSystemDlls || m_config.skipNonMainModule) &&
-            m_moduleCache.ShouldSkipAddress(cip, m_config.skipSystemDlls, m_config.skipNonMainModule))
+        if (!isFirstStep && (m_config.skipSystemDlls || m_config.skipNonMainModule) && ShouldSkipFast(cip))
         {
             duint retAddr = static_cast<duint>(ReadRemoteScalar(hProc, ctx.Rsp, 8));
             if (retAddr >= 0x10000 &&
-                DbgMemIsValidReadPtr(retAddr) &&
-                !m_moduleCache.ShouldSkipAddress(retAddr, m_config.skipSystemDlls, m_config.skipNonMainModule))
+                !ShouldSkipFast(retAddr) &&
+                DbgMemIsValidReadPtr(retAddr))
             {
                 std::string apiNote = FormatApiCallComment(hProc, cip, ctx, true);
                 if (m_hasRecordedRow)
@@ -864,6 +761,8 @@ namespace tvbridge
                     SendAnnotation(m_lastApiRowId, true, apiNote);
                 }
                 m_pendingSkipRetAddr = retAddr;
+                m_skipIsRep = false;
+                m_pendingApiRowInWireBuf = false;
                 ++m_skippedApiCalls;
                 outShouldStopStepLoop = true;
                 return false;
@@ -871,26 +770,29 @@ namespace tvbridge
         }
 
         const CachedInstr& instr = GetOrDecodeInstr(hProc, cip);
+        const tvagent::DecodedX64& dec = instr.dec;
 
         // Check pre-CALL System-DLL skip BEFORE serializing so we can embed the comment directly in one pass
         bool willSkipCall = false;
         duint callRetAddr = 0;
         std::string callComment;
         duint indirectMemEa = 0;
+        duint cachedCallIndirectTarget = 0;
+        bool hasCachedCallIndirectTarget = false;
 
         if ((m_config.skipSystemDlls || m_config.skipNonMainModule) && instr.isCall)
         {
             duint callTarget = instr.directTarget;
             if (callTarget == 0)
             {
-                if (instr.memKind == MemKind::CallIndirectReg && instr.hasSrcReg)
+                if (!instr.useSlowFallback && dec.flow == tvagent::FlowKind::CallIndirectReg)
                 {
-                    callTarget = static_cast<duint>(ReadGprByIdx(ctx, instr.srcReg));
+                    callTarget = static_cast<duint>(ReadGprByIdx(ctx, dec.dstReg));
                 }
-                else if (instr.memKind == MemKind::CallIndirectMem)
+                else if (!instr.useSlowFallback && dec.flow == tvagent::FlowKind::CallIndirectMem)
                 {
-                    indirectMemEa = EvalMemAddress(instr, ctx, cip);
-                    if (instr.memRipRel)
+                    indirectMemEa = EvalMemAddress(dec, ctx, cip);
+                    if (dec.isRipRelative)
                     {
                         auto iatIt = m_iatTargetCache.find(cip);
                         if (iatIt != m_iatTargetCache.end())
@@ -908,6 +810,8 @@ namespace tvbridge
                     {
                         callTarget = static_cast<duint>(ReadRemoteScalar(hProc, indirectMemEa, 8));
                     }
+                    cachedCallIndirectTarget = callTarget;
+                    hasCachedCallIndirectTarget = (callTarget != 0);
                 }
                 else
                 {
@@ -922,11 +826,11 @@ namespace tvbridge
                 }
             }
 
-            if (callTarget != 0 && m_moduleCache.ShouldSkipAddress(callTarget, m_config.skipSystemDlls, m_config.skipNonMainModule))
+            if (callTarget != 0 && ShouldSkipFast(callTarget))
             {
                 callComment = FormatApiCallComment(hProc, callTarget, ctx, false);
                 willSkipCall = true;
-                callRetAddr = cip + instr.length;
+                callRetAddr = cip + dec.length;
             }
         }
 
@@ -937,8 +841,8 @@ namespace tvbridge
 
         AppendU32(m_wireBuf, rowId);
         AppendU64(m_wireBuf, cip);
-        AppendU8(m_wireBuf, instr.length);
-        AppendBytes(m_wireBuf, instr.opcodes, instr.length);
+        AppendU8(m_wireBuf, dec.length);
+        AppendBytes(m_wireBuf, instr.opcodes, dec.length);
 
         // Delta register emission (indices 0..17, plus 24..39 if captureXmm)
         size_t regCountPos = m_wireBuf.size();
@@ -1006,108 +910,147 @@ namespace tvbridge
             }
         };
 
-        switch (instr.memKind)
+        if (!instr.useSlowFallback)
         {
-            case MemKind::PushReg:
-                emitMem(1, 8, ctx.Rsp - 8, ReadGprByIdx(ctx, instr.srcReg), false);
-                break;
-            case MemKind::PushImm:
-                emitMem(1, 8, ctx.Rsp - 8, static_cast<uint64_t>(instr.immVal), false);
-                break;
-            case MemKind::Pop:
-                emitMem(0, 8, ctx.Rsp, ReadRemoteScalar(hProc, ctx.Rsp, 8), false);
-                break;
-            case MemKind::Call:
-            case MemKind::CallIndirectReg:
-                emitMem(1, 8, ctx.Rsp - 8, cip + instr.length, false);
-                break;
-            case MemKind::CallIndirectMem:
+            using tvagent::FlowKind;
+            using tvagent::MemAccessKind;
+            switch (dec.flow)
             {
-                uint64_t ea = indirectMemEa != 0 ? indirectMemEa : EvalMemAddress(instr, ctx, cip);
-                emitMem(0, 8, ea, ReadRemoteScalar(hProc, ea, 8), false);
-                emitMem(1, 8, ctx.Rsp - 8, cip + instr.length, false);
-                break;
-            }
-            case MemKind::Ret:
-                emitMem(0, 8, ctx.Rsp, ReadRemoteScalar(hProc, ctx.Rsp, 8), false);
-                break;
-            case MemKind::ModRmRead:
-            {
-                uint64_t ea = EvalMemAddress(instr, ctx, cip);
-                emitMem(0, instr.memSize, ea, ReadRemoteScalar(hProc, ea, instr.memSize), false);
-                break;
-            }
-            case MemKind::ModRmWrite:
-            {
-                uint64_t ea = EvalMemAddress(instr, ctx, cip);
-                if (instr.hasSrcReg)
+                case FlowKind::Pushfq:
                 {
-                    uint64_t known = MaskBySize(ReadGprByIdx(ctx, instr.srcReg), instr.memSize);
-                    emitMem(1, instr.memSize, ea, known, false);
+                    uint64_t flagsVal = MaskBySize(static_cast<uint64_t>(ctx.EFlags & ~0x100u), dec.memSize);
+                    emitMem(1, dec.memSize, ctx.Rsp - dec.memSize, flagsVal, false);
+                    break;
                 }
-                else if (instr.hasImmWrite)
+                case FlowKind::Popfq:
                 {
-                    uint64_t known = MaskBySize(static_cast<uint64_t>(instr.immVal), instr.memSize);
-                    emitMem(1, instr.memSize, ea, known, false);
+                    emitMem(0, dec.memSize, ctx.Rsp, ReadRemoteScalar(hProc, ctx.Rsp, dec.memSize), false);
+                    break;
                 }
-                else
+                case FlowKind::CallRel:
+                case FlowKind::CallIndirectReg:
                 {
-                    emitMem(1, instr.memSize, ea, 0, true);
+                    emitMem(1, 8, ctx.Rsp - 8, cip + dec.length, false);
+                    break;
                 }
-                break;
-            }
-            case MemKind::ModRmRmw:
-            {
-                uint64_t ea = EvalMemAddress(instr, ctx, cip);
-                emitMem(0, instr.memSize, ea, ReadRemoteScalar(hProc, ea, instr.memSize), false);
-                emitMem(1, instr.memSize, ea, 0, true);
-                break;
-            }
-            case MemKind::SlowFallback:
-            {
-                DISASM_INSTR dis{};
-                DbgDisasmAt(cip, &dis);
-                if (instr.isCall)
-                    emitMem(1, 8, ctx.Rsp - 8, cip + instr.length, false);
-                for (int a = 0; a < dis.argcount && a < 3; ++a)
+                case FlowKind::CallIndirectMem:
                 {
-                    if (dis.arg[a].type == arg_memory)
+                    uint64_t ea = (indirectMemEa != 0) ? indirectMemEa : EvalMemAddress(dec, ctx, cip);
+                    uint64_t targetVal = hasCachedCallIndirectTarget ? cachedCallIndirectTarget : ReadRemoteScalar(hProc, ea, 8);
+                    emitMem(0, 8, ea, targetVal, false);
+                    emitMem(1, 8, ctx.Rsp - 8, cip + dec.length, false);
+                    break;
+                }
+                case FlowKind::Ret:
+                case FlowKind::RetImm:
+                {
+                    emitMem(0, 8, ctx.Rsp, ReadRemoteScalar(hProc, ctx.Rsp, 8), false);
+                    break;
+                }
+                case FlowKind::JmpIndirectMem:
+                {
+                    uint64_t ea = EvalMemAddress(dec, ctx, cip);
+                    emitMem(0, 8, ea, ReadRemoteScalar(hProc, ea, 8), false);
+                    break;
+                }
+                case FlowKind::None:
+                default:
+                {
+                    if (dec.memKind == MemAccessKind::Push)
                     {
-                        uint64_t ea = dis.arg[a].value;
-                        uint8_t sz = instr.memSize > 0 ? instr.memSize : 8;
-                        bool isCmpOrTest = StartsWithCaseInsensitive(dis.instruction, "cmp") ||
-                                           StartsWithCaseInsensitive(dis.instruction, "test") ||
-                                           StartsWithCaseInsensitive(dis.instruction, "lea");
-                        if (!StartsWithCaseInsensitive(dis.instruction, "lea"))
-                        {
-                            if (a == 0 && !isCmpOrTest && !instr.isCall && !instr.isBranch)
-                                emitMem(1, sz, ea, 0, true);
-                            else
-                                emitMem(0, sz, ea, ReadRemoteScalar(hProc, ea, sz), false);
-                        }
+                        uint64_t ea = ctx.Rsp - dec.memSize;
+                        if (dec.hasSrcReg)
+                            emitMem(1, dec.memSize, ea, MaskBySize(ReadGprByIdx(ctx, dec.srcReg), dec.memSize), false);
+                        else if (dec.hasImmWrite)
+                            emitMem(1, dec.memSize, ea, MaskBySize(static_cast<uint64_t>(dec.memWriteImm), dec.memSize), false);
+                        else
+                            emitMem(1, dec.memSize, ea, 0, true);
+                    }
+                    else if (dec.memKind == MemAccessKind::Pop)
+                    {
+                        emitMem(0, dec.memSize, ctx.Rsp, ReadRemoteScalar(hProc, ctx.Rsp, dec.memSize), false);
+                    }
+                    else if (dec.memKind == MemAccessKind::Read)
+                    {
+                        uint64_t ea = EvalMemAddress(dec, ctx, cip);
+                        emitMem(0, dec.memSize, ea, ReadRemoteScalar(hProc, ea, dec.memSize), false);
+                    }
+                    else if (dec.memKind == MemAccessKind::Write)
+                    {
+                        uint64_t ea = EvalMemAddress(dec, ctx, cip);
+                        if (dec.hasSrcReg)
+                            emitMem(1, dec.memSize, ea, MaskBySize(ReadGprByIdx(ctx, dec.srcReg), dec.memSize), false);
+                        else if (dec.hasImmWrite)
+                            emitMem(1, dec.memSize, ea, MaskBySize(static_cast<uint64_t>(dec.memWriteImm), dec.memSize), false);
+                        else
+                            emitMem(1, dec.memSize, ea, 0, true);
+                    }
+                    else if (dec.memKind == MemAccessKind::Rmw)
+                    {
+                        uint64_t ea = EvalMemAddress(dec, ctx, cip);
+                        emitMem(0, dec.memSize, ea, ReadRemoteScalar(hProc, ea, dec.memSize), false);
+                        emitMem(1, dec.memSize, ea, 0, true);
+                    }
+                    break;
+                }
+            }
+        }
+        else
+        {
+            DISASM_INSTR dis{};
+            DbgDisasmAt(cip, &dis);
+            if (instr.isCall)
+                emitMem(1, 8, ctx.Rsp - 8, cip + dec.length, false);
+            for (int a = 0; a < dis.argcount && a < 3; ++a)
+            {
+                if (dis.arg[a].type == arg_memory)
+                {
+                    uint64_t ea = dis.arg[a].value;
+                    uint8_t sz = instr.fallbackMemSize > 0 ? instr.fallbackMemSize : 8;
+                    bool isCmpOrTest = StartsWithCaseInsensitive(dis.instruction, "cmp") ||
+                                       StartsWithCaseInsensitive(dis.instruction, "test") ||
+                                       StartsWithCaseInsensitive(dis.instruction, "lea");
+                    if (!StartsWithCaseInsensitive(dis.instruction, "lea"))
+                    {
+                        if (a == 0 && !isCmpOrTest && !instr.isCall && !instr.isBranch)
+                            emitMem(1, sz, ea, 0, true);
+                        else
+                            emitMem(0, sz, ea, ReadRemoteScalar(hProc, ea, sz), false);
                     }
                 }
-                break;
             }
-            case MemKind::None:
-            default:
-                break;
         }
+
         m_wireBuf[memCountPos] = memEmitted;
+        m_pendingApiCommentLenOff = m_wireBuf.size();
         AppendStr16(m_wireBuf, callComment);
         ++m_batchRowCount;
 
         if (willSkipCall)
         {
             m_pendingSkipRetAddr = callRetAddr;
+            m_skipIsRep = false;
+            m_pendingApiRowInWireBuf = !m_hasPendingWrite;
             m_lastApiRowId = rowId;
             ++m_skippedApiCalls;
-            FlushBatch();
             outShouldStopStepLoop = true;
+            if (m_batchRowCount >= kBatchSize && !m_hasPendingWrite)
+                FlushBatch();
             return true;
         }
 
-        if (m_batchRowCount >= kBatchSize || (GetTickCount64() - m_lastFlushTick) >= 50)
+        if (instr.isRepString && ctx.Rcx > 16 && m_titanActive.load(std::memory_order_acquire))
+        {
+            m_pendingSkipRetAddr = cip + dec.length;
+            m_skipIsRep = true;
+            m_pendingApiRowInWireBuf = false;
+            outShouldStopStepLoop = true;
+            if (m_batchRowCount >= kBatchSize && !m_hasPendingWrite)
+                FlushBatch();
+            return true;
+        }
+
+        if (m_batchRowCount >= kBatchSize || ((m_batchRowCount & 63u) == 0 && (GetTickCount64() - m_lastFlushTick) >= 50))
         {
             if (!m_hasPendingWrite)
                 FlushBatch();
@@ -1123,7 +1066,8 @@ namespace tvbridge
             return;
 
         m_titanActive.store(false, std::memory_order_release);
-        m_titanSkipRetAddr = 0;
+        m_titanSkipRetAddr.store(0, std::memory_order_release);
+        m_skipIsRep = false;
 
         if (m_hProc)
             ResolvePendingMemWrite(m_hProc);
@@ -1158,7 +1102,7 @@ namespace tvbridge
 
         double rateK = static_cast<double>(totalRows) / static_cast<double>(elapsedMs);
         duint curRip = DbgIsDebugging() ? DbgValFromString("cip") : 0;
-        _plugin_logprintf("[TraceViewerPlugin] Trace finished @ 0x%llX: %u rows in %u ms (%.1f k steps/s, %u skipped API calls) - %s\n",
+        _plugin_logprintf("[TraceViewerPlugin] Safe Trace finished @ 0x%llX: %u rows in %u ms (%.1f k steps/s, %u skipped APIs) - %s\n",
             static_cast<unsigned long long>(curRip), totalRows, elapsedMs, rateK, m_skippedApiCalls, reason ? reason : "Completed");
     }
 
@@ -1174,14 +1118,15 @@ namespace tvbridge
             return;
         }
 
-        if (DbgGetThreadId() != self->m_traceThreadId)
-        {
-            GetTitanApi().StepInto(&FastTracer::TitanStepCallback);
+        auto* de = static_cast<DEBUG_EVENT*>(GetTitanApi().GetDebugData());
+        DWORD curTid = (de && de->dwThreadId != 0) ? de->dwThreadId : DbgGetThreadId();
+        if (curTid != self->m_traceThreadId)
             return;
-        }
 
         CONTEXT ctx{};
-        ctx.ContextFlags = CONTEXT_CONTROL;
+        ctx.ContextFlags = CONTEXT_INTEGER | CONTEXT_CONTROL;
+        if (self->m_config.captureXmm)
+            ctx.ContextFlags |= CONTEXT_FLOATING_POINT;
         if (!GetThreadContext(self->m_hThread, &ctx))
         {
             self->FinishTraceCommon("GetThreadContext failed");
@@ -1191,28 +1136,37 @@ namespace tvbridge
         }
 
         duint cip = static_cast<duint>(ctx.Rip);
+        if (self->m_hasRecordedRow && self->IsUserBpFast(cip))
+        {
+            self->FinishTraceCommon("Hit user breakpoint");
+            GuiUpdateAllViews();
+            _plugin_debugpause();
+            return;
+        }
+
         bool shouldStop = false;
-        self->RecordAndCheckStep(cip, true, shouldStop, false);
+        self->RecordAndCheckStep(cip, true, shouldStop, false, &ctx);
 
         if (self->m_pendingSkipRetAddr != 0)
         {
             duint retAddr = self->m_pendingSkipRetAddr;
             self->m_pendingSkipRetAddr = 0;
 
-            bool hadUserBp = (DbgGetBpxTypeAt(retAddr) & bp_normal) != 0;
+            bool hadUserBp = HasEnabledUserBpAt(retAddr);
             if (!hadUserBp)
             {
-                if (GetTitanApi().SetBPX(retAddr, kUeSingleShoot, &FastTracer::TitanApiRetCallback))
+                if (GetTitanApi().SetBPX(retAddr, kUeBreakPoint, &FastTracer::TitanApiRetCallback))
                 {
-                    self->m_titanSkipRetAddr = retAddr;
-                    // Return WITHOUT StepInto -> runs natively through system DLL until retAddr hits!
+                    self->m_titanSkipRetAddr.store(retAddr, std::memory_order_release);
+                    // Return WITHOUT StepInto -> runs natively through system DLL / REP string loop until retAddr hits!
                     return;
                 }
-                // If SetBPX failed (e.g. non-writable page), fall back to single-stepping cleanly
+                self->m_skipIsRep = false;
                 GetTitanApi().StepInto(&FastTracer::TitanStepCallback);
                 return;
             }
-            // User already has a BP at retAddr: let TitanEngine run straight to it (CB_BREAKPOINT will close cleanly)
+            self->m_skipIsRep = false;
+            // User already has a BP at retAddr: run straight to it (CB_BREAKPOINT will close cleanly)
             return;
         }
 
@@ -1239,58 +1193,71 @@ namespace tvbridge
             return;
 
         auto* de = static_cast<DEBUG_EVENT*>(GetTitanApi().GetDebugData());
-        if (de && de->dwThreadId != self->m_traceThreadId)
-            return; // Wrong thread: keep BP armed and resume
+        if (de && de->dwThreadId != 0 && de->dwThreadId != self->m_traceThreadId)
+            return; // Wrong thread hit shared retAddr: keep persistent BP armed and resume
 
-        duint retAddr = self->m_titanSkipRetAddr;
-        self->m_titanSkipRetAddr = 0;
+        duint retAddr = self->m_titanSkipRetAddr.exchange(0, std::memory_order_acq_rel);
         if (retAddr != 0)
-            self->m_codeCache.InvalidateAddress(retAddr);
+        {
+            GetTitanApi().DeleteBPX(retAddr);
+            self->InvalidateCodeAndL1(retAddr);
+        }
 
-        // Read RAX directly from debuggee thread context to annotate CALL row
         CONTEXT ctx{};
         ctx.ContextFlags = CONTEXT_INTEGER | CONTEXT_CONTROL;
-        if (GetThreadContext(self->m_hThread, &ctx))
+        if (self->m_config.captureXmm)
+            ctx.ContextFlags |= CONTEXT_FLOATING_POINT;
+        if (!GetThreadContext(self->m_hThread, &ctx))
         {
-            char retBuf[32]{};
-            std::snprintf(retBuf, sizeof(retBuf), "-> RAX=0x%llX", static_cast<unsigned long long>(ctx.Rax));
-            self->SendAnnotation(self->m_lastApiRowId, true, retBuf);
+            self->FinishTraceCommon("GetThreadContext failed");
+            GuiUpdateAllViews();
+            _plugin_debugpause();
+            return;
         }
+
+        if (!self->m_skipIsRep)
+            self->AppendApiReturnToLastRow(ctx.Rax);
+        self->m_skipIsRep = false;
         self->m_hasPendingWrite = false;
 
         duint curCip = static_cast<duint>(ctx.Rip);
         if (self->m_stopRequested.load(std::memory_order_acquire) ||
             (self->m_config.maxSteps > 0 && self->m_rowCount.load(std::memory_order_acquire) >= self->m_config.maxSteps) ||
-            (self->m_config.stopAddress != 0 && curCip == self->m_config.stopAddress))
+            (self->m_config.stopAddress != 0 && curCip == self->m_config.stopAddress) ||
+            self->IsUserBpFast(curCip))
         {
             const char* reason = self->m_stopRequested.load(std::memory_order_acquire)
                 ? "Stopped by user"
-                : (self->m_config.stopAddress != 0 && curCip == self->m_config.stopAddress ? "Reached stop address" : "Max steps reached");
+                : (self->IsUserBpFast(curCip)
+                    ? "Hit user breakpoint"
+                    : (self->m_config.stopAddress != 0 && curCip == self->m_config.stopAddress ? "Reached stop address" : "Max steps reached"));
             self->FinishTraceCommon(reason);
             GuiUpdateAllViews();
             _plugin_debugpause();
             return;
         }
 
-        // Record retAddr step cleanly and re-arm single-stepping
+        // Record curCip cleanly and re-arm single-stepping
         bool shouldStop = false;
-        self->RecordAndCheckStep(curCip, true, shouldStop, false);
+        self->RecordAndCheckStep(curCip, true, shouldStop, false, &ctx);
 
         if (self->m_pendingSkipRetAddr != 0)
         {
             duint nextRet = self->m_pendingSkipRetAddr;
             self->m_pendingSkipRetAddr = 0;
-            bool hadUserBp = (DbgGetBpxTypeAt(nextRet) & bp_normal) != 0;
+            bool hadUserBp = HasEnabledUserBpAt(nextRet);
             if (!hadUserBp)
             {
-                if (GetTitanApi().SetBPX(nextRet, kUeSingleShoot, &FastTracer::TitanApiRetCallback))
+                if (GetTitanApi().SetBPX(nextRet, kUeBreakPoint, &FastTracer::TitanApiRetCallback))
                 {
-                    self->m_titanSkipRetAddr = nextRet;
+                    self->m_titanSkipRetAddr.store(nextRet, std::memory_order_release);
                     return;
                 }
+                self->m_skipIsRep = false;
                 GetTitanApi().StepInto(&FastTracer::TitanStepCallback);
                 return;
             }
+            self->m_skipIsRep = false;
             return;
         }
 
@@ -1310,10 +1277,11 @@ namespace tvbridge
         if (!m_tracing.load(std::memory_order_acquire) || !m_titanActive.load(std::memory_order_acquire))
             return;
 
-        if (m_titanSkipRetAddr != 0)
+        duint retAddr = m_titanSkipRetAddr.exchange(0, std::memory_order_acq_rel);
+        if (retAddr != 0)
         {
-            GetTitanApi().DeleteBPX(m_titanSkipRetAddr);
-            m_titanSkipRetAddr = 0;
+            GetTitanApi().DeleteBPX(retAddr);
+            InvalidateCodeAndL1(retAddr);
         }
 
         FinishTraceCommon(reason ? reason : "Paused externally");
@@ -1329,40 +1297,42 @@ namespace tvbridge
             return;
 
         bool shouldStop = false;
-        RecordAndCheckStep(info->cip, true, shouldStop, false);
+        RecordAndCheckStep(info->cip, true, shouldStop, false, nullptr);
         if (shouldStop)
             info->stop = true;
     }
 
     void FastTracer::TraceWorkerProc(TraceStartConfig config)
     {
-        m_moduleCache.Refresh();
-        m_codeCache.Clear();
-        m_instrCache.clear();
-        m_iatTargetCache.clear();
-        m_apiSymbolCache.clear();
-        BeginBatchBuffer();
-
-        m_hasPrevContext = false;
-        m_hasPendingWrite = false;
-        m_pendingSkipRetAddr = 0;
-        m_titanSkipRetAddr = 0;
-        m_hasRecordedRow = false;
-        m_skippedApiCalls = 0;
-        m_rowCount.store(0, std::memory_order_release);
-        m_traceStartTick = GetTickCount64();
-        m_lastFlushTick = m_traceStartTick;
-
         m_hProc = DbgGetProcessHandle();
         m_hThread = DbgGetThreadHandle();
         DWORD pid = DbgGetProcessId();
         DWORD tid = DbgGetThreadId();
         m_traceThreadId = tid;
 
+        m_codeCache.Clear();
+        m_instrCache.clear();
+        m_l1Instr.fill({});
+        m_iatTargetCache.clear();
+        m_apiSymbolCache.clear();
+        RefreshFastSnapshots();
+        BeginBatchBuffer();
+
+        m_hasPrevContext = false;
+        m_hasPendingWrite = false;
+        m_pendingSkipRetAddr = 0;
+        m_skipIsRep = false;
+        m_titanSkipRetAddr.store(0, std::memory_order_release);
+        m_hasRecordedRow = false;
+        m_skippedApiCalls = 0;
+        m_rowCount.store(0, std::memory_order_release);
+        m_traceStartTick = GetTickCount64();
+        m_lastFlushTick = m_traceStartTick;
+
         uint32_t sessionId = m_sessionId.fetch_add(1, std::memory_order_acq_rel) + 1;
         duint startRip = DbgValFromString("cip");
-        duint mainBase = m_moduleCache.MainBase();
-        duint mainSize = m_moduleCache.MainSize();
+        duint mainBase = m_fastMainBase;
+        duint mainSize = (m_fastMainEnd >= m_fastMainBase) ? (m_fastMainEnd - m_fastMainBase) : 0;
         std::string targetName = m_moduleCache.MainName();
         if (targetName.empty()) targetName = "x64dbg_live";
 
@@ -1392,14 +1362,16 @@ namespace tvbridge
             m_logDisabledByUs = true;
         }
 
-        // Fast Path: Direct TitanEngine callback stepping (10x-30x faster than ticnd 0)
-        if (DbgGetDebugEngine() == DebugEngineTitanEngine && m_hProc && m_hThread && GetTitanApi().EnsureLoaded())
+        // Fast Path: Direct callback stepping on both TitanEngine and GleeBug (10x-30x faster than ticnd)
+        DEBUG_ENGINE eng = DbgGetDebugEngine();
+        if ((eng == DebugEngineTitanEngine || eng == DebugEngineGleeBug) &&
+            m_hProc && m_hThread && GetTitanApi().EnsureLoaded())
         {
-            // If RIP sits on a user software BP, execute one x64dbg step cleanly so TitanEngine steps past INT3 safely
+            // If RIP sits on a user software BP, execute one x64dbg step cleanly so engine steps past INT3 safely
             if ((DbgGetBpxTypeAt(startRip) & bp_normal) != 0)
             {
-                bool unusedStop = false;
-                RecordAndCheckStep(startRip, false, unusedStop, true);
+                bool step0Stop = false;
+                RecordAndCheckStep(startRip, false, step0Stop, true, nullptr);
 
                 if (m_pendingSkipRetAddr != 0)
                 {
@@ -1408,13 +1380,22 @@ namespace tvbridge
                     s_activeInstance = this;
                     m_titanActive.store(true, std::memory_order_release);
 
-                    bool hadUserBp = (DbgGetBpxTypeAt(retAddr) & bp_normal) != 0;
+                    bool hadUserBp = HasEnabledUserBpAt(retAddr);
                     if (!hadUserBp)
                     {
-                        m_titanSkipRetAddr = retAddr;
-                        GetTitanApi().SetBPX(retAddr, kUeSingleShoot, &FastTracer::TitanApiRetCallback);
+                        if (GetTitanApi().SetBPX(retAddr, kUeBreakPoint, &FastTracer::TitanApiRetCallback))
+                            m_titanSkipRetAddr.store(retAddr, std::memory_order_release);
+                        else
+                            GetTitanApi().StepInto(&FastTracer::TitanStepCallback);
                     }
                     Script::Debug::Run();
+                    return;
+                }
+
+                if (step0Stop)
+                {
+                    FinishTraceCommon("Completed");
+                    GuiUpdateAllViews();
                     return;
                 }
 
@@ -1430,7 +1411,7 @@ namespace tvbridge
             }
 
             bool shouldStop = false;
-            RecordAndCheckStep(startRip, false, shouldStop, true);
+            RecordAndCheckStep(startRip, false, shouldStop, !m_hasRecordedRow, nullptr);
 
             if (m_pendingSkipRetAddr != 0)
             {
@@ -1439,11 +1420,13 @@ namespace tvbridge
                 s_activeInstance = this;
                 m_titanActive.store(true, std::memory_order_release);
 
-                bool hadUserBp = (DbgGetBpxTypeAt(retAddr) & bp_normal) != 0;
+                bool hadUserBp = HasEnabledUserBpAt(retAddr);
                 if (!hadUserBp)
                 {
-                    m_titanSkipRetAddr = retAddr;
-                    GetTitanApi().SetBPX(retAddr, kUeSingleShoot, &FastTracer::TitanApiRetCallback);
+                    if (GetTitanApi().SetBPX(retAddr, kUeBreakPoint, &FastTracer::TitanApiRetCallback))
+                        m_titanSkipRetAddr.store(retAddr, std::memory_order_release);
+                    else
+                        GetTitanApi().StepInto(&FastTracer::TitanStepCallback);
                 }
                 Script::Debug::Run();
                 return;
@@ -1463,14 +1446,14 @@ namespace tvbridge
             return;
         }
 
-        // Fallback Path: GleeBug / non-TitanEngine ticnd stepping
+        // Fallback Path: StaticEngine / non-TitanEngine ticnd stepping
         const char* stopReason = "Completed";
         duint curCip = startRip;
         bool firstStep = true;
         while (!m_stopRequested.load(std::memory_order_acquire) && DbgIsDebugging())
         {
             bool shouldStop = false;
-            RecordAndCheckStep(curCip, false, shouldStop, firstStep);
+            RecordAndCheckStep(curCip, false, shouldStop, firstStep, nullptr);
             firstStep = false;
 
             if (m_pendingSkipRetAddr != 0)
@@ -1478,7 +1461,7 @@ namespace tvbridge
                 duint retAddr = m_pendingSkipRetAddr;
                 m_pendingSkipRetAddr = 0;
 
-                bool hadUserBp = (DbgGetBpxTypeAt(retAddr) & bp_normal) != 0;
+                bool hadUserBp = HasEnabledUserBpAt(retAddr);
                 if (!hadUserBp)
                     Script::Debug::SetBreakpoint(retAddr);
 
@@ -1498,9 +1481,7 @@ namespace tvbridge
                 if (curCip != retAddr) { stopReason = "Paused during API skip"; break; }
 
                 duint raxRet = DbgValFromString("cax");
-                char retBuf[32]{};
-                std::snprintf(retBuf, sizeof(retBuf), "-> RAX=0x%llX", static_cast<unsigned long long>(raxRet));
-                SendAnnotation(m_lastApiRowId, true, retBuf);
+                AppendApiReturnToLastRow(raxRet);
                 m_hasPendingWrite = false;
                 continue;
             }
@@ -1531,7 +1512,7 @@ namespace tvbridge
                 duint retAddr = m_pendingSkipRetAddr;
                 m_pendingSkipRetAddr = 0;
 
-                bool hadUserBp = (DbgGetBpxTypeAt(retAddr) & bp_normal) != 0;
+                bool hadUserBp = HasEnabledUserBpAt(retAddr);
                 if (!hadUserBp)
                     Script::Debug::SetBreakpoint(retAddr);
 
@@ -1551,9 +1532,7 @@ namespace tvbridge
                 if (curCip != retAddr) { stopReason = "Paused during API skip"; break; }
 
                 duint raxRet = DbgValFromString("cax");
-                char retBuf[32]{};
-                std::snprintf(retBuf, sizeof(retBuf), "-> RAX=0x%llX", static_cast<unsigned long long>(raxRet));
-                SendAnnotation(m_lastApiRowId, true, retBuf);
+                AppendApiReturnToLastRow(raxRet);
                 continue;
             }
 
