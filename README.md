@@ -57,7 +57,7 @@ Trace Viewer is a modern C# WPF reverse-engineering environment paired with a na
 
 ---
 
-## Screenshots
+## Screenshots (old)
 
 ### Trace View & Inspection
 ![Trace](.github/res/Trace.png)
