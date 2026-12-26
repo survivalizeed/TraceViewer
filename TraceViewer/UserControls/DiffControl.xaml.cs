@@ -684,15 +684,6 @@ namespace TraceViewer.UserControls
             }
         }
 
-        private void BranchCtx_CopyX64DbgCmd_Click(object sender, RoutedEventArgs e)
-        {
-            if (List_Branches.SelectedItem is BranchDivergence branch)
-            {
-                bool hasMod = SmartCopyFormatter.TryResolveModuleAndRva(_traceA, branch.AddressA, out string mod, out uint rva, branch.RowIdA);
-                CopyAndToast(SmartCopyFormatter.FormatX64DbgBpCommand(branch.AddressA, mod, rva, hasMod));
-            }
-        }
-
         private void BranchCtx_DiffSlice_Click(object sender, RoutedEventArgs e) => ExecuteDifferentialSlice();
 
         private void PtSetCtx_GotoX64Dbg_Click(object sender, RoutedEventArgs e) => GotoSelectedPtSetInX64Dbg();
@@ -705,17 +696,6 @@ namespace TraceViewer.UserControls
                 bool hasMod = !string.IsNullOrWhiteSpace(modName);
                 string text = hasMod ? SmartCopyFormatter.FormatModulePlusRva(0, modName, item.SrcRva, true) : item.Location;
                 CopyAndToast(text);
-            }
-        }
-
-        private void PtSetCtx_CopyX64DbgCmd_Click(object sender, RoutedEventArgs e)
-        {
-            if (List_PtSet.SelectedItem is PtSetDiffItem item && _ptSetDoc != null)
-            {
-                string? modName = item.SrcModIdx < _ptSetDoc.Modules.Count ? _ptSetDoc.Modules[item.SrcModIdx] : null;
-                bool hasMod = !string.IsNullOrWhiteSpace(modName);
-                string cmd = hasMod ? SmartCopyFormatter.FormatX64DbgBpCommand(0, modName, item.SrcRva, true) : $"bp {item.Location}";
-                CopyAndToast(cmd);
             }
         }
 

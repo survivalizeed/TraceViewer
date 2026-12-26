@@ -44,12 +44,28 @@ namespace TraceViewer.Core.Bridge
                 }
                 BinaryPrimitives.WriteUInt32LittleEndian(frame.AsSpan(off, 4), rva);
 
-                using var pipe = new NamedPipeClientStream(".", CmdPipeName, PipeDirection.Out, PipeOptions.None);
-                pipe.Connect(200);
-                pipe.Write(frame, 0, frame.Length);
-                pipe.Flush();
-                LastError = "";
-                return true;
+                for (int attempt = 0; attempt < 2; attempt++)
+                {
+                    try
+                    {
+                        using var pipe = new NamedPipeClientStream(".", CmdPipeName, PipeDirection.Out, PipeOptions.None);
+                        pipe.Connect(500);
+                        pipe.Write(frame, 0, frame.Length);
+                        pipe.Flush();
+                        LastError = "";
+                        return true;
+                    }
+                    catch (TimeoutException) when (attempt == 0)
+                    {
+                        System.Threading.Thread.Sleep(20);
+                    }
+                    catch (System.IO.IOException) when (attempt == 0)
+                    {
+                        System.Threading.Thread.Sleep(20);
+                    }
+                }
+                LastError = "pipe connect timed out";
+                return false;
             }
             catch (Exception ex)
             {

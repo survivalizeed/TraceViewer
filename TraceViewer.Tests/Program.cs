@@ -2026,19 +2026,17 @@ namespace TraceViewer.Tests
             }
 
             string modRva = SmartCopyFormatter.FormatModulePlusRva(0x7FF610014A20UL, mod, rva, okIn);
-            string bpCmd = SmartCopyFormatter.FormatX64DbgBpCommand(0x7FF610014A20UL, mod, rva, okIn);
-            if (modRva != "app.exe+0x14A20" || bpCmd != "bp app.exe+0x14A20")
+            if (modRva != "app.exe+0x14A20")
             {
-                Console.WriteLine($"  [FAIL] SmartCopy formatting mismatch: modRva='{modRva}', bp='{bpCmd}'");
+                Console.WriteLine($"  [FAIL] SmartCopy formatting mismatch: modRva='{modRva}'");
                 return false;
             }
 
             bool okOut = SmartCopyFormatter.TryResolveModuleAndRva(td, 0x7FF999999999UL, out string outMod, out uint outRva);
             string fallbackModRva = SmartCopyFormatter.FormatModulePlusRva(0x7FF999999999UL, outMod, outRva, okOut);
-            string fallbackBp = SmartCopyFormatter.FormatX64DbgBpCommand(0x7FF999999999UL, outMod, outRva, okOut);
-            if (okOut || fallbackModRva != "0x7FF999999999" || fallbackBp != "bp 0x7FF999999999")
+            if (okOut || fallbackModRva != "0x7FF999999999")
             {
-                Console.WriteLine($"  [FAIL] SmartCopy fallback mismatch: modRva='{fallbackModRva}', bp='{fallbackBp}'");
+                Console.WriteLine($"  [FAIL] SmartCopy fallback mismatch: modRva='{fallbackModRva}'");
                 return false;
             }
 

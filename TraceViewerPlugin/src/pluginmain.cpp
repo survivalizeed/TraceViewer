@@ -66,10 +66,21 @@ namespace
     std::atomic<bool> g_cmdStop{ false };
     std::thread g_cmdThread;
 
+    void SendStatusLog(const std::string& text);
+
     void HandleGotoCommand(const uint8_t* payload, uint32_t payloadLen)
     {
-        if (payloadLen < 14 || !DbgIsDebugging())
+        if (payloadLen < 14)
+        {
+            _plugin_logprintf("[TraceViewerPlugin] Goto ignored: malformed payload (%u bytes).\n", payloadLen);
             return;
+        }
+        if (!DbgIsDebugging())
+        {
+            _plugin_logputs("[TraceViewerPlugin] Goto ignored: no active debuggee.");
+            SendStatusLog("[WARN] Goto ignored: no active debuggee in x64dbg.");
+            return;
+        }
 
         uint64_t absAddr = 0;
         std::memcpy(&absAddr, payload, 8);
@@ -109,14 +120,19 @@ namespace
 
         if (target == 0)
         {
-            _plugin_logprintf("[TraceViewerPlugin] Goto ignored: module '%s' not loaded or invalid address 0x%llX.\n",
+            char warn[192]{};
+            std::snprintf(warn, sizeof(warn),
+                "[WARN] Goto ignored: module '%s' not loaded or invalid address 0x%llX.",
                 modName.c_str(), static_cast<unsigned long long>(absAddr));
+            _plugin_logprintf("[TraceViewerPlugin] %s\n", warn);
+            SendStatusLog(warn);
             return;
         }
 
-        char cmd[64]{};
-        std::snprintf(cmd, sizeof(cmd), "disasm 0x%llX", static_cast<unsigned long long>(target));
-        DbgCmdExec(cmd);
+        duint cip = DbgIsRunning() ? 0 : DbgValFromString("cip");
+        GuiDisasmAt(target, cip);
+        GuiFocusView(GUI_DISASSEMBLY);
+        _plugin_logprintf("[TraceViewerPlugin] Goto -> 0x%llX\n", static_cast<unsigned long long>(target));
     }
 
     void CmdPipeThreadProc()

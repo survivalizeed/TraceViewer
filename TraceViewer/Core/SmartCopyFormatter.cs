@@ -41,13 +41,6 @@ namespace TraceViewer.Core
             return FormatAddress(address);
         }
 
-        public static string FormatX64DbgBpCommand(ulong address, string? moduleName, uint rva, bool hasModule)
-        {
-            if (hasModule && !string.IsNullOrWhiteSpace(moduleName))
-                return $"bp {moduleName}+0x{rva:X}";
-            return $"bp {FormatAddress(address)}";
-        }
-
         public static bool TryResolveModuleAndRva(
             TraceData? trace,
             ulong address,

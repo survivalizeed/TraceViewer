@@ -11,20 +11,22 @@
              >
     <UserControl.Resources>
         <ContextMenu x:Key="ContextMenu" Style="{StaticResource DisasmContextMenu}" Opened="ContextMenu_Opened" Closed="ContextMenu_Closed" StaysOpen="False">
-            <MenuItem Name="ShowOrRemove" Header="Show/Remove" Click="ShowOrRemove_Click"/>
+            <MenuItem Name="GotoInX64Dbg" Header="Go to in x64dbg" Click="GotoInX64Dbg_Click"/>
+            <Separator/>
             <MenuItem Name="Copy" Header="Copy" Click="Copy_Click"/>
             <MenuItem Name="CopyRow" Header="Copy Row" Click="CopyRow_Click"/>
             <MenuItem Name="CopyAddress" Header="Copy address" Click="CopyAddress_Click"/>
             <MenuItem Name="CopyModuleRva" Header="Copy module+RVA" Click="CopyModuleRva_Click"/>
-            <MenuItem Name="CopyX64DbgCmd" Header="Copy x64dbg command" Click="CopyX64DbgCmd_Click"/>
             <MenuItem Name="CopyRegValue" Header="Copy register value" Click="CopyRegValue_Click" Visibility="Collapsed"/>
+            <Separator/>
+            <MenuItem Name="AddOrRemoveBookmark" Header="Add/Remove Bookmark" Click="AddOrRemoveBookmark_Click"/>
             <MenuItem Name="MarkUnmarkAsBlockStart" Header="Mark As Block Start..." Click="MarkUnmarkAsBlockStart_Click"/>
             <MenuItem Name="RenameBlockMenuItem" Header="Rename Block..." Click="RenameBlock_Click" Visibility="Collapsed"/>
-            <MenuItem Name="AddOrRemoveBookmark" Header="Add/Remove Bookmark" Click="AddOrRemoveBookmark_Click"/>
+            <MenuItem Name="ShowOrRemove" Header="Show/Remove" Click="ShowOrRemove_Click"/>
+            <Separator/>
             <MenuItem Name="BackwardSlice" Header="Backward Slice (Isolate Dependencies)" Click="BackwardSlice_Click"/>
             <MenuItem Name="ForwardTaint" Header="Forward Taint (Track Data Flow)" Click="ForwardTaint_Click"/>
             <MenuItem Name="ClearSliceFilter" Header="Clear Slice / Taint Filter" Click="ClearSliceFilter_Click" Visibility="Collapsed"/>
-            <MenuItem Name="GotoInX64Dbg" Header="Go to in x64dbg" Click="GotoInX64Dbg_Click"/>
             <MenuItem Name="DevirtualizeFunction" Header="Devirtualize Function..." Click="DevirtualizeFunction_Click"/>
         </ContextMenu>
     </UserControl.Resources>

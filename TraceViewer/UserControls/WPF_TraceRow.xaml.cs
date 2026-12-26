@@ -982,15 +982,6 @@ namespace TraceViewer
                 window.ShowStatusToast(SmartCopyFormatter.FormatShortToastPreview("copied: ", text));
         }
 
-        private void CopyX64DbgCmd_Click(object sender, RoutedEventArgs e)
-        {
-            if (traceRow == null) return;
-            bool hasMod = SmartCopyFormatter.TryResolveModuleAndRva(TraceHandler.Trace, traceRow.Ip, out string mod, out uint rva, traceRow.Id);
-            string cmd = SmartCopyFormatter.FormatX64DbgBpCommand(traceRow.Ip, mod, rva, hasMod);
-            if (TrySetClipboardText(cmd))
-                window.ShowStatusToast(SmartCopyFormatter.FormatShortToastPreview("copied: ", cmd));
-        }
-
         private void CopyRegValue_Click(object sender, RoutedEventArgs e)
         {
             if (string.IsNullOrEmpty(_contextRegValue)) return;

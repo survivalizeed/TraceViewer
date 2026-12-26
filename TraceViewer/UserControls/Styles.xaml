@@ -152,10 +152,15 @@
 
     <Style TargetType="{x:Type ContextMenu}" x:Key="DisasmContextMenu">
         <Setter Property="Background" Value="#151515"/>
+        <Setter Property="BorderBrush" Value="#383838"/>
+        <Setter Property="BorderThickness" Value="1"/>
         <Setter Property="Template">
             <Setter.Value>
                 <ControlTemplate TargetType="{x:Type ContextMenu}">
-                    <Border Background="{TemplateBinding Background}">
+                    <Border Background="{TemplateBinding Background}"
+                            BorderBrush="{TemplateBinding BorderBrush}"
+                            BorderThickness="{TemplateBinding BorderThickness}"
+                            Padding="0,3">
                         <ScrollViewer CanContentScroll="True" HorizontalScrollBarVisibility="Auto" VerticalScrollBarVisibility="Auto">
                             <ItemsPresenter KeyboardNavigation.TabNavigation="Cycle" SnapsToDevicePixels="{TemplateBinding SnapsToDevicePixels}"/>
                         </ScrollViewer>
@@ -163,85 +168,90 @@
                 </ControlTemplate>
             </Setter.Value>
         </Setter>
-        <Setter Property="ItemContainerStyle">
-            <Setter.Value>
-                <Style TargetType="MenuItem">
-                    <Setter Property="Background" Value="{StaticResource MenuItemBackgroundBrush}"/>
-                    <Setter Property="Foreground" Value="{StaticResource MenuItemForegroundBrush}"/>
-                    <Setter Property="FontSize" Value="12"/>
-                    <Setter Property="FontFamily" Value="Consolas"/>
-                    <Setter Property="FontWeight" Value="Bold"/>
-                    <Setter Property="VerticalContentAlignment" Value="Center"/>
-                    <Setter Property="HorizontalContentAlignment" Value="Center"/>
-                    <Setter Property="VerticalAlignment" Value="Center"/>
-                    <Setter Property="Template">
-                        <Setter.Value>
-                            <ControlTemplate TargetType="MenuItem">
-                                <Border Background="{TemplateBinding Background}">
-                                    <Grid>
-                                        <StackPanel Orientation="Horizontal" Background="Transparent">
-                                            <TextBlock x:Name="menuHeaderText"
-                                                       Text="{TemplateBinding Header}"
-                                                       Foreground="{TemplateBinding Foreground}"
-                                                       Padding="10,5,5,5"
-                                                       Background="Transparent"
-                                                       Margin="5,5,100,5"/>
-                                            <ContentPresenter ContentSource="Icon" Margin="30,0,0,0"/>
-                                        </StackPanel>
-                                        <Popup IsOpen="{Binding IsSubmenuOpen, RelativeSource={RelativeSource TemplatedParent}}"
-                                               Placement="Bottom" StaysOpen="False">
-                                            <Border Background="#151515">
-                                                <StackPanel Background="Transparent">
-                                                    <ItemsPresenter/>
-                                                </StackPanel>
-                                            </Border>
-                                        </Popup>
-                                    </Grid>
-                                </Border>
-                                <ControlTemplate.Triggers>
-                                    <Trigger Property="IsHighlighted" Value="True">
-                                        <Trigger.EnterActions>
-                                            <BeginStoryboard>
-                                                <Storyboard>
-                                                    <ThicknessAnimation Storyboard.TargetName="menuHeaderText"
-                                                                        Storyboard.TargetProperty="Margin"
-                                                                        Duration="0:0:0.2"
-                                                                        To="30,5,100,5">
-                                                        <ThicknessAnimation.EasingFunction>
-                                                            <SineEase EasingMode="EaseOut"/>
-                                                        </ThicknessAnimation.EasingFunction>
-                                                    </ThicknessAnimation>
-                                                </Storyboard>
-                                            </BeginStoryboard>
-                                        </Trigger.EnterActions>
-                                        <Trigger.ExitActions>
-                                            <BeginStoryboard>
-                                                <Storyboard>
-                                                    <ThicknessAnimation Storyboard.TargetName="menuHeaderText"
-                                                                        Storyboard.TargetProperty="Margin"
-                                                                        Duration="0:0:0.2"
-                                                                        To="5,5,100,5">
-                                                        <ThicknessAnimation.EasingFunction>
-                                                            <SineEase EasingMode="EaseOut"/>
-                                                        </ThicknessAnimation.EasingFunction>
-                                                    </ThicknessAnimation>
-                                                </Storyboard>
-                                            </BeginStoryboard>
-                                        </Trigger.ExitActions>
-                                        <Setter Property="Background" Value="{StaticResource ViewBackgroundHoverBrush}"/>
-                                        <Setter Property="Effect">
-                                            <Setter.Value>
-                                                <DropShadowEffect Color="White" BlurRadius="15" ShadowDepth="0" Opacity="0.8"/>
-                                            </Setter.Value>
-                                        </Setter>
-                                    </Trigger>
-                                </ControlTemplate.Triggers>
-                            </ControlTemplate>
-                        </Setter.Value>
-                    </Setter>
-                </Style>
-            </Setter.Value>
-        </Setter>
+        <Style.Resources>
+            <Style TargetType="{x:Type Separator}">
+                <Setter Property="Height" Value="1"/>
+                <Setter Property="Margin" Value="8,4"/>
+                <Setter Property="Focusable" Value="False"/>
+                <Setter Property="Template">
+                    <Setter.Value>
+                        <ControlTemplate TargetType="{x:Type Separator}">
+                            <Border Height="1" Background="#303030" SnapsToDevicePixels="True"/>
+                        </ControlTemplate>
+                    </Setter.Value>
+                </Setter>
+            </Style>
+            <Style TargetType="{x:Type MenuItem}">
+                <Setter Property="Background" Value="{StaticResource MenuItemBackgroundBrush}"/>
+                <Setter Property="Foreground" Value="{StaticResource MenuItemForegroundBrush}"/>
+                <Setter Property="FontSize" Value="12"/>
+                <Setter Property="FontFamily" Value="Consolas"/>
+                <Setter Property="FontWeight" Value="Bold"/>
+                <Setter Property="VerticalContentAlignment" Value="Center"/>
+                <Setter Property="HorizontalContentAlignment" Value="Center"/>
+                <Setter Property="VerticalAlignment" Value="Center"/>
+                <Setter Property="Template">
+                    <Setter.Value>
+                        <ControlTemplate TargetType="MenuItem">
+                            <Border Background="{TemplateBinding Background}">
+                                <Grid>
+                                    <StackPanel Orientation="Horizontal" Background="Transparent">
+                                        <TextBlock x:Name="menuHeaderText"
+                                                   Text="{TemplateBinding Header}"
+                                                   Foreground="{TemplateBinding Foreground}"
+                                                   Padding="10,4,5,4"
+                                                   Background="Transparent"
+                                                   Margin="5,2,60,2"/>
+                                        <ContentPresenter ContentSource="Icon" Margin="20,0,0,0"/>
+                                    </StackPanel>
+                                    <Popup IsOpen="{Binding IsSubmenuOpen, RelativeSource={RelativeSource TemplatedParent}}"
+                                           Placement="Bottom" StaysOpen="False">
+                                        <Border Background="#151515" BorderBrush="#383838" BorderThickness="1">
+                                            <StackPanel Background="Transparent">
+                                                <ItemsPresenter/>
+                                            </StackPanel>
+                                        </Border>
+                                    </Popup>
+                                </Grid>
+                            </Border>
+                            <ControlTemplate.Triggers>
+                                <Trigger Property="IsHighlighted" Value="True">
+                                    <Trigger.EnterActions>
+                                        <BeginStoryboard>
+                                            <Storyboard>
+                                                <ThicknessAnimation Storyboard.TargetName="menuHeaderText"
+                                                                    Storyboard.TargetProperty="Margin"
+                                                                    Duration="0:0:0.15"
+                                                                    To="18,2,60,2">
+                                                    <ThicknessAnimation.EasingFunction>
+                                                        <SineEase EasingMode="EaseOut"/>
+                                                    </ThicknessAnimation.EasingFunction>
+                                                </ThicknessAnimation>
+                                            </Storyboard>
+                                        </BeginStoryboard>
+                                    </Trigger.EnterActions>
+                                    <Trigger.ExitActions>
+                                        <BeginStoryboard>
+                                            <Storyboard>
+                                                <ThicknessAnimation Storyboard.TargetName="menuHeaderText"
+                                                                    Storyboard.TargetProperty="Margin"
+                                                                    Duration="0:0:0.15"
+                                                                    To="5,2,60,2">
+                                                    <ThicknessAnimation.EasingFunction>
+                                                        <SineEase EasingMode="EaseOut"/>
+                                                    </ThicknessAnimation.EasingFunction>
+                                                </ThicknessAnimation>
+                                            </Storyboard>
+                                        </BeginStoryboard>
+                                    </Trigger.ExitActions>
+                                    <Setter Property="Background" Value="{StaticResource ViewBackgroundHoverBrush}"/>
+                                </Trigger>
+                            </ControlTemplate.Triggers>
+                        </ControlTemplate>
+                    </Setter.Value>
+                </Setter>
+            </Style>
+        </Style.Resources>
     </Style>
 
 
