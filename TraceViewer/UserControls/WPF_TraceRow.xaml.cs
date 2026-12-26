@@ -79,6 +79,7 @@ namespace TraceViewer
             comments.Text = traceRow.comments;
 
             display_mnemonic_brief(!window._toggleMnemonic);
+            UpdateAutoStringComment();
 
             SetDisassemblyText(traceRow.Disasm);
 
@@ -757,6 +758,36 @@ namespace TraceViewer
         {
             mnemonicBrief.Visibility = displayMnemonicBrief ? Visibility.Visible : Visibility.Collapsed;
             comments.Visibility = displayMnemonicBrief ? Visibility.Collapsed : Visibility.Visible;
+            UpdateAutoStringComment();
+        }
+
+        public void UpdateAutoStringComment()
+        {
+            if (traceRow == null ||
+                window == null ||
+                !window.showAutoStringComments ||
+                mnemonicBrief.Visibility == Visibility.Visible ||
+                isFocused ||
+                !string.IsNullOrEmpty(comments.Text))
+            {
+                autoStringComment.Text = "";
+                autoStringComment.Visibility = Visibility.Collapsed;
+                comments.ToolTip = null;
+                return;
+            }
+
+            var resolved = window.ResolveAutoStringForRow(traceRow);
+            if (resolved == null)
+            {
+                autoStringComment.Text = "";
+                autoStringComment.Visibility = Visibility.Collapsed;
+                comments.ToolTip = null;
+                return;
+            }
+
+            autoStringComment.Text = resolved.DisplayText;
+            autoStringComment.Visibility = Visibility.Visible;
+            comments.ToolTip = resolved.TooltipText;
         }
 
         private void OnDoubleClickMnemonic(object sender, MouseButtonEventArgs e)
@@ -811,16 +842,20 @@ namespace TraceViewer
                     }
                 }
             }
+
+            UpdateAutoStringComment();
         }
 
         private void Comments_LostFocus(object sender, RoutedEventArgs e)
         {
             isFocused = false;
+            UpdateAutoStringComment();
         }
 
         private void Comments_GotFocus(object sender, RoutedEventArgs e)
         {
             isFocused = true;
+            UpdateAutoStringComment();
             if (traceRow != null)
             {
                 window.CurrentHoveredRow = this;

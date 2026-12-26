@@ -78,6 +78,16 @@
                              MouseDoubleClick="OnDoubleClickMnemonic" KeyDown="OnKeyPressMnemonic"/>
                     <TextBox Style="{StaticResource CommentsTextBox}" x:Name="comments" HorizontalContentAlignment="Center" 
                              PreviewKeyDown="PreviewOnKeyPressComments" TextChanged="TextChangedComments"/>
+                    <TextBlock x:Name="autoStringComment"
+                               Visibility="Collapsed"
+                               IsHitTestVisible="False"
+                               Foreground="#8A8A8A"
+                               FontFamily="Consolas"
+                               FontSize="12"
+                               HorizontalAlignment="Center"
+                               VerticalAlignment="Center"
+                               TextTrimming="CharacterEllipsis"
+                               Margin="6,0,6,0"/>
                 </Grid>
             </Grid>
         </StackPanel>

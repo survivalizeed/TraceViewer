@@ -135,6 +135,43 @@ namespace
         _plugin_logprintf("[TraceViewerPlugin] Goto -> 0x%llX\n", static_cast<unsigned long long>(target));
     }
 
+    void HandleReadMemoryCommand(HANDLE hPipe, const uint8_t* payload, uint32_t len)
+    {
+        if (!hPipe || hPipe == INVALID_HANDLE_VALUE)
+            return;
+
+        uint64_t addr = 0;
+        uint32_t reqLen = 0;
+        if (payload && len >= 12)
+        {
+            std::memcpy(&addr, payload, 8);
+            std::memcpy(&reqLen, payload + 8, 4);
+        }
+
+        if (reqLen > tvbridge::kMaxReadMemoryLen)
+            reqLen = tvbridge::kMaxReadMemoryLen;
+
+        std::vector<uint8_t> mem;
+        if (reqLen > 0 && addr != 0 && DbgIsDebugging() && DbgMemIsValidReadPtr(static_cast<duint>(addr)))
+        {
+            mem.resize(reqLen);
+            if (!DbgMemRead(static_cast<duint>(addr), mem.data(), static_cast<duint>(reqLen)))
+                mem.clear();
+        }
+
+        tvbridge::FrameHeader resp{};
+        resp.magic = tvbridge::kBridgeMagic;
+        resp.type = static_cast<uint16_t>(tvbridge::MsgType::ReadMemory);
+        resp.flags = mem.empty() ? 0u : 1u;
+        resp.payloadLen = static_cast<uint32_t>(mem.size());
+
+        DWORD written = 0;
+        WriteFile(hPipe, &resp, sizeof(resp), &written, nullptr);
+        if (!mem.empty())
+            WriteFile(hPipe, mem.data(), static_cast<DWORD>(mem.size()), &written, nullptr);
+        FlushFileBuffers(hPipe);
+    }
+
     void CmdPipeThreadProc()
     {
         // Allow Medium-IL TraceViewer (non-admin) to connect to elevated (admin) x64dbg
@@ -152,10 +189,10 @@ namespace
         {
             HANDLE hPipe = CreateNamedPipeW(
                 tvbridge::kCmdPipeName,
-                PIPE_ACCESS_INBOUND,
+                PIPE_ACCESS_DUPLEX,
                 PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT,
                 1,
-                0,
+                4096,
                 4096,
                 500,
                 hasSa ? &sa : nullptr);
@@ -181,6 +218,8 @@ namespace
                     {
                         if (hdr.type == static_cast<uint16_t>(tvbridge::MsgType::GotoAddress))
                             HandleGotoCommand(payload.data(), hdr.payloadLen);
+                        else if (hdr.type == static_cast<uint16_t>(tvbridge::MsgType::ReadMemory))
+                            HandleReadMemoryCommand(hPipe, payload.data(), hdr.payloadLen);
                     }
                 }
             }

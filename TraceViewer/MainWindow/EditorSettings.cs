@@ -10,9 +10,10 @@ namespace TraceViewer
         {
             List<(string, Option)> options = new List<(string, Option)>();
             options.Add(("Address Based Commenting", addressBasedCommenting));
-            OptionsDialog optionsDialog = new OptionsDialog("SETTINGS", options, 500, 200);
+            options.Add(("Auto String Comments", showAutoStringComments));
+            OptionsDialog optionsDialog = new OptionsDialog("SETTINGS", options, 500, 220);
             optionsDialog.ShowDialog();
-
+            RefreshAutoStringComments();
         }
     }
 }

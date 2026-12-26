@@ -111,6 +111,7 @@ namespace TraceViewer
 
         // EditorSettings
         public Option addressBasedCommenting = false;
+        public Option showAutoStringComments = true;
 
 
     }

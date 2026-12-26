@@ -489,6 +489,10 @@ namespace TraceViewer.Tests
                     failures++;
                 if (!VerifySmartCopyHelpers())
                     failures++;
+
+                Console.WriteLine("[VERIFY 15] StringLiteralResolver & ReadMemory protocol roundtrip...");
+                if (!VerifyStringLiteralResolver())
+                    failures++;
             }
             finally
             {
@@ -2054,6 +2058,129 @@ namespace TraceViewer.Tests
             }
 
             Console.WriteLine("  [PASS] Smart Copy formatting, module+RVA resolution, fallbacks, and register extraction verified.");
+            return true;
+        }
+
+        private sealed class MockStringMemoryReader : IStringMemoryReader
+        {
+            private readonly Dictionary<ulong, byte[]> _pages = new();
+
+            public void Map(ulong address, byte[] bytes) => _pages[address] = bytes;
+
+            public bool TryReadBytes(ulong address, int maxLength, out byte[] data, out string sourceLabel)
+            {
+                if (_pages.TryGetValue(address, out var bytes))
+                {
+                    int take = Math.Min(maxLength, bytes.Length);
+                    data = bytes[..take];
+                    sourceLabel = "PE .rdata";
+                    return true;
+                }
+                data = [];
+                sourceLabel = "";
+                return false;
+            }
+        }
+
+        private static bool VerifyStringLiteralResolver()
+        {
+            var resolver = new StringLiteralResolver();
+
+            // 1. Inline ASCII immediate: "Hello" -> 0x0000006F6C6C6548
+            var rowImm = new TraceRow
+            {
+                Id = 1,
+                Ip = 0x140001000UL,
+                Disasm = "mov rax, 0x6F6C6C6548"
+            };
+            var immHit = resolver.ResolveRow(rowImm);
+            if (immHit == null || immHit.Text != "Hello" || immHit.Encoding != "ASCII" || immHit.Source != "imm")
+            {
+                Console.WriteLine($"  [FAIL] Inline ASCII immediate mismatch: {immHit}");
+                return false;
+            }
+
+            // 2. Inline UTF-16LE memory access: "Test" (4 UTF-16LE chars in 8 bytes)
+            var rowUtf16Mem = new TraceRow
+            {
+                Id = 2,
+                Ip = 0x140001010UL,
+                Disasm = "mov rax, qword ptr [rcx]",
+                Mem = [new MemoryAccess { Address = 0x20000UL, Value = BitConverter.ToUInt64(System.Text.Encoding.Unicode.GetBytes("Test"), 0), size = 8 }]
+            };
+            var utf16Hit = resolver.ResolveRow(rowUtf16Mem);
+            if (utf16Hit == null || utf16Hit.Text != "Test" || utf16Hit.Encoding != "UTF-16LE" || utf16Hit.Source != "mem")
+            {
+                Console.WriteLine($"  [FAIL] Inline UTF-16LE memory mismatch: {utf16Hit}");
+                return false;
+            }
+
+            // 3. Pointer dereference via mock memory reader (ASCII & UTF-16LE)
+            var mockReader = new MockStringMemoryReader();
+            mockReader.Map(0x140050000UL, System.Text.Encoding.ASCII.GetBytes("Hello World!\0"));
+            mockReader.Map(0x140050100UL, System.Text.Encoding.Unicode.GetBytes("WideString\0"));
+
+            var rowPtrAscii = new TraceRow
+            {
+                Id = 3,
+                Ip = 0x140001020UL,
+                Disasm = "lea rcx, [rip + 0x1234]",
+                Regchanges = ["rcx", " : ", "0x0", " -> ", "0x140050000", "  "]
+            };
+            var ptrAsciiHit = resolver.ResolveRow(rowPtrAscii, mockReader);
+            if (ptrAsciiHit == null || ptrAsciiHit.Text != "Hello World!" || ptrAsciiHit.Encoding != "ASCII" || ptrAsciiHit.Source != "PE .rdata")
+            {
+                Console.WriteLine($"  [FAIL] Pointer ASCII deref mismatch: {ptrAsciiHit}");
+                return false;
+            }
+
+            var rowPtrWide = new TraceRow
+            {
+                Id = 4,
+                Ip = 0x140001030UL,
+                Disasm = "mov rdx, 0x140050100"
+            };
+            var ptrWideHit = resolver.ResolveRow(rowPtrWide, mockReader);
+            if (ptrWideHit == null || ptrWideHit.Text != "WideString" || ptrWideHit.Encoding != "UTF-16LE")
+            {
+                Console.WriteLine($"  [FAIL] Pointer UTF-16LE deref mismatch: {ptrWideHit}");
+                return false;
+            }
+
+            // 4. Noise rejection (< 4 chars, pure whitespace, control bytes)
+            var rowShort = new TraceRow { Id = 5, Ip = 0x140001040UL, Disasm = "mov eax, 0x434241" }; // "ABC"
+            var rowSpaces = new TraceRow { Id = 6, Ip = 0x140001050UL, Disasm = "mov eax, 0x20202020" };
+            var rowCtrl = new TraceRow { Id = 7, Ip = 0x140001060UL, Disasm = "mov eax, 0x07060504" };
+            if (resolver.ResolveRow(rowShort) != null || resolver.ResolveRow(rowSpaces) != null || resolver.ResolveRow(rowCtrl) != null)
+            {
+                Console.WriteLine("  [FAIL] Noise rejection failed for short/space/control immediates.");
+                return false;
+            }
+
+            // 5. ReadMemory command pipe protocol roundtrip (legacy GotoAddress ID preserved)
+            if (X64DbgCmdClient.MsgGotoAddress != 100 || X64DbgCmdClient.MsgReadMemory != 101)
+            {
+                Console.WriteLine("  [FAIL] TraceViewerCmd message IDs changed unexpectedly.");
+                return false;
+            }
+
+            byte[] reqFrame = X64DbgCmdClient.BuildReadMemoryFrame(0x140050000UL, 9999);
+            if (!X64DbgCmdClient.TryParseReadMemoryRequest(reqFrame, out ulong parsedAddr, out uint parsedLen) ||
+                parsedAddr != 0x140050000UL || parsedLen != X64DbgCmdClient.MaxReadMemoryLength)
+            {
+                Console.WriteLine($"  [FAIL] ReadMemory request roundtrip failed: addr=0x{parsedAddr:X}, len={parsedLen}");
+                return false;
+            }
+
+            byte[] respPayload = System.Text.Encoding.ASCII.GetBytes("ok-mem");
+            byte[] respFrame = X64DbgCmdClient.BuildReadMemoryResponse(respPayload);
+            if (respFrame.Length != X64DbgBridgeProtocol.HeaderSize + respPayload.Length)
+            {
+                Console.WriteLine($"  [FAIL] ReadMemory response frame length mismatch: {respFrame.Length}");
+                return false;
+            }
+
+            Console.WriteLine("  [PASS] StringLiteralResolver (ASCII/UTF-16LE, mem/imm/reg/PE, noise filter) and ReadMemory protocol roundtrip verified.");
             return true;
         }
     }

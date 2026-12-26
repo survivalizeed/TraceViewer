@@ -35,9 +35,12 @@ namespace tvbridge
         PtSetReady = 17,
         PtSetProgress = 18,
 
-        // One-way: TraceViewer -> x64dbg Plugin (on kCmdPipeName)
+        // One-way / Req-Resp: TraceViewer -> x64dbg Plugin (on kCmdPipeName)
         GotoAddress = 100,
+        ReadMemory = 101,
     };
+
+    constexpr uint32_t kMaxReadMemoryLen = 256u;
 
 #pragma pack(push, 1)
     struct FrameHeader

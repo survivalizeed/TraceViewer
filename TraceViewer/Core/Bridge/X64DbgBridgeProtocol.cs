@@ -19,6 +19,10 @@ namespace TraceViewer.Core.Bridge
         ModuleSnapshot = 16,
         PtSetReady = 17,
         PtSetProgress = 18,
+
+        // One-way / Req-Resp: TraceViewer -> x64dbg Plugin (on TraceViewerCmd pipe)
+        GotoAddress = 100,
+        ReadMemory = 101,
     }
 
     [Flags]
