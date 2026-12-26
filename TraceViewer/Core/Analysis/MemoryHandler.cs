@@ -314,30 +314,52 @@ namespace TraceViewer.Core.Analysis
         }
 
         /// <summary>
-        /// Resolves the best address to jump to in Stack or Heap view for the given trace row.
-        /// Priority: clicked register value, memory access pointer/address, register change target.
+        /// Describes a dereferenced memory target (single or multi-level pointer chase) in Stack or Heap view.
         /// </summary>
-        public bool TryFindFollowTarget(
-            TraceRow? row,
-            ulong? preferredAddress,
-            out ulong targetAddress,
-            out bool isStack)
+        public readonly record struct FollowMemoryTarget(ulong Address, bool IsStack, int DerefDepth, ulong? ViaAddress = null);
+
+        /// <summary>
+        /// Reads an 8-byte little-endian value at <paramref name="address"/> as of <paramref name="stepIndex"/>.
+        /// </summary>
+        public bool TryReadUInt64At(int stepIndex, ulong address, out ulong value, out bool isStack)
         {
-            targetAddress = 0;
+            value = 0;
             isStack = false;
-            if (row == null)
+            Span<byte> buf = stackalloc byte[8];
+            int count = ReadContiguousBytesAt(stepIndex, address, buf, out isStack);
+            if (count < 8)
                 return false;
 
-            int stepIdx = row.Id > 0 ? row.Id - 1 : 0;
+            value = System.Buffers.Binary.BinaryPrimitives.ReadUInt64LittleEndian(buf);
+            return true;
+        }
 
-            bool Check(ulong addr, out bool foundStack)
+        /// <summary>
+        /// Finds dereferenced pointer targets in Stack or Heap view for the given trace row,
+        /// chasing pointer-to-pointer chains (double/multi deref) up to <paramref name="maxDepth"/>.
+        /// Raw instruction memory slots (like [rsp+0x50] which are already auto-scrolled on hover)
+        /// are intentionally excluded unless reached as a dereferenced target value.
+        /// </summary>
+        public List<FollowMemoryTarget> FindFollowTargets(
+            TraceRow? row,
+            ulong? preferredAddress,
+            int maxDepth = 3)
+        {
+            var results = new List<FollowMemoryTarget>();
+            if (row == null)
+                return results;
+
+            int stepIdx = row.Id > 0 ? row.Id - 1 : 0;
+            var seenAddresses = new HashSet<ulong>();
+
+            static bool IsPlausiblePtr(ulong addr) => addr >= 0x10000UL && addr <= 0x00007FFFFFFFFFFFUL;
+
+            bool IsMapped(ulong addr, out bool foundStack)
             {
                 foundStack = false;
-                if (addr < 0x10000UL || addr > 0x00007FFFFFFFFFFFUL)
+                if (!IsPlausiblePtr(addr))
                     return false;
 
-                // Prefer step-accurate match at row.Id - 1 (same snapshot shown by StackView/HeapView),
-                // and fall back to row.Id in case the instruction itself just wrote the memory.
                 if (ContainsAddressAt(stepIdx, addr, stack: true) || ContainsAddressAt(row.Id, addr, stack: true))
                 {
                     foundStack = true;
@@ -351,44 +373,97 @@ namespace TraceViewer.Core.Analysis
                 return false;
             }
 
-            if (preferredAddress.HasValue && Check(preferredAddress.Value, out isStack))
+            void Chase(ulong rootAddr, ulong? viaAddr)
             {
-                targetAddress = preferredAddress.Value;
-                return true;
+                if (!IsPlausiblePtr(rootAddr))
+                    return;
+
+                var chainVisited = new HashSet<ulong>();
+                ulong current = rootAddr;
+                ulong? prev = viaAddr;
+
+                for (int depth = 0; depth < Math.Max(1, maxDepth); depth++)
+                {
+                    if (!IsPlausiblePtr(current) || !chainVisited.Add(current))
+                        break;
+
+                    if (IsMapped(current, out bool isStack) && seenAddresses.Add(current))
+                    {
+                        results.Add(new FollowMemoryTarget(current, isStack, depth, prev));
+                    }
+
+                    // Follow next pointer level if current holds a valid 8-byte pointer in trace memory.
+                    ulong nextPtr = 0;
+                    bool hasNext = TryReadUInt64At(stepIdx, current, out nextPtr, out _) ||
+                                   TryReadUInt64At(row.Id, current, out nextPtr, out _);
+                    if (!hasNext || !IsPlausiblePtr(nextPtr) || nextPtr == current)
+                        break;
+
+                    prev = current;
+                    current = nextPtr;
+                }
             }
 
+            // 1. Clicked register token value (explicit user intent)
+            if (preferredAddress.HasValue && IsPlausiblePtr(preferredAddress.Value))
+                Chase(preferredAddress.Value, null);
+
+            // 2. Memory access values & pointer contents stored at the accessed slot (double-deref from stack/heap)
             if (row.Mem != null)
             {
                 for (int i = 0; i < row.Mem.Count; i++)
                 {
                     var m = row.Mem[i];
                     if (m == null) continue;
-                    if (m.size == 8 && Check(m.Value, out isStack))
+
+                    if (m.size == 8 && IsPlausiblePtr(m.Value))
+                        Chase(m.Value, m.Address != 0 ? m.Address : null);
+
+                    if (IsPlausiblePtr(m.Address))
                     {
-                        targetAddress = m.Value;
-                        return true;
-                    }
-                    if (Check(m.Address, out isStack))
-                    {
-                        targetAddress = m.Address;
-                        return true;
+                        if ((TryReadUInt64At(stepIdx, m.Address, out ulong slotPtr, out _) ||
+                             TryReadUInt64At(row.Id, m.Address, out slotPtr, out _)) &&
+                            IsPlausiblePtr(slotPtr))
+                        {
+                            Chase(slotPtr, m.Address);
+                        }
                     }
                 }
             }
 
+            // 3. Register change destination values (e.g. `cmova rcx, [rsp+0x50]` -> 0x01B3...)
             if (row.Regchanges != null && row.Regchanges.Count >= 6)
             {
                 for (int i = 0; i + 5 < row.Regchanges.Count; i += 6)
                 {
-                    string raw = row.Regchanges[i + 4];
-                    if (TryParseHex(raw, out ulong regVal) && Check(regVal, out isStack))
-                    {
-                        targetAddress = regVal;
-                        return true;
-                    }
+                    if (TryParseHex(row.Regchanges[i + 4], out ulong regVal) && IsPlausiblePtr(regVal))
+                        Chase(regVal, null);
                 }
             }
 
+            // Prefer the deepest dereferenced target (actual data) first.
+            results.Sort((a, b) => b.DerefDepth.CompareTo(a.DerefDepth));
+            return results;
+        }
+
+        /// <summary>
+        /// Resolves the best dereferenced address to jump to in Stack or Heap view for the given trace row.
+        /// </summary>
+        public bool TryFindFollowTarget(
+            TraceRow? row,
+            ulong? preferredAddress,
+            out ulong targetAddress,
+            out bool isStack)
+        {
+            var targets = FindFollowTargets(row, preferredAddress);
+            if (targets.Count > 0)
+            {
+                targetAddress = targets[0].Address;
+                isStack = targets[0].IsStack;
+                return true;
+            }
+            targetAddress = 0;
+            isStack = false;
             return false;
         }
 

@@ -2253,27 +2253,59 @@ namespace TraceViewer.Tests
                 return false;
             }
 
-            // 8. Follow in Stack / Heap target resolution
-            bool foundStack = memState.TryFindFollowTarget(rowStackRefEarly, null, out ulong fStackAddr, out bool fIsStack);
-            if (!foundStack || fStackAddr != stackStrAddr || !fIsStack)
+            // 8. Follow in Stack / Heap dereference chains (single, double deref, and cycle safety)
+            const ulong stackSlotAddr = 0x000000F010002500UL;
+            const ulong heapPtr1 = 0x0000020000060000UL;
+            const ulong heapData2 = 0x0000020000070000UL;
+            memState.StackWrites.Add(new MemWrite(8, stackSlotAddr, heapPtr1, 8));
+            memState.HeapWrites.Add(new MemWrite(9, heapPtr1, heapData2, 8));
+            memState.HeapWrites.Add(new MemWrite(10, heapData2, BitConverter.ToUInt64(System.Text.Encoding.ASCII.GetBytes("Target!!"), 0), 8));
+
+            var rowDoubleDeref = new TraceRow
             {
-                Console.WriteLine($"  [FAIL] TryFindFollowTarget stack mismatch: ok={foundStack}, addr=0x{fStackAddr:X}, isStack={fIsStack}");
-                return false;
-            }
-            bool foundHeap = memState.TryFindFollowTarget(rowHeapRef, null, out ulong fHeapAddr, out bool fHeapIsStack);
-            if (!foundHeap || fHeapAddr != heapStrAddr || fHeapIsStack)
+                Id = 15,
+                Ip = 0x1400010A0UL,
+                Disasm = "cmova rcx, qword ptr [rsp + 0x50]",
+                Mem = [new MemoryAccess { Address = stackSlotAddr, Value = heapPtr1, size = 8 }],
+                Regchanges = ["rcx", " : ", "0x0", " -> ", $"0x{heapPtr1:X}", "  "]
+            };
+
+            var chain = memState.FindFollowTargets(rowDoubleDeref, null);
+            if (chain.Count < 2 || chain[0].Address != heapData2 || chain[0].IsStack || chain[0].ViaAddress != heapPtr1 ||
+                chain[1].Address != heapPtr1 || chain[1].IsStack)
             {
-                Console.WriteLine($"  [FAIL] TryFindFollowTarget heap mismatch: ok={foundHeap}, addr=0x{fHeapAddr:X}, isStack={fHeapIsStack}");
-                return false;
-            }
-            bool foundPreferred = memState.TryFindFollowTarget(rowStackRefEarly, heapStrAddr, out ulong fPrefAddr, out bool fPrefIsStack);
-            if (!foundPreferred || fPrefAddr != heapStrAddr || fPrefIsStack)
-            {
-                Console.WriteLine($"  [FAIL] TryFindFollowTarget preferred reg mismatch: ok={foundPreferred}, addr=0x{fPrefAddr:X}, isStack={fPrefIsStack}");
+                Console.WriteLine($"  [FAIL] Double deref follow chain mismatch: count={chain.Count}");
                 return false;
             }
 
-            Console.WriteLine("  [PASS] StringLiteralResolver (ASCII/UTF-16LE, mem/imm/reg/stack/heap/PE, ASCII column, Follow target, noise filter) and ReadMemory protocol roundtrip verified.");
+            // Raw memory slot containing non-pointer data should NOT produce a self-follow target
+            var rowRawSlot = new TraceRow
+            {
+                Id = 15,
+                Ip = 0x1400010B0UL,
+                Disasm = "mov rax, qword ptr [rsp + 0x20]",
+                Mem = [new MemoryAccess { Address = stackStrAddr, Value = 0x1234, size = 8 }]
+            };
+            if (memState.FindFollowTargets(rowRawSlot, null).Count != 0)
+            {
+                Console.WriteLine("  [FAIL] Raw non-pointer stack slot should not be returned as a follow target.");
+                return false;
+            }
+
+            // Cycle safety: ptrA -> ptrB -> ptrA terminates cleanly
+            const ulong cycA = 0x0000020000080000UL;
+            const ulong cycB = 0x0000020000080010UL;
+            memState.HeapWrites.Add(new MemWrite(11, cycA, cycB, 8));
+            memState.HeapWrites.Add(new MemWrite(12, cycB, cycA, 8));
+            var rowCycle = new TraceRow { Id = 16, Ip = 0x1400010C0UL, Disasm = "mov rax, [rcx]", Mem = [new MemoryAccess { Address = 0x30000UL, Value = cycA, size = 8 }] };
+            var cycTargets = memState.FindFollowTargets(rowCycle, null);
+            if (cycTargets.Count != 2)
+            {
+                Console.WriteLine($"  [FAIL] Cycle deref test unexpected count: {cycTargets.Count}");
+                return false;
+            }
+
+            Console.WriteLine("  [PASS] StringLiteralResolver (ASCII/UTF-16LE, mem/imm/reg/stack/heap/PE, ASCII column, double-deref Follow, noise filter) and ReadMemory protocol roundtrip verified.");
             return true;
         }
     }

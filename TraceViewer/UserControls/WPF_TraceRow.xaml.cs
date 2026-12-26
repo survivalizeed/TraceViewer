@@ -42,6 +42,8 @@ namespace TraceViewer
         private string _contextRegValue = "";
         private ulong _contextFollowAddr;
         private bool _contextFollowIsStack;
+        private ulong _contextFollowAltAddr;
+        private bool _contextFollowAltIsStack;
         private MainWindow window;
 
         public WPF_TraceRow()
@@ -1162,6 +1164,7 @@ namespace TraceViewer
                 var copyModRvaItem = cm.Items.OfType<MenuItem>().FirstOrDefault(x => x.Name == "CopyModuleRva");
                 var copyRegItem = cm.Items.OfType<MenuItem>().FirstOrDefault(x => x.Name == "CopyRegValue");
                 var followMemItem = cm.Items.OfType<MenuItem>().FirstOrDefault(x => x.Name == "FollowInMemory");
+                var followMemAltItem = cm.Items.OfType<MenuItem>().FirstOrDefault(x => x.Name == "FollowInMemoryAlt");
 
                 if (copyModRvaItem != null)
                 {
@@ -1202,6 +1205,9 @@ namespace TraceViewer
                 {
                     _contextFollowAddr = 0;
                     _contextFollowIsStack = false;
+                    _contextFollowAltAddr = 0;
+                    _contextFollowAltIsStack = false;
+
                     ulong? preferredAddr = null;
                     if (!string.IsNullOrEmpty(_contextRegValue) &&
                         ulong.TryParse(_contextRegValue.StartsWith("0x", StringComparison.OrdinalIgnoreCase) ? _contextRegValue[2..] : _contextRegValue,
@@ -1212,18 +1218,38 @@ namespace TraceViewer
                         preferredAddr = parsedReg;
                     }
 
-                    if (MemoryHandler.ActiveState.TryFindFollowTarget(traceRow, preferredAddr, out ulong targetAddr, out bool isStack))
+                    var targets = MemoryHandler.ActiveState.FindFollowTargets(traceRow, preferredAddr);
+                    if (targets.Count > 0)
                     {
-                        _contextFollowAddr = targetAddr;
-                        _contextFollowIsStack = isStack;
-                        followMemItem.Header = isStack
-                            ? $"Follow in Stack (0x{targetAddr:X})"
-                            : $"Follow in Heap (0x{targetAddr:X})";
+                        var primary = targets[0];
+                        _contextFollowAddr = primary.Address;
+                        _contextFollowIsStack = primary.IsStack;
+                        string region = primary.IsStack ? "Stack" : "Heap";
+                        followMemItem.Header = primary.ViaAddress.HasValue
+                            ? $"Follow in {region} (0x{primary.Address:X} ← *0x{primary.ViaAddress.Value:X})"
+                            : $"Follow in {region} (0x{primary.Address:X})";
                         followMemItem.Visibility = Visibility.Visible;
                     }
                     else
                     {
                         followMemItem.Visibility = Visibility.Collapsed;
+                    }
+
+                    if (followMemAltItem != null)
+                    {
+                        if (targets.Count > 1)
+                        {
+                            var secondary = targets[1];
+                            _contextFollowAltAddr = secondary.Address;
+                            _contextFollowAltIsStack = secondary.IsStack;
+                            string altRegion = secondary.IsStack ? "Stack" : "Heap";
+                            followMemAltItem.Header = $"Follow ptr in {altRegion} (0x{secondary.Address:X})";
+                            followMemAltItem.Visibility = Visibility.Visible;
+                        }
+                        else
+                        {
+                            followMemAltItem.Visibility = Visibility.Collapsed;
+                        }
                     }
                 }
 
@@ -1361,6 +1387,12 @@ namespace TraceViewer
         {
             if (traceRow == null || _contextFollowAddr == 0) return;
             window.FollowInMemoryView(this, _contextFollowAddr, _contextFollowIsStack);
+        }
+
+        private void FollowInMemoryAlt_Click(object sender, RoutedEventArgs e)
+        {
+            if (traceRow == null || _contextFollowAltAddr == 0) return;
+            window.FollowInMemoryView(this, _contextFollowAltAddr, _contextFollowAltIsStack);
         }
 
         private void GotoInX64Dbg_Click(object sender, RoutedEventArgs e)
