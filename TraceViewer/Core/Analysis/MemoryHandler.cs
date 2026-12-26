@@ -202,6 +202,91 @@ namespace TraceViewer.Core.Analysis
             return result.OrderByDescending(pair => pair.Key).ToDictionary();
         }
 
+        /// <summary>
+        /// Reads contiguous bytes starting at <paramref name="address"/> as of <paramref name="stepIndex"/>
+        /// without sorting or copying the full memory map. Checks stack writes first, then heap writes.
+        /// </summary>
+        public int ReadContiguousBytesAt(int stepIndex, ulong address, Span<byte> destination, out bool isStack)
+        {
+            isStack = false;
+            if (stepIndex < 0 || destination.IsEmpty)
+                return 0;
+
+            int stackLen = ReadRegionContiguousBytesAt(stepIndex, address, destination, stack: true);
+            if (stackLen > 0)
+            {
+                isStack = true;
+                return stackLen;
+            }
+
+            return ReadRegionContiguousBytesAt(stepIndex, address, destination, stack: false);
+        }
+
+        private int ReadRegionContiguousBytesAt(int stepIndex, ulong address, Span<byte> destination, bool stack)
+        {
+            var writes = stack ? StackWrites : HeapWrites;
+            var initial = stack ? InitialStack : InitialHeap;
+            if (writes.Count == 0 && initial.Count == 0)
+                return 0;
+
+            int len = destination.Length;
+            ulong endAddress = unchecked(address + (ulong)len);
+            if (endAddress < address)
+                endAddress = ulong.MaxValue;
+
+            Span<bool> filled = len <= 256 ? stackalloc bool[len] : new bool[len];
+            filled.Clear();
+            int filledCount = 0;
+
+            if (writes.Count > 0)
+            {
+                int endIdx = UpperBoundStep(writes, stepIndex);
+                int minIdx = Math.Max(0, endIdx - 16384);
+                for (int i = endIdx - 1; i >= minIdx && filledCount < len; i--)
+                {
+                    var w = writes[i];
+                    ulong wEnd = unchecked(w.Address + w.Size);
+                    if (wEnd <= address || w.Address >= endAddress)
+                        continue;
+
+                    ulong val = w.Value;
+                    for (int k = 0; k < w.Size; k++)
+                    {
+                        ulong byteAddr = w.Address + (ulong)k;
+                        if (byteAddr >= address && byteAddr < endAddress)
+                        {
+                            int off = (int)(byteAddr - address);
+                            if (!filled[off])
+                            {
+                                destination[off] = (byte)((val >> (k * 8)) & 0xFF);
+                                filled[off] = true;
+                                filledCount++;
+                            }
+                        }
+                    }
+                }
+            }
+
+            if (initial.Count > 0 && filledCount < len)
+            {
+                for (int off = 0; off < len; off++)
+                {
+                    if (!filled[off] && initial.TryGetValue(address + (ulong)off, out byte b))
+                    {
+                        destination[off] = b;
+                        filled[off] = true;
+                        filledCount++;
+                    }
+                }
+            }
+
+            int contiguous = 0;
+            while (contiguous < len && filled[contiguous])
+                contiguous++;
+
+            return contiguous;
+        }
+
         private static void ApplyWrite(Dictionary<ulong, byte> dict, in MemWrite w)
         {
             ulong val = w.Value;

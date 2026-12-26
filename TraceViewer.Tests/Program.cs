@@ -2180,7 +2180,71 @@ namespace TraceViewer.Tests
                 return false;
             }
 
-            Console.WriteLine("  [PASS] StringLiteralResolver (ASCII/UTF-16LE, mem/imm/reg/PE, noise filter) and ReadMemory protocol roundtrip verified.");
+            // 6. Step-aware offline Stack & Heap string resolution via TraceMemoryState
+            var memState = new TraceMemoryState();
+            const ulong stackStrAddr = 0x000000F010002000UL;
+            const ulong heapStrAddr = 0x0000020000050000UL;
+            byte[] part1 = System.Text.Encoding.ASCII.GetBytes("Hello Wo");
+            byte[] part2 = System.Text.Encoding.ASCII.GetBytes("rld!");
+            memState.StackWrites.Add(new MemWrite(10, stackStrAddr, BitConverter.ToUInt64(part1, 0), 8));
+            memState.StackWrites.Add(new MemWrite(11, stackStrAddr + 8, BitConverter.ToUInt32(part2, 0), 4));
+            memState.StackWrites.Add(new MemWrite(12, stackStrAddr + 12, 0, 1));
+            // Overwrite the same stack slot later with a different string
+            byte[] updated = System.Text.Encoding.ASCII.GetBytes("Later!");
+            memState.StackWrites.Add(new MemWrite(20, stackStrAddr, BitConverter.ToUInt32(updated, 0), 4));
+            memState.StackWrites.Add(new MemWrite(21, stackStrAddr + 4, BitConverter.ToUInt16(updated, 4), 2));
+            memState.StackWrites.Add(new MemWrite(22, stackStrAddr + 6, 0, 1));
+
+            byte[] heapBytes = System.Text.Encoding.ASCII.GetBytes("HeapText");
+            memState.HeapWrites.Add(new MemWrite(5, heapStrAddr, BitConverter.ToUInt64(heapBytes, 0), 8));
+            memState.HeapWrites.Add(new MemWrite(6, heapStrAddr + 8, 0, 1));
+
+            var stepReader = new TraceMemoryStringReader(memState);
+            var stepResolver = new StringLiteralResolver();
+
+            var rowStackRefEarly = new TraceRow
+            {
+                Id = 13,
+                Ip = 0x140001070UL,
+                Disasm = "lea rcx, [rsp + 0x20]",
+                Regchanges = ["rcx", " : ", "0x0", " -> ", $"0x{stackStrAddr:X}", "  "]
+            };
+            var stackEarlyHit = stepResolver.ResolveRow(rowStackRefEarly, null, stepReader);
+            if (stackEarlyHit == null || stackEarlyHit.Text != "Hello World!" || stackEarlyHit.Source != "stack")
+            {
+                Console.WriteLine($"  [FAIL] Stack string (early step) mismatch: {stackEarlyHit}");
+                return false;
+            }
+
+            var rowStackRefLate = new TraceRow
+            {
+                Id = 25,
+                Ip = 0x140001080UL,
+                Disasm = "lea rcx, [rsp + 0x20]",
+                Regchanges = ["rcx", " : ", "0x0", " -> ", $"0x{stackStrAddr:X}", "  "]
+            };
+            var stackLateHit = stepResolver.ResolveRow(rowStackRefLate, null, stepReader);
+            if (stackLateHit == null || stackLateHit.Text != "Later!" || stackLateHit.Source != "stack")
+            {
+                Console.WriteLine($"  [FAIL] Stack string (overwritten later step) mismatch: {stackLateHit}");
+                return false;
+            }
+
+            var rowHeapRef = new TraceRow
+            {
+                Id = 14,
+                Ip = 0x140001090UL,
+                Disasm = "mov rdx, [rax]",
+                Mem = [new MemoryAccess { Address = heapStrAddr, Value = 0, size = 8 }]
+            };
+            var heapHit = stepResolver.ResolveRow(rowHeapRef, null, stepReader);
+            if (heapHit == null || heapHit.Text != "HeapText" || heapHit.Source != "heap")
+            {
+                Console.WriteLine($"  [FAIL] Heap string resolution mismatch: {heapHit}");
+                return false;
+            }
+
+            Console.WriteLine("  [PASS] StringLiteralResolver (ASCII/UTF-16LE, mem/imm/reg/stack/heap/PE, noise filter) and ReadMemory protocol roundtrip verified.");
             return true;
         }
     }

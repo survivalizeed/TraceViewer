@@ -18,6 +18,7 @@ namespace TraceViewer
         private string? _cachedDocumentId;
         private string? _cachedPeReaderPath;
         private IStringMemoryReader? _cachedPeReader;
+        private IStepStringMemoryReader? _cachedStepReader;
         private readonly ConcurrentQueue<(int RowId, ulong Address)> _liveStringQueue = new();
         private readonly ConcurrentDictionary<ulong, byte> _liveStringInFlight = new();
         private int _liveStringWorkerRunning;
@@ -33,8 +34,19 @@ namespace TraceViewer
                 _cachedDocumentId = docId;
                 _cachedPeReaderPath = null;
                 _cachedPeReader = null;
+                _cachedStepReader = ActiveTrace?.MemoryState != null
+                    ? new TraceMemoryStringReader(ActiveTrace.MemoryState)
+                    : null;
                 _stringResolver.Clear();
             }
+        }
+
+        internal IStepStringMemoryReader? GetActiveStepStringMemoryReader()
+        {
+            EnsureStringCacheMatchesActiveTab();
+            if (_cachedStepReader == null && ActiveTrace?.MemoryState != null)
+                _cachedStepReader = new TraceMemoryStringReader(ActiveTrace.MemoryState);
+            return _cachedStepReader;
         }
 
         internal IStringMemoryReader? GetActiveStringMemoryReader()
@@ -74,7 +86,8 @@ namespace TraceViewer
                 return null;
 
             var peReader = GetActiveStringMemoryReader();
-            var resolved = _stringResolver.ResolveRow(row, peReader);
+            var stepReader = GetActiveStepStringMemoryReader();
+            var resolved = _stringResolver.ResolveRow(row, peReader, stepReader);
             if (resolved != null)
                 return resolved;
 

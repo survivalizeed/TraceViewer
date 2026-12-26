@@ -4,6 +4,7 @@ using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Globalization;
 using System.Text;
+using TraceViewer.Core.Analysis;
 using TraceViewer.Core.Analysis.Devirtualizer.Static;
 
 namespace TraceViewer.Core
@@ -37,6 +38,51 @@ namespace TraceViewer.Core
     public interface IStringMemoryReader
     {
         bool TryReadBytes(ulong address, int maxLength, out byte[] data, out string sourceLabel);
+    }
+
+    /// <summary>
+    /// Step-aware memory reader backed by execution trace history (stack and heap at a specific row step).
+    /// </summary>
+    public interface IStepStringMemoryReader
+    {
+        bool TryReadBytesAt(int stepIndex, ulong address, int maxLength, out byte[] data, out string sourceLabel);
+    }
+
+    /// <summary>
+    /// Adapts a <see cref="TraceMemoryState"/> to <see cref="IStepStringMemoryReader"/> so stack-built
+    /// and heap strings resolve offline accurately at each instruction step.
+    /// </summary>
+    public sealed class TraceMemoryStringReader : IStepStringMemoryReader
+    {
+        private readonly TraceMemoryState _memoryState;
+
+        public TraceMemoryStringReader(TraceMemoryState memoryState)
+        {
+            _memoryState = memoryState ?? throw new ArgumentNullException(nameof(memoryState));
+        }
+
+        public bool TryReadBytesAt(int stepIndex, ulong address, int maxLength, out byte[] data, out string sourceLabel)
+        {
+            data = [];
+            sourceLabel = "";
+            if (stepIndex < 0 || maxLength <= 0)
+                return false;
+
+            if (!_memoryState.HasMemory(stack: true) && !_memoryState.HasMemory(stack: false) &&
+                _memoryState.InitialStack.Count == 0 && _memoryState.InitialHeap.Count == 0)
+            {
+                return false;
+            }
+
+            Span<byte> buf = maxLength <= 256 ? stackalloc byte[maxLength] : new byte[maxLength];
+            int count = _memoryState.ReadContiguousBytesAt(stepIndex, address, buf, out bool isStack);
+            if (count <= 0)
+                return false;
+
+            data = buf[..count].ToArray();
+            sourceLabel = isStack ? "stack" : "heap";
+            return true;
+        }
     }
 
     /// <summary>
@@ -155,7 +201,7 @@ namespace TraceViewer.Core
 
         public bool IsKnownNegative(ulong address) => _liveNegativeCache.ContainsKey(address);
 
-        public ResolvedString? ResolveRow(TraceRow? row, IStringMemoryReader? memoryReader = null)
+        public ResolvedString? ResolveRow(TraceRow? row, IStringMemoryReader? memoryReader = null, IStepStringMemoryReader? stepMemoryReader = null)
         {
             if (row == null)
                 return null;
@@ -163,19 +209,20 @@ namespace TraceViewer.Core
             if (_rowCache.TryGetValue(row.Id, out var cached))
                 return cached;
 
-            var resolved = ResolveRowUncached(row, memoryReader);
+            var resolved = ResolveRowUncached(row, memoryReader, stepMemoryReader);
             _rowCache[row.Id] = resolved;
             return resolved;
         }
 
-        public ResolvedString? ResolveRowUncached(TraceRow row, IStringMemoryReader? memoryReader = null)
+        public ResolvedString? ResolveRowUncached(TraceRow row, IStringMemoryReader? memoryReader = null, IStepStringMemoryReader? stepMemoryReader = null)
         {
             if (row == null)
                 return null;
 
             int minLen = Math.Max(2, MinLength);
 
-            // 1. Trace memory accesses: direct inline bytes first, then pointer dereference via PE/dump/live reader.
+            // 1. Trace memory accesses: prefer full contiguous stack/heap string at mem.Address,
+            //    then inline bytes, then pointer dereference via step/PE/dump reader.
             var memList = row.Mem;
             if (memList != null && memList.Count > 0)
             {
@@ -184,25 +231,28 @@ namespace TraceViewer.Core
                     var mem = memList[i];
                     if (mem == null) continue;
 
+                    if (mem.size == 8 && IsPlausiblePointer(mem.Value) &&
+                        TryResolvePointer(row.Id, mem.Value, memoryReader, stepMemoryReader, out var ptrHit) && ptrHit != null)
+                    {
+                        return ptrHit;
+                    }
+
+                    if (IsPlausiblePointer(mem.Address) &&
+                        TryResolveStepAddress(row.Id, mem.Address, stepMemoryReader, out var memStackHit) && memStackHit != null)
+                    {
+                        return memStackHit;
+                    }
+
                     int byteSize = mem.size > 0 ? Math.Min(mem.size, 8) : 8;
                     if (byteSize >= minLen && TryDecodeInlineValue(mem.Value, byteSize, minLen, out string inlineMem, out string inlineEnc))
                     {
                         return new ResolvedString(Truncate(inlineMem), inlineEnc, "mem");
                     }
 
-                    if (memoryReader != null)
+                    if (memoryReader != null && IsPlausiblePointer(mem.Address) &&
+                        TryResolveAddress(mem.Address, memoryReader, out var addrHit) && addrHit != null)
                     {
-                        if (mem.size == 8 && IsPlausiblePointer(mem.Value) &&
-                            TryResolveAddress(mem.Value, memoryReader, out var ptrHit) && ptrHit != null)
-                        {
-                            return ptrHit;
-                        }
-
-                        if (IsPlausiblePointer(mem.Address) &&
-                            TryResolveAddress(mem.Address, memoryReader, out var addrHit) && addrHit != null)
-                        {
-                            return addrHit;
-                        }
+                        return addrHit;
                     }
                 }
             }
@@ -221,8 +271,8 @@ namespace TraceViewer.Core
                             return new ResolvedString(Truncate(immStr), immEnc, "imm");
                         }
 
-                        if (memoryReader != null && IsPlausiblePointer(imm) &&
-                            TryResolveAddress(imm, memoryReader, out var immPtrHit) && immPtrHit != null)
+                        if (IsPlausiblePointer(imm) &&
+                            TryResolvePointer(row.Id, imm, memoryReader, stepMemoryReader, out var immPtrHit) && immPtrHit != null)
                         {
                             return immPtrHit;
                         }
@@ -230,7 +280,7 @@ namespace TraceViewer.Core
                 }
             }
 
-            // 3. Register changes (contains post-instruction effective addresses like `lea rcx, [rip+disp]` and loaded constants).
+            // 3. Register changes (contains post-instruction effective addresses like `lea rcx, [rsp+0x20]` / `lea rcx, [rip+disp]`).
             var regChanges = row.Regchanges;
             if (regChanges != null && regChanges.Count >= 6)
             {
@@ -240,8 +290,8 @@ namespace TraceViewer.Core
                     if (!TryParseHexUInt64(newValStr, out ulong newVal))
                         continue;
 
-                    if (memoryReader != null && IsPlausiblePointer(newVal) &&
-                        TryResolveAddress(newVal, memoryReader, out var regPtrHit) && regPtrHit != null)
+                    if (IsPlausiblePointer(newVal) &&
+                        TryResolvePointer(row.Id, newVal, memoryReader, stepMemoryReader, out var regPtrHit) && regPtrHit != null)
                     {
                         return regPtrHit;
                     }
@@ -254,6 +304,36 @@ namespace TraceViewer.Core
             }
 
             return null;
+        }
+
+        private bool TryResolvePointer(
+            int stepIndex,
+            ulong address,
+            IStringMemoryReader? memoryReader,
+            IStepStringMemoryReader? stepMemoryReader,
+            out ResolvedString? resolved)
+        {
+            if (TryResolveStepAddress(stepIndex, address, stepMemoryReader, out resolved) && resolved != null)
+                return true;
+
+            return TryResolveAddress(address, memoryReader, out resolved);
+        }
+
+        private bool TryResolveStepAddress(
+            int stepIndex,
+            ulong address,
+            IStepStringMemoryReader? stepMemoryReader,
+            out ResolvedString? resolved)
+        {
+            resolved = null;
+            if (stepMemoryReader == null || !IsPlausiblePointer(address))
+                return false;
+
+            if (!stepMemoryReader.TryReadBytesAt(stepIndex, address, MaxScanLength, out byte[] data, out string sourceLabel) || data.Length < 2)
+                return false;
+
+            resolved = DecodeBuffer(data, MinLength, sourceLabel, address);
+            return resolved != null;
         }
 
         public bool TryResolveAddress(ulong address, IStringMemoryReader? memoryReader, out ResolvedString? resolved)
