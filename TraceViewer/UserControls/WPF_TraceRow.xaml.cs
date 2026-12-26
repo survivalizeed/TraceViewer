@@ -1242,11 +1242,54 @@ namespace TraceViewer
                         followMemItem.Header = primary.ViaAddress.HasValue
                             ? $"Follow in {region} (0x{primary.Address:X} ← *0x{primary.ViaAddress.Value:X}{stepSuffix})"
                             : $"Follow in {region} (0x{primary.Address:X}{stepSuffix})";
+                        followMemItem.IsEnabled = true;
                         followMemItem.Visibility = Visibility.Visible;
                     }
                     else
                     {
-                        followMemItem.Visibility = Visibility.Collapsed;
+                        ulong? unmappedPtr = preferredAddr;
+                        if (!unmappedPtr.HasValue || !StringLiteralResolver.IsPlausiblePointer(unmappedPtr.Value))
+                        {
+                            unmappedPtr = null;
+                            if (traceRow.Mem != null)
+                            {
+                                for (int i = 0; i < traceRow.Mem.Count; i++)
+                                {
+                                    var m = traceRow.Mem[i];
+                                    if (m != null && m.size == 8 && StringLiteralResolver.IsPlausiblePointer(m.Value))
+                                    {
+                                        unmappedPtr = m.Value;
+                                        break;
+                                    }
+                                }
+                            }
+                            if (!unmappedPtr.HasValue && traceRow.Regchanges != null && traceRow.Regchanges.Count >= 6)
+                            {
+                                for (int i = 0; i + 5 < traceRow.Regchanges.Count; i += 6)
+                                {
+                                    string raw = traceRow.Regchanges[i + 4].Trim();
+                                    if (ulong.TryParse(raw.StartsWith("0x", StringComparison.OrdinalIgnoreCase) ? raw[2..] : raw,
+                                            System.Globalization.NumberStyles.HexNumber,
+                                            System.Globalization.CultureInfo.InvariantCulture,
+                                            out ulong rv) && StringLiteralResolver.IsPlausiblePointer(rv))
+                                    {
+                                        unmappedPtr = rv;
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+
+                        if (unmappedPtr.HasValue)
+                        {
+                            followMemItem.Header = $"Follow 0x{unmappedPtr.Value:X} (not in trace memory)";
+                            followMemItem.IsEnabled = false;
+                            followMemItem.Visibility = Visibility.Visible;
+                        }
+                        else
+                        {
+                            followMemItem.Visibility = Visibility.Collapsed;
+                        }
                     }
 
                     if (followMemAltItem != null)
