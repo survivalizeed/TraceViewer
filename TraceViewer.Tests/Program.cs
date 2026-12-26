@@ -2244,7 +2244,16 @@ namespace TraceViewer.Tests
                 return false;
             }
 
-            Console.WriteLine("  [PASS] StringLiteralResolver (ASCII/UTF-16LE, mem/imm/reg/stack/heap/PE, noise filter) and ReadMemory protocol roundtrip verified.");
+            // 7. Stack/Heap ASCII dump column formatting (descending bytes -> ascending ASCII)
+            byte[] descBytes = [0x00, 0x0A, (byte)'!', (byte)'o', (byte)'l', (byte)'l', (byte)'e', (byte)'H'];
+            string asciiCol = StringLiteralResolver.FormatMemoryLineAscii(descBytes);
+            if (asciiCol != "Hello!..")
+            {
+                Console.WriteLine($"  [FAIL] FormatMemoryLineAscii mismatch: expected 'Hello!..', got '{asciiCol}'");
+                return false;
+            }
+
+            Console.WriteLine("  [PASS] StringLiteralResolver (ASCII/UTF-16LE, mem/imm/reg/stack/heap/PE, ASCII column, noise filter) and ReadMemory protocol roundtrip verified.");
             return true;
         }
     }

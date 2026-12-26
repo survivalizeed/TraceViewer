@@ -603,6 +603,24 @@ namespace TraceViewer.Core
             return sb.ToString();
         }
 
+        /// <summary>
+        /// Formats a memory line's bytes (collected in descending address order) as a compact
+        /// ASCII dump column in ascending memory order (e.g. "Hello...").
+        /// </summary>
+        public static string FormatMemoryLineAscii(ReadOnlySpan<byte> descendingBytes)
+        {
+            if (descendingBytes.IsEmpty)
+                return "";
+
+            char[] chars = new char[descendingBytes.Length];
+            for (int i = 0; i < descendingBytes.Length; i++)
+            {
+                byte b = descendingBytes[descendingBytes.Length - 1 - i];
+                chars[i] = (b >= 0x20 && b <= 0x7E) ? (char)b : '.';
+            }
+            return new string(chars);
+        }
+
         private string Truncate(string s)
         {
             int max = Math.Max(8, MaxPreviewLength);

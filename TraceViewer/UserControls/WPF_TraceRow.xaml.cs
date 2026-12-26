@@ -351,6 +351,7 @@ namespace TraceViewer
             var memAccesses = traceRow.Mem;
             int alignment_counter = 0;
             var composedBuilder = new StringBuilder(16);
+            var lineBytes = new List<byte>(16);
             ulong? blockStartAddress = null;
             int rsp_index = 0;
             bool rspRendered = false;
@@ -384,6 +385,12 @@ namespace TraceViewer
                 paragraph.Inlines.Add(addrRun);
                 paragraph.Inlines.Add(new Run($"{HexPrefix}{data}") { Foreground = dataBrush });
 
+                if (lineBytes.Count > 0)
+                {
+                    string ascii = StringLiteralResolver.FormatMemoryLineAscii(System.Runtime.InteropServices.CollectionsMarshal.AsSpan(lineBytes));
+                    paragraph.Inlines.Add(new Run($"  | {ascii}") { Foreground = Brushes.Gray });
+                }
+
                 if (address == stack_alignment_base)
                 {
                     paragraph.Inlines.Add(new Run(" (BASE)") { Foreground = Brushes.Red });
@@ -397,6 +404,7 @@ namespace TraceViewer
 
                 paragraph.Inlines.Add(new LineBreak());
                 composedBuilder.Clear();
+                lineBytes.Clear();
                 alignment_counter = 0;
                 rsp_index = 0;
             };
@@ -443,11 +451,13 @@ namespace TraceViewer
                     paragraph.Inlines.Add(new LineBreak());
                     blockStartAddress = entry.Key;
                     composedBuilder.Clear();
+                    lineBytes.Clear();
                     alignment_counter = 0;
                     rsp_index = 0;
                 }
 
                 composedBuilder.Append(entry.Value.ToString("X2"));
+                lineBytes.Add(entry.Value);
                 alignment_counter++;
 
                 if (entry.Key == updated_rsp)
@@ -520,6 +530,7 @@ namespace TraceViewer
             var memAccesses = traceRow.Mem;
             int alignment_counter = 0;
             var composedBuilder = new StringBuilder(16);
+            var lineBytes = new List<byte>(16);
             ulong? blockStartAddress = null;
             Run? firstChangedRun = null;
 
@@ -551,6 +562,12 @@ namespace TraceViewer
                 paragraph.Inlines.Add(addrRun);
                 paragraph.Inlines.Add(new Run($"{HexPrefix}{data}") { Foreground = dataBrush });
 
+                if (lineBytes.Count > 0)
+                {
+                    string ascii = StringLiteralResolver.FormatMemoryLineAscii(System.Runtime.InteropServices.CollectionsMarshal.AsSpan(lineBytes));
+                    paragraph.Inlines.Add(new Run($"  | {ascii}") { Foreground = Brushes.Gray });
+                }
+
                 if (address == heap_alignment_base)
                 {
                     paragraph.Inlines.Add(new Run(" (BASE)") { Foreground = Brushes.Red });
@@ -558,6 +575,7 @@ namespace TraceViewer
 
                 paragraph.Inlines.Add(new LineBreak());
                 composedBuilder.Clear();
+                lineBytes.Clear();
                 alignment_counter = 0;
             };
 
@@ -583,10 +601,12 @@ namespace TraceViewer
                     paragraph.Inlines.Add(new LineBreak());
                     blockStartAddress = entry.Key;
                     composedBuilder.Clear();
+                    lineBytes.Clear();
                     alignment_counter = 0;
                 }
 
                 composedBuilder.Append(entry.Value.ToString("X2"));
+                lineBytes.Add(entry.Value);
                 alignment_counter++;
 
                 if (heap_alignment_base + (ulong)heap_alignment == entry.Key)
