@@ -143,13 +143,17 @@ namespace TraceViewer
             }
         }
 
-        public void FollowInMemoryView(WPF_TraceRow rowControl, ulong address, bool isStack)
+        public void FollowInMemoryView(WPF_TraceRow rowControl, ulong address, bool isStack, int? atStepIndex = null)
         {
             SetStackHeapView(isStack);
+            MemoryViewGrid.UpdateLayout();
             CurrentHoveredRow = rowControl;
             CurrentHoveredTraceRowId = rowControl.CurrentTraceRow?.Id ?? -1;
-            rowControl.FollowMemoryAddress(address, isStack);
-            ShowStatusToast($"{(isStack ? "stack" : "heap")} → 0x{address:X}", isError: false);
+            rowControl.FollowMemoryAddress(address, isStack, atStepIndex);
+            string toast = atStepIndex.HasValue
+                ? $"{(isStack ? "stack" : "heap")} → 0x{address:X} (#{atStepIndex.Value})"
+                : $"{(isStack ? "stack" : "heap")} → 0x{address:X}";
+            ShowStatusToast(toast, isError: false);
         }
 
         private void StackHeapToggle_MouseDown(object sender, MouseButtonEventArgs e)

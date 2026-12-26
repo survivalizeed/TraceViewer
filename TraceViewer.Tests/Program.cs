@@ -2305,7 +2305,25 @@ namespace TraceViewer.Tests
                 return false;
             }
 
-            Console.WriteLine("  [PASS] StringLiteralResolver (ASCII/UTF-16LE, mem/imm/reg/stack/heap/PE, ASCII column, double-deref Follow, noise filter) and ReadMemory protocol roundtrip verified.");
+            // Future-step lookup: pointer loaded at step 15 whose target bytes first appear at step 30
+            const ulong futureHeapAddr = 0x00000251FB45F740UL;
+            memState.HeapWrites.Add(new MemWrite(30, futureHeapAddr, BitConverter.ToUInt64(System.Text.Encoding.ASCII.GetBytes("LaterStr"), 0), 8));
+            var rowFuture = new TraceRow
+            {
+                Id = 15,
+                Ip = 0x7FF7DEFD8DC0UL,
+                Disasm = "cmova rcx, qword ptr [rsp + 0x50]",
+                Mem = [new MemoryAccess { Address = stackSlotAddr, Value = futureHeapAddr, size = 8 }],
+                Regchanges = ["rcx", " : ", "0x6B302FF540", " -> ", $"0x{futureHeapAddr:X}", "  "]
+            };
+            var futureTargets = memState.FindFollowTargets(rowFuture, null);
+            if (futureTargets.Count == 0 || futureTargets[0].Address != futureHeapAddr || futureTargets[0].IsStack || futureTargets[0].AtStepIndex != 30)
+            {
+                Console.WriteLine($"  [FAIL] Future-step follow target mismatch: count={futureTargets.Count}");
+                return false;
+            }
+
+            Console.WriteLine("  [PASS] StringLiteralResolver (ASCII/UTF-16LE, mem/imm/reg/stack/heap/PE, ASCII column, double-deref + future-step Follow, noise filter) and ReadMemory protocol roundtrip verified.");
             return true;
         }
     }

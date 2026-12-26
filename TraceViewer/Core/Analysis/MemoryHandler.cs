@@ -315,8 +315,61 @@ namespace TraceViewer.Core.Analysis
 
         /// <summary>
         /// Describes a dereferenced memory target (single or multi-level pointer chase) in Stack or Heap view.
+        /// If <see cref="AtStepIndex"/> is set, the address first appears in trace memory at that step.
         /// </summary>
-        public readonly record struct FollowMemoryTarget(ulong Address, bool IsStack, int DerefDepth, ulong? ViaAddress = null);
+        public readonly record struct FollowMemoryTarget(
+            ulong Address,
+            bool IsStack,
+            int DerefDepth,
+            ulong? ViaAddress = null,
+            int? AtStepIndex = null);
+
+        /// <summary>
+        /// Finds the earliest trace step where <paramref name="address"/> is recorded in Stack or Heap memory.
+        /// </summary>
+        public bool TryFindFirstStepContaining(ulong address, out int stepIndex, out bool isStack)
+        {
+            stepIndex = -1;
+            isStack = false;
+            if (address == 0)
+                return false;
+
+            int stackStep = -1;
+            for (int i = 0; i < StackWrites.Count; i++)
+            {
+                var w = StackWrites[i];
+                if (address >= w.Address && address < unchecked(w.Address + w.Size))
+                {
+                    stackStep = w.StepIndex;
+                    break;
+                }
+            }
+
+            int heapStep = -1;
+            for (int i = 0; i < HeapWrites.Count; i++)
+            {
+                var w = HeapWrites[i];
+                if (address >= w.Address && address < unchecked(w.Address + w.Size))
+                {
+                    heapStep = w.StepIndex;
+                    break;
+                }
+            }
+
+            if (stackStep < 0 && heapStep < 0)
+                return false;
+
+            if (stackStep >= 0 && (heapStep < 0 || stackStep <= heapStep))
+            {
+                stepIndex = stackStep;
+                isStack = true;
+                return true;
+            }
+
+            stepIndex = heapStep;
+            isStack = false;
+            return true;
+        }
 
         /// <summary>
         /// Reads an 8-byte little-endian value at <paramref name="address"/> as of <paramref name="stepIndex"/>.
@@ -354,20 +407,39 @@ namespace TraceViewer.Core.Analysis
 
             static bool IsPlausiblePtr(ulong addr) => addr >= 0x10000UL && addr <= 0x00007FFFFFFFFFFFUL;
 
-            bool IsMapped(ulong addr, out bool foundStack)
+            bool IsMapped(ulong addr, out bool foundStack, out int? atStep)
             {
                 foundStack = false;
+                atStep = null;
                 if (!IsPlausiblePtr(addr))
                     return false;
 
-                if (ContainsAddressAt(stepIdx, addr, stack: true) || ContainsAddressAt(row.Id, addr, stack: true))
+                if (ContainsAddressAt(stepIdx, addr, stack: true))
                 {
                     foundStack = true;
                     return true;
                 }
-                if (ContainsAddressAt(stepIdx, addr, stack: false) || ContainsAddressAt(row.Id, addr, stack: false))
+                if (ContainsAddressAt(stepIdx, addr, stack: false))
                 {
                     foundStack = false;
+                    return true;
+                }
+                if (ContainsAddressAt(row.Id, addr, stack: true))
+                {
+                    foundStack = true;
+                    atStep = row.Id;
+                    return true;
+                }
+                if (ContainsAddressAt(row.Id, addr, stack: false))
+                {
+                    foundStack = false;
+                    atStep = row.Id;
+                    return true;
+                }
+                if (TryFindFirstStepContaining(addr, out int futureStep, out bool futureIsStack))
+                {
+                    foundStack = futureIsStack;
+                    atStep = futureStep;
                     return true;
                 }
                 return false;
@@ -387,15 +459,19 @@ namespace TraceViewer.Core.Analysis
                     if (!IsPlausiblePtr(current) || !chainVisited.Add(current))
                         break;
 
-                    if (IsMapped(current, out bool isStack) && seenAddresses.Add(current))
+                    int effectiveStep = stepIdx;
+                    if (IsMapped(current, out bool isStack, out int? atStep) && seenAddresses.Add(current))
                     {
-                        results.Add(new FollowMemoryTarget(current, isStack, depth, prev));
+                        if (atStep.HasValue)
+                            effectiveStep = atStep.Value;
+                        results.Add(new FollowMemoryTarget(current, isStack, depth, prev, atStep));
                     }
 
                     // Follow next pointer level if current holds a valid 8-byte pointer in trace memory.
                     ulong nextPtr = 0;
                     bool hasNext = TryReadUInt64At(stepIdx, current, out nextPtr, out _) ||
-                                   TryReadUInt64At(row.Id, current, out nextPtr, out _);
+                                   TryReadUInt64At(row.Id, current, out nextPtr, out _) ||
+                                   (effectiveStep != stepIdx && TryReadUInt64At(effectiveStep, current, out nextPtr, out _));
                     if (!hasNext || !IsPlausiblePtr(nextPtr) || nextPtr == current)
                         break;
 

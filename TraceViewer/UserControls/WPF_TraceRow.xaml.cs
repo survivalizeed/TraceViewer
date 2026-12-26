@@ -42,8 +42,10 @@ namespace TraceViewer
         private string _contextRegValue = "";
         private ulong _contextFollowAddr;
         private bool _contextFollowIsStack;
+        private int? _contextFollowStep;
         private ulong _contextFollowAltAddr;
         private bool _contextFollowAltIsStack;
+        private int? _contextFollowAltStep;
         private MainWindow window;
 
         public WPF_TraceRow()
@@ -311,15 +313,15 @@ namespace TraceViewer
             }
         }
 
-        public void FollowMemoryAddress(ulong address, bool isStack)
+        public void FollowMemoryAddress(ulong address, bool isStack, int? atStepIndex = null)
         {
             if (isStack)
-                UpdateStack(address);
+                UpdateStack(address, atStepIndex);
             else
-                UpdateHeap(address);
+                UpdateHeap(address, atStepIndex);
         }
 
-        void UpdateStack(ulong? focusAddress = null)
+        void UpdateStack(ulong? focusAddress = null, int? overrideStepIndex = null)
         {
             ulong updated_rsp = 0;
             if (TraceHandler.Trace != null && traceRow != null && traceRow.Id >= 0 && traceRow.Id < TraceHandler.Trace.Trace.Count)
@@ -342,7 +344,15 @@ namespace TraceViewer
                 return;
             }
 
-            var stack = MemoryHandler.GetMemoryStateAt(traceRow.Id - 1, true);
+            int snapshotStep = overrideStepIndex ?? (traceRow.Id - 1);
+            if (snapshotStep < 0)
+            {
+                FlowDocument emptyDoc = new FlowDocument();
+                window.StackView.Document = emptyDoc;
+                return;
+            }
+
+            var stack = MemoryHandler.GetMemoryStateAt(snapshotStep, true);
             if (stack == null || stack.Count == 0)
             {
                 var emptyDoc = new FlowDocument();
@@ -525,15 +535,15 @@ namespace TraceViewer
             UpdateRichTextBoxDocument(window.StackView, flowDoc, firstChangedRun);
         }
 
-        void UpdateHeap(ulong? focusAddress = null)
+        void UpdateHeap(ulong? focusAddress = null, int? overrideStepIndex = null)
         {
-            if (traceRow == null || !MemoryHandler.HasMemory(false) || traceRow.Id - 1 < 0)
+            if (traceRow == null || !MemoryHandler.HasMemory(false) || (!overrideStepIndex.HasValue && traceRow.Id - 1 < 0))
             {
                 window.HeapView.Document = new FlowDocument();
                 return;
             }
 
-            var heap = MemoryHandler.GetMemoryStateAt(traceRow.Id - 1, false);
+            var heap = MemoryHandler.GetMemoryStateAt(overrideStepIndex ?? (traceRow.Id - 1), false);
             if (heap == null || heap.Count == 0)
             {
                 window.HeapView.Document = new FlowDocument();
@@ -1205,8 +1215,10 @@ namespace TraceViewer
                 {
                     _contextFollowAddr = 0;
                     _contextFollowIsStack = false;
+                    _contextFollowStep = null;
                     _contextFollowAltAddr = 0;
                     _contextFollowAltIsStack = false;
+                    _contextFollowAltStep = null;
 
                     ulong? preferredAddr = null;
                     if (!string.IsNullOrEmpty(_contextRegValue) &&
@@ -1224,10 +1236,12 @@ namespace TraceViewer
                         var primary = targets[0];
                         _contextFollowAddr = primary.Address;
                         _contextFollowIsStack = primary.IsStack;
+                        _contextFollowStep = primary.AtStepIndex;
                         string region = primary.IsStack ? "Stack" : "Heap";
+                        string stepSuffix = primary.AtStepIndex.HasValue ? $" · #{primary.AtStepIndex.Value}" : "";
                         followMemItem.Header = primary.ViaAddress.HasValue
-                            ? $"Follow in {region} (0x{primary.Address:X} ← *0x{primary.ViaAddress.Value:X})"
-                            : $"Follow in {region} (0x{primary.Address:X})";
+                            ? $"Follow in {region} (0x{primary.Address:X} ← *0x{primary.ViaAddress.Value:X}{stepSuffix})"
+                            : $"Follow in {region} (0x{primary.Address:X}{stepSuffix})";
                         followMemItem.Visibility = Visibility.Visible;
                     }
                     else
@@ -1242,8 +1256,10 @@ namespace TraceViewer
                             var secondary = targets[1];
                             _contextFollowAltAddr = secondary.Address;
                             _contextFollowAltIsStack = secondary.IsStack;
+                            _contextFollowAltStep = secondary.AtStepIndex;
                             string altRegion = secondary.IsStack ? "Stack" : "Heap";
-                            followMemAltItem.Header = $"Follow ptr in {altRegion} (0x{secondary.Address:X})";
+                            string altStepSuffix = secondary.AtStepIndex.HasValue ? $" · #{secondary.AtStepIndex.Value}" : "";
+                            followMemAltItem.Header = $"Follow ptr in {altRegion} (0x{secondary.Address:X}{altStepSuffix})";
                             followMemAltItem.Visibility = Visibility.Visible;
                         }
                         else
@@ -1386,13 +1402,13 @@ namespace TraceViewer
         private void FollowInMemory_Click(object sender, RoutedEventArgs e)
         {
             if (traceRow == null || _contextFollowAddr == 0) return;
-            window.FollowInMemoryView(this, _contextFollowAddr, _contextFollowIsStack);
+            window.FollowInMemoryView(this, _contextFollowAddr, _contextFollowIsStack, _contextFollowStep);
         }
 
         private void FollowInMemoryAlt_Click(object sender, RoutedEventArgs e)
         {
             if (traceRow == null || _contextFollowAltAddr == 0) return;
-            window.FollowInMemoryView(this, _contextFollowAltAddr, _contextFollowAltIsStack);
+            window.FollowInMemoryView(this, _contextFollowAltAddr, _contextFollowAltIsStack, _contextFollowAltStep);
         }
 
         private void GotoInX64Dbg_Click(object sender, RoutedEventArgs e)
