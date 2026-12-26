@@ -2253,7 +2253,27 @@ namespace TraceViewer.Tests
                 return false;
             }
 
-            Console.WriteLine("  [PASS] StringLiteralResolver (ASCII/UTF-16LE, mem/imm/reg/stack/heap/PE, ASCII column, noise filter) and ReadMemory protocol roundtrip verified.");
+            // 8. Follow in Stack / Heap target resolution
+            bool foundStack = memState.TryFindFollowTarget(rowStackRefEarly, null, out ulong fStackAddr, out bool fIsStack);
+            if (!foundStack || fStackAddr != stackStrAddr || !fIsStack)
+            {
+                Console.WriteLine($"  [FAIL] TryFindFollowTarget stack mismatch: ok={foundStack}, addr=0x{fStackAddr:X}, isStack={fIsStack}");
+                return false;
+            }
+            bool foundHeap = memState.TryFindFollowTarget(rowHeapRef, null, out ulong fHeapAddr, out bool fHeapIsStack);
+            if (!foundHeap || fHeapAddr != heapStrAddr || fHeapIsStack)
+            {
+                Console.WriteLine($"  [FAIL] TryFindFollowTarget heap mismatch: ok={foundHeap}, addr=0x{fHeapAddr:X}, isStack={fHeapIsStack}");
+                return false;
+            }
+            bool foundPreferred = memState.TryFindFollowTarget(rowStackRefEarly, heapStrAddr, out ulong fPrefAddr, out bool fPrefIsStack);
+            if (!foundPreferred || fPrefAddr != heapStrAddr || fPrefIsStack)
+            {
+                Console.WriteLine($"  [FAIL] TryFindFollowTarget preferred reg mismatch: ok={foundPreferred}, addr=0x{fPrefAddr:X}, isStack={fPrefIsStack}");
+                return false;
+            }
+
+            Console.WriteLine("  [PASS] StringLiteralResolver (ASCII/UTF-16LE, mem/imm/reg/stack/heap/PE, ASCII column, Follow target, noise filter) and ReadMemory protocol roundtrip verified.");
             return true;
         }
     }

@@ -287,6 +287,126 @@ namespace TraceViewer.Core.Analysis
             return contiguous;
         }
 
+        /// <summary>
+        /// Checks whether <paramref name="address"/> exists in stack or heap memory as of <paramref name="stepIndex"/>.
+        /// </summary>
+        public bool ContainsAddressAt(int stepIndex, ulong address, bool stack)
+        {
+            if (stepIndex < 0 || address == 0)
+                return false;
+
+            var initial = stack ? InitialStack : InitialHeap;
+            if (initial.ContainsKey(address))
+                return true;
+
+            var writes = stack ? StackWrites : HeapWrites;
+            if (writes.Count == 0)
+                return false;
+
+            int endIdx = UpperBoundStep(writes, stepIndex);
+            for (int i = endIdx - 1; i >= 0; i--)
+            {
+                var w = writes[i];
+                if (address >= w.Address && address < unchecked(w.Address + w.Size))
+                    return true;
+            }
+            return false;
+        }
+
+        /// <summary>
+        /// Resolves the best address to jump to in Stack or Heap view for the given trace row.
+        /// Priority: clicked register value, memory access pointer/address, register change target.
+        /// </summary>
+        public bool TryFindFollowTarget(
+            TraceRow? row,
+            ulong? preferredAddress,
+            out ulong targetAddress,
+            out bool isStack)
+        {
+            targetAddress = 0;
+            isStack = false;
+            if (row == null)
+                return false;
+
+            int stepIdx = row.Id > 0 ? row.Id - 1 : 0;
+
+            bool Check(ulong addr, out bool foundStack)
+            {
+                foundStack = false;
+                if (addr < 0x10000UL || addr > 0x00007FFFFFFFFFFFUL)
+                    return false;
+
+                // Prefer step-accurate match at row.Id - 1 (same snapshot shown by StackView/HeapView),
+                // and fall back to row.Id in case the instruction itself just wrote the memory.
+                if (ContainsAddressAt(stepIdx, addr, stack: true) || ContainsAddressAt(row.Id, addr, stack: true))
+                {
+                    foundStack = true;
+                    return true;
+                }
+                if (ContainsAddressAt(stepIdx, addr, stack: false) || ContainsAddressAt(row.Id, addr, stack: false))
+                {
+                    foundStack = false;
+                    return true;
+                }
+                return false;
+            }
+
+            if (preferredAddress.HasValue && Check(preferredAddress.Value, out isStack))
+            {
+                targetAddress = preferredAddress.Value;
+                return true;
+            }
+
+            if (row.Mem != null)
+            {
+                for (int i = 0; i < row.Mem.Count; i++)
+                {
+                    var m = row.Mem[i];
+                    if (m == null) continue;
+                    if (m.size == 8 && Check(m.Value, out isStack))
+                    {
+                        targetAddress = m.Value;
+                        return true;
+                    }
+                    if (Check(m.Address, out isStack))
+                    {
+                        targetAddress = m.Address;
+                        return true;
+                    }
+                }
+            }
+
+            if (row.Regchanges != null && row.Regchanges.Count >= 6)
+            {
+                for (int i = 0; i + 5 < row.Regchanges.Count; i += 6)
+                {
+                    string raw = row.Regchanges[i + 4];
+                    if (TryParseHex(raw, out ulong regVal) && Check(regVal, out isStack))
+                    {
+                        targetAddress = regVal;
+                        return true;
+                    }
+                }
+            }
+
+            return false;
+        }
+
+        private static bool TryParseHex(string? text, out ulong value)
+        {
+            value = 0;
+            if (string.IsNullOrWhiteSpace(text))
+                return false;
+
+            ReadOnlySpan<char> span = text.AsSpan().Trim();
+            if (span.StartsWith("0x", StringComparison.OrdinalIgnoreCase))
+                span = span[2..];
+            if (span.IsEmpty || span.Length > 16)
+                return false;
+
+            return ulong.TryParse(span, System.Globalization.NumberStyles.HexNumber, System.Globalization.CultureInfo.InvariantCulture, out value);
+        }
+
         private static void ApplyWrite(Dictionary<ulong, byte> dict, in MemWrite w)
         {
             ulong val = w.Value;

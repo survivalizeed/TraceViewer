@@ -126,10 +126,9 @@ namespace TraceViewer
             }
         }
 
-        private void StackHeapToggle_MouseDown(object sender, MouseButtonEventArgs e)
+        public void SetStackHeapView(bool showStack)
         {
-            if (e.LeftButton != MouseButtonState.Pressed) return;
-            _toggleStack = !_toggleStack;
+            _toggleStack = showStack;
             StackHeapToggle.Content = _toggleStack ? "  STACK  " : "  HEAP  ";
 
             if (_toggleStack)
@@ -142,6 +141,21 @@ namespace TraceViewer
                 StackBorderParent.Visibility = Visibility.Collapsed;
                 HeapBorderParent.Visibility = Visibility.Visible;
             }
+        }
+
+        public void FollowInMemoryView(WPF_TraceRow rowControl, ulong address, bool isStack)
+        {
+            SetStackHeapView(isStack);
+            CurrentHoveredRow = rowControl;
+            CurrentHoveredTraceRowId = rowControl.CurrentTraceRow?.Id ?? -1;
+            rowControl.FollowMemoryAddress(address, isStack);
+            ShowStatusToast($"{(isStack ? "stack" : "heap")} → 0x{address:X}", isError: false);
+        }
+
+        private void StackHeapToggle_MouseDown(object sender, MouseButtonEventArgs e)
+        {
+            if (e.LeftButton != MouseButtonState.Pressed) return;
+            SetStackHeapView(!_toggleStack);
 
             if (CurrentHoveredRow != null)
             {

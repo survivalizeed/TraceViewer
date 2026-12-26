@@ -12,6 +12,7 @@
     <UserControl.Resources>
         <ContextMenu x:Key="ContextMenu" Style="{StaticResource DisasmContextMenu}" Opened="ContextMenu_Opened" Closed="ContextMenu_Closed" StaysOpen="False">
             <MenuItem Name="GotoInX64Dbg" Header="Go to in x64dbg" Click="GotoInX64Dbg_Click"/>
+            <MenuItem Name="FollowInMemory" Header="Follow in Stack / Heap" Click="FollowInMemory_Click" Visibility="Collapsed"/>
             <Separator/>
             <MenuItem Name="Copy" Header="Copy" Click="Copy_Click"/>
             <MenuItem Name="CopyRow" Header="Copy Row" Click="CopyRow_Click"/>

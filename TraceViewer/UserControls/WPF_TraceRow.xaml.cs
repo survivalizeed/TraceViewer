@@ -40,6 +40,8 @@ namespace TraceViewer
         private string mnemonic = "";
         private string _contextRegName = "";
         private string _contextRegValue = "";
+        private ulong _contextFollowAddr;
+        private bool _contextFollowIsStack;
         private MainWindow window;
 
         public WPF_TraceRow()
@@ -307,7 +309,15 @@ namespace TraceViewer
             }
         }
 
-        void UpdateStack()
+        public void FollowMemoryAddress(ulong address, bool isStack)
+        {
+            if (isStack)
+                UpdateStack(address);
+            else
+                UpdateHeap(address);
+        }
+
+        void UpdateStack(ulong? focusAddress = null)
         {
             ulong updated_rsp = 0;
             if (TraceHandler.Trace != null && traceRow != null && traceRow.Id >= 0 && traceRow.Id < TraceHandler.Trace.Trace.Count)
@@ -373,11 +383,16 @@ namespace TraceViewer
                     }
                 }
 
-                var addrBrush = isAccessLine ? Brushes.Red : Brushes.DarkGoldenrod;
-                var dataBrush = isAccessLine ? Brushes.Red : Brushes.White;
+                bool isFocusLine = focusAddress.HasValue && focusAddress.Value >= startAddr && focusAddress.Value <= address;
+                var addrBrush = isAccessLine ? Brushes.Red : (isFocusLine ? Brushes.Cyan : Brushes.DarkGoldenrod);
+                var dataBrush = isAccessLine ? Brushes.Red : (isFocusLine ? Brushes.Cyan : Brushes.White);
 
                 var addrRun = new Run($"{HexPrefix}{address:X} : ") { Foreground = addrBrush };
-                if (isAccessLine && firstChangedRun == null)
+                if (isFocusLine)
+                {
+                    firstChangedRun = addrRun;
+                }
+                else if (isAccessLine && firstChangedRun == null && !focusAddress.HasValue)
                 {
                     firstChangedRun = addrRun;
                 }
@@ -508,7 +523,7 @@ namespace TraceViewer
             UpdateRichTextBoxDocument(window.StackView, flowDoc, firstChangedRun);
         }
 
-        void UpdateHeap()
+        void UpdateHeap(ulong? focusAddress = null)
         {
             if (traceRow == null || !MemoryHandler.HasMemory(false) || traceRow.Id - 1 < 0)
             {
@@ -550,11 +565,16 @@ namespace TraceViewer
                     }
                 }
 
-                var addrBrush = isAccessLine ? Brushes.Red : Brushes.DarkGoldenrod;
-                var dataBrush = isAccessLine ? Brushes.Red : Brushes.White;
+                bool isFocusLine = focusAddress.HasValue && focusAddress.Value >= startAddr && focusAddress.Value <= address;
+                var addrBrush = isAccessLine ? Brushes.Red : (isFocusLine ? Brushes.Cyan : Brushes.DarkGoldenrod);
+                var dataBrush = isAccessLine ? Brushes.Red : (isFocusLine ? Brushes.Cyan : Brushes.White);
 
                 var addrRun = new Run($"{HexPrefix}{address:X} : ") { Foreground = addrBrush };
-                if (isAccessLine && firstChangedRun == null)
+                if (isFocusLine)
+                {
+                    firstChangedRun = addrRun;
+                }
+                else if (isAccessLine && firstChangedRun == null && !focusAddress.HasValue)
                 {
                     firstChangedRun = addrRun;
                 }
@@ -1141,6 +1161,7 @@ namespace TraceViewer
                 var devirtItem = cm.Items.OfType<MenuItem>().FirstOrDefault(x => x.Name == "DevirtualizeFunction");
                 var copyModRvaItem = cm.Items.OfType<MenuItem>().FirstOrDefault(x => x.Name == "CopyModuleRva");
                 var copyRegItem = cm.Items.OfType<MenuItem>().FirstOrDefault(x => x.Name == "CopyRegValue");
+                var followMemItem = cm.Items.OfType<MenuItem>().FirstOrDefault(x => x.Name == "FollowInMemory");
 
                 if (copyModRvaItem != null)
                 {
@@ -1174,6 +1195,35 @@ namespace TraceViewer
                     else
                     {
                         copyRegItem.Visibility = Visibility.Collapsed;
+                    }
+                }
+
+                if (followMemItem != null)
+                {
+                    _contextFollowAddr = 0;
+                    _contextFollowIsStack = false;
+                    ulong? preferredAddr = null;
+                    if (!string.IsNullOrEmpty(_contextRegValue) &&
+                        ulong.TryParse(_contextRegValue.StartsWith("0x", StringComparison.OrdinalIgnoreCase) ? _contextRegValue[2..] : _contextRegValue,
+                            System.Globalization.NumberStyles.HexNumber,
+                            System.Globalization.CultureInfo.InvariantCulture,
+                            out ulong parsedReg))
+                    {
+                        preferredAddr = parsedReg;
+                    }
+
+                    if (MemoryHandler.ActiveState.TryFindFollowTarget(traceRow, preferredAddr, out ulong targetAddr, out bool isStack))
+                    {
+                        _contextFollowAddr = targetAddr;
+                        _contextFollowIsStack = isStack;
+                        followMemItem.Header = isStack
+                            ? $"Follow in Stack (0x{targetAddr:X})"
+                            : $"Follow in Heap (0x{targetAddr:X})";
+                        followMemItem.Visibility = Visibility.Visible;
+                    }
+                    else
+                    {
+                        followMemItem.Visibility = Visibility.Collapsed;
                     }
                 }
 
@@ -1305,6 +1355,12 @@ namespace TraceViewer
                     traceRow.block = block.Text;
                 }
             }
+        }
+
+        private void FollowInMemory_Click(object sender, RoutedEventArgs e)
+        {
+            if (traceRow == null || _contextFollowAddr == 0) return;
+            window.FollowInMemoryView(this, _contextFollowAddr, _contextFollowIsStack);
         }
 
         private void GotoInX64Dbg_Click(object sender, RoutedEventArgs e)
