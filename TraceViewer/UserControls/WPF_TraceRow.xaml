@@ -18,7 +18,6 @@
             <MenuItem Name="CopyModuleRva" Header="Copy module+RVA" Click="CopyModuleRva_Click"/>
             <MenuItem Name="CopyX64DbgCmd" Header="Copy x64dbg command" Click="CopyX64DbgCmd_Click"/>
             <MenuItem Name="CopyRegValue" Header="Copy register value" Click="CopyRegValue_Click" Visibility="Collapsed"/>
-            <Separator/>
             <MenuItem Name="MarkUnmarkAsBlockStart" Header="Mark As Block Start..." Click="MarkUnmarkAsBlockStart_Click"/>
             <MenuItem Name="RenameBlockMenuItem" Header="Rename Block..." Click="RenameBlock_Click" Visibility="Collapsed"/>
             <MenuItem Name="AddOrRemoveBookmark" Header="Add/Remove Bookmark" Click="AddOrRemoveBookmark_Click"/>
