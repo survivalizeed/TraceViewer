@@ -114,6 +114,7 @@ namespace TraceViewer
                     TraceScrollBar.Maximum = 0;
                     TraceScrollBar.Value = 0;
                 }
+                TraceMiniTimeline?.SetSource(null, null, 0, 1);
                 CurrentTopIndex = 0;
                 CurrentHoveredRow = null;
                 CurrentHoveredTraceRowId = -1;
@@ -173,6 +174,7 @@ namespace TraceViewer
             InitTraceView();
             if (target.ScrollTopIndex > 0)
                 ScrollTo(target.ScrollTopIndex);
+            TraceMiniTimeline?.SetSource(target.TraceData, target.BookmarkSet, CurrentTopIndex, Math.Max(1, InstructionViewItems.Count));
 
             if (InstructionViewItems.Count > 0)
                 InstructionViewItems[0].OnHover(null, null);

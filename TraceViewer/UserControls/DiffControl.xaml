@@ -137,6 +137,15 @@
                      VirtualizingStackPanel.VirtualizationMode="Recycling"
                      SelectionChanged="List_Branches_SelectionChanged"
                      MouseDoubleClick="List_Branches_MouseDoubleClick">
+                <ListBox.ContextMenu>
+                    <ContextMenu Style="{StaticResource DisasmContextMenu}">
+                        <MenuItem Header="Go to in x64dbg" Click="BranchCtx_GotoX64Dbg_Click"/>
+                        <MenuItem Header="Copy address" Click="BranchCtx_CopyAddress_Click"/>
+                        <MenuItem Header="Copy module+RVA" Click="BranchCtx_CopyModuleRva_Click"/>
+                        <MenuItem Header="Copy x64dbg command" Click="BranchCtx_CopyX64DbgCmd_Click"/>
+                        <MenuItem Header="Diff Slice (F9)" Click="BranchCtx_DiffSlice_Click"/>
+                    </ContextMenu>
+                </ListBox.ContextMenu>
                 <ListBox.ItemContainerStyle>
                     <Style TargetType="ListBoxItem">
                         <Setter Property="HorizontalContentAlignment" Value="Stretch"/>
@@ -210,6 +219,13 @@
                      VirtualizingStackPanel.IsVirtualizing="True"
                      VirtualizingStackPanel.VirtualizationMode="Recycling"
                      SelectionChanged="List_PtSet_SelectionChanged">
+                <ListBox.ContextMenu>
+                    <ContextMenu Style="{StaticResource DisasmContextMenu}">
+                        <MenuItem Header="Go to in x64dbg" Click="PtSetCtx_GotoX64Dbg_Click"/>
+                        <MenuItem Header="Copy module+RVA" Click="PtSetCtx_CopyModuleRva_Click"/>
+                        <MenuItem Header="Copy x64dbg command" Click="PtSetCtx_CopyX64DbgCmd_Click"/>
+                    </ContextMenu>
+                </ListBox.ContextMenu>
                 <ListBox.ItemContainerStyle>
                     <Style TargetType="ListBoxItem">
                         <Setter Property="HorizontalContentAlignment" Value="Stretch"/>

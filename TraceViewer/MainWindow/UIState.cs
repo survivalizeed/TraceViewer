@@ -39,6 +39,7 @@ namespace TraceViewer
             DeactivateAllViewButtons();
             SetViewButtonActive(DisasmViewButtonBorder);
             SetCurrentUIState(UIState.DisassemblerView);
+            TraceMiniTimeline?.InvalidateMarkers();
         }
 
         private void NotesViewButton_MouseDown(object sender, System.Windows.Input.MouseButtonEventArgs e)
@@ -101,6 +102,24 @@ namespace TraceViewer
             if (DiffViewControl != null)
             {
                 DiffViewControl.SyncLoadedTraces(OpenTraces, ActiveTrace);
+            }
+
+            if (!string.IsNullOrWhiteSpace(_pendingPtSetPath))
+            {
+                string path = _pendingPtSetPath;
+                _pendingPtSetPath = null;
+                try
+                {
+                    DiffViewControl?.LoadPtSetFile(path);
+                    Stats.Content = $"PT SET LOADED: {System.IO.Path.GetFileName(path)}";
+                    ShowStatusToast($"loaded: {System.IO.Path.GetFileName(path)}");
+                }
+                catch (Exception ex)
+                {
+                    Stats.Content = $"Failed to open PT Set: {ex.Message}";
+                    ShowStatusToast("pt-set load failed", isError: true);
+                }
+                UpdateX64DbgStatusUi();
             }
         }
 

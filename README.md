@@ -24,7 +24,8 @@ Trace Viewer is a modern C# WPF reverse-engineering environment paired with a na
 ### 2. Trace Diff, PT-Set Noise Filtering & Duo Navigation
 - **Branch Divergence Analysis:** Automatically aligns two traces (with ASLR & stack normalization), highlights every conditional branch divergence, identifies flag/register causes, and tracks reconvergence points.
 - **PT-Set Noise-Filtered Diff (`PT SET...`):** Load any `.ptset` archive (or auto-open after `tviptset`) to filter out run-to-run noise across samples and isolate reproducible `FLIPS` (default), `ONLY A`, and `ONLY B` edges with a `MIN:` consistency threshold (`100%`–`70%`).
-- **Go to in x64dbg:** Jump directly from any row in the `DIFF` view (ASLR-safe `module + RVA` in PT-Set mode, address in 1:1 mode) or `DISASM` context menu into x64dbg over the `\\.\pipe\TraceViewerCmd` command pipe (accessible from non-elevated Trace Viewer to elevated x64dbg).
+- **Go to in x64dbg:** Jump directly from any row in the `DIFF` view (ASLR-safe `module + RVA` in PT-Set mode or resolved `module+RVA` / address in 1:1 mode) or `DISASM` context menu into x64dbg over the `\\.\pipe\TraceViewerCmd` command pipe (accessible from non-elevated Trace Viewer to elevated x64dbg).
+- **Smart Copy (`DISASM` & `DIFF`):** Right-click context menus provide `Copy address`, ASLR-safe `Copy module+RVA`, `Copy x64dbg command` (`bp <module>+0x<RVA>` or `bp 0x<addr>`), `Copy register value` (from `RegistersView` or clicked register tokens in `DISASM`), and `Go to in x64dbg` / `Diff Slice (F9)` in both `DIFF` lists. Quick feedback appears briefly in the status badge toast.
 - **Concrete Value Diff Toggle (`VALUE DIFF: OFF/ON`):** Switch on concrete register & memory value diffing to catch exact value differences even when both traces follow the exact same control-flow path — with automatic filtering of pure ASLR/stack-pointer shifts.
 - **Differential Backward Slicing (`F9`):** Isolate the causal instruction chains that produced a differing branch or register value between Trace A and Trace B.
 
@@ -54,6 +55,8 @@ Trace Viewer is a modern C# WPF reverse-engineering environment paired with a na
 - **Trace Renew Engine:** Automatically transfer comments, blocks, bookmarks, and hidden rows from an older trace onto a newly recorded trace across ASLR base shifts and shifted row IDs.
 
 ### 6. High-Performance Inspection UI
+- **Live x64dbg Status Badge:** Displays explicit bridge state (`x64dbg: waiting`, `x64dbg: connected (no target)`, `x64dbg: paused · <module>`, `x64dbg: running · <module> (pid <pid>)`, `LIVE:` / `PT LIVE:` row/edge counts and rates, `PT-SET: A 3/5` progress, and clickable `PT-SET ready — click to open` when a capture completes outside the `DIFF` tab). Includes a rich tooltip/click popover (`PID`, `TID`, `RIP`, module, last plugin `StatusLog` warning such as Intel PT ring-buffer wraps, `TraceViewerCmd` status, and last update age) plus temporary 2–3s action toasts (`jumped → ...`, `copied: ...`, `exported: ...`, errors).
+- **Mini-Timeline Overview Strip:** A narrow vertical overview strip beside `TraceScrollBar` in `DISASM` renders throttled, monochrome/muted ticks for bookmarks, active Backward Slice / Forward Taint hits, and non-empty comments. Click or drag to jump directly to that position in the trace.
 - **Memory-Efficient Storage:** Checkpoint + copy-on-write delta `TraceRegisterStore` and snapshot-indexed `TraceMemoryState` for instant Stack & Heap inspection at any step.
 - **Multiple Views:** Disassembly view, interactive Control-Flow Graph view, Basic Blocks view, Diff view, Notes, Bookmarks, and QWORD/XMM/YMM register visualizers.
 - **Built-in x86/x64 Reference:** Inline mnemonic briefs and full instruction documentation.
@@ -90,7 +93,7 @@ Trace Viewer is a modern C# WPF reverse-engineering environment paired with a na
    ```text
    <x64dbg>\release\x64\plugins\
    ```
-3. Launch **TraceViewer.exe** and **x64dbg** (the status badge in TraceViewer will switch to `x64dbg: connected`).
+3. Launch **TraceViewer.exe** and **x64dbg** (the status badge in TraceViewer will switch from `x64dbg: waiting` to `x64dbg: connected (no target)` and update live on attach, pause, resume, step, and detach).
 4. Pause your target in x64dbg and start tracing via:
    - Menu: `Plugins → TraceViewer Bridge → Start Fast Trace (Safe Debugger)` (default) or `Start Intel PT Trace (Branch-Only, Realtime)` (requires Admin)
    - Multi-sample PT diff: place `<<PTSTART>>` and `<<PTEND>>` comments in disassembly, then run `Start Intel PT Set Diff (A/B Auto-Restart)...` or `tviptset [count]`

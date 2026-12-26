@@ -1,9 +1,9 @@
 using Microsoft.Win32;
 using System;
-using System.Collections.Generic;
 using System.IO;
 using System.Threading.Tasks;
 using System.Windows;
+using System.Windows.Input;
 using System.Windows.Media;
 using System.Windows.Threading;
 using TraceViewer.Core;
@@ -18,8 +18,17 @@ namespace TraceViewer
         private X64DbgBridgeServer? _bridgeServer;
         private LiveTraceSession? _activeLiveSession;
         private DispatcherTimer? _liveUiTimer;
+        private DispatcherTimer? _badgeClockTimer;
         private volatile bool _liveBatchDirty;
         private DebugStateInfo? _lastX64DbgState;
+        private PtSetProgressInfo? _lastPtSetProgress;
+        private string? _pendingPtSetPath;
+        private string? _lastStatusLog;
+        private DateTimeOffset? _lastStatusLogTime;
+        private DateTimeOffset? _lastStateUpdateUtc;
+        private string? _toastText;
+        private bool _toastIsError;
+        private DateTimeOffset? _toastExpiresUtc;
 
         private void InitializeLiveBridge()
         {
@@ -30,6 +39,13 @@ namespace TraceViewer
                 Interval = TimeSpan.FromMilliseconds(66)
             };
             _liveUiTimer.Tick += LiveUiTimer_Tick;
+
+            _badgeClockTimer = new DispatcherTimer(DispatcherPriority.Background)
+            {
+                Interval = TimeSpan.FromSeconds(1)
+            };
+            _badgeClockTimer.Tick += BadgeClockTimer_Tick;
+            _badgeClockTimer.Start();
 
             _bridgeServer = new X64DbgBridgeServer();
             _bridgeServer.ConnectionChanged += Bridge_ConnectionChanged;
@@ -43,6 +59,7 @@ namespace TraceViewer
             _bridgeServer.TraceEnded += Bridge_TraceEnded;
             _bridgeServer.StatusMessageReceived += Bridge_StatusMessageReceived;
             _bridgeServer.PtSetReadyReceived += Bridge_PtSetReadyReceived;
+            _bridgeServer.PtSetProgressReceived += Bridge_PtSetProgressReceived;
             _bridgeServer.Start();
 
             UpdateX64DbgStatusUi();
@@ -55,6 +72,13 @@ namespace TraceViewer
                 _liveUiTimer.Stop();
                 _liveUiTimer.Tick -= LiveUiTimer_Tick;
                 _liveUiTimer = null;
+            }
+
+            if (_badgeClockTimer != null)
+            {
+                _badgeClockTimer.Stop();
+                _badgeClockTimer.Tick -= BadgeClockTimer_Tick;
+                _badgeClockTimer = null;
             }
 
             if (_bridgeServer != null)
@@ -70,6 +94,7 @@ namespace TraceViewer
                 _bridgeServer.TraceEnded -= Bridge_TraceEnded;
                 _bridgeServer.StatusMessageReceived -= Bridge_StatusMessageReceived;
                 _bridgeServer.PtSetReadyReceived -= Bridge_PtSetReadyReceived;
+                _bridgeServer.PtSetProgressReceived -= Bridge_PtSetProgressReceived;
                 _bridgeServer.Dispose();
                 _bridgeServer = null;
             }
@@ -78,10 +103,49 @@ namespace TraceViewer
             _activeLiveSession = null;
         }
 
+        private void BadgeClockTimer_Tick(object? sender, EventArgs e)
+        {
+            bool toastExpired = _toastExpiresUtc.HasValue && DateTimeOffset.UtcNow >= _toastExpiresUtc.Value;
+            if (toastExpired)
+            {
+                _toastText = null;
+                _toastIsError = false;
+                _toastExpiresUtc = null;
+            }
+
+            if (toastExpired || _bridgeServer?.IsConnected == true || X64DbgStatusPopup?.IsOpen == true)
+            {
+                UpdateX64DbgStatusUi();
+            }
+        }
+
+        public void ShowStatusToast(string text, bool isError = false, int durationMs = 2600)
+        {
+            if (string.IsNullOrWhiteSpace(text))
+                return;
+
+            void Apply()
+            {
+                _toastText = text;
+                _toastIsError = isError;
+                _toastExpiresUtc = DateTimeOffset.UtcNow.AddMilliseconds(Math.Clamp(durationMs, 800, 10000));
+                UpdateX64DbgStatusUi();
+            }
+
+            if (Dispatcher.CheckAccess())
+                Apply();
+            else
+                Dispatcher.BeginInvoke(Apply);
+        }
+
         private void Bridge_ConnectionChanged(bool connected)
         {
             if (!connected)
+            {
                 _lastX64DbgState = null;
+                _lastPtSetProgress = null;
+            }
+            _lastStateUpdateUtc = DateTimeOffset.UtcNow;
 
             Dispatcher.BeginInvoke(UpdateX64DbgStatusUi);
         }
@@ -95,7 +159,9 @@ namespace TraceViewer
                 hello.IsRunning,
                 hello.IsTracing,
                 hello.Rip,
-                hello.ModuleName);
+                hello.ModuleName,
+                hello.Flags);
+            _lastStateUpdateUtc = DateTimeOffset.UtcNow;
 
             Dispatcher.BeginInvoke(UpdateX64DbgStatusUi);
         }
@@ -103,6 +169,7 @@ namespace TraceViewer
         private void Bridge_DebugStateUpdated(DebugStateInfo state)
         {
             _lastX64DbgState = state;
+            _lastStateUpdateUtc = DateTimeOffset.UtcNow;
             Dispatcher.BeginInvoke(UpdateX64DbgStatusUi);
         }
 
@@ -112,6 +179,7 @@ namespace TraceViewer
             var previous = _activeLiveSession;
             _activeLiveSession = session;
             _liveBatchDirty = false;
+            _lastStateUpdateUtc = DateTimeOffset.UtcNow;
 
             Dispatcher.BeginInvoke(() =>
             {
@@ -137,6 +205,7 @@ namespace TraceViewer
 
             session.IngestRawBatch(payload);
             _liveBatchDirty = true;
+            _lastStateUpdateUtc = DateTimeOffset.UtcNow;
         }
 
         private void Bridge_BranchBatchReceived(uint sessionId, byte[] payload)
@@ -147,6 +216,7 @@ namespace TraceViewer
 
             session.IngestBranchBatch(payload);
             _liveBatchDirty = true;
+            _lastStateUpdateUtc = DateTimeOffset.UtcNow;
         }
 
         private void Bridge_ModuleSnapshotReceived(ModuleSnapshotChunk chunk)
@@ -181,6 +251,9 @@ namespace TraceViewer
                 {
                     _liveUiTimer?.Stop();
                     _liveBatchDirty = false;
+                    if (_lastX64DbgState != null)
+                        _lastX64DbgState = _lastX64DbgState with { IsTracing = false, Flags = 0 };
+                    _lastStateUpdateUtc = DateTimeOffset.UtcNow;
 
                     long displayRows = Math.Max((long)end.TotalRows, session.RowCount);
                     session.Document.DisplayName = $"{session.BaseTargetName} ({displayRows:N0})";
@@ -206,27 +279,93 @@ namespace TraceViewer
 
         private void Bridge_StatusMessageReceived(string message)
         {
+            _lastStatusLog = message;
+            _lastStatusLogTime = DateTimeOffset.UtcNow;
+            _lastStateUpdateUtc = _lastStatusLogTime;
+
             Dispatcher.BeginInvoke(() =>
             {
                 Stats.Content = $"x64dbg: {message}";
+                if (X64DbgStatusFormatter.IsWarningStatusLog(message))
+                {
+                    ShowStatusToast(SmartCopyFormatter.FormatShortToastPreview("warn: ", message, 48), isError: true, durationMs: 3200);
+                }
+                else
+                {
+                    UpdateX64DbgStatusUi();
+                }
             });
+        }
+
+        private void Bridge_PtSetProgressReceived(PtSetProgressInfo progress)
+        {
+            _lastPtSetProgress = progress.Active ? progress : null;
+            _lastStateUpdateUtc = DateTimeOffset.UtcNow;
+            Dispatcher.BeginInvoke(UpdateX64DbgStatusUi);
         }
 
         private void Bridge_PtSetReadyReceived(string filePath)
         {
+            _lastPtSetProgress = null;
+            _lastStateUpdateUtc = DateTimeOffset.UtcNow;
+
             Dispatcher.BeginInvoke(() =>
             {
-                try
+                if (DiffView.Visibility == Visibility.Visible)
                 {
-                    DiffViewControl?.LoadPtSetFile(filePath);
-                    DiffViewButton_MouseDown(null, null);
-                    Stats.Content = $"PT SET LOADED: {Path.GetFileName(filePath)}";
+                    OpenPendingPtSet(filePath);
                 }
-                catch (Exception ex)
+                else
                 {
-                    Stats.Content = $"Failed to open PT Set: {ex.Message}";
+                    _pendingPtSetPath = filePath;
+                    Stats.Content = $"PT SET READY: {Path.GetFileName(filePath)} (click status badge to open)";
+                    UpdateX64DbgStatusUi();
                 }
             });
+        }
+
+        private void OpenPendingPtSet(string? explicitPath = null)
+        {
+            string? path = explicitPath ?? _pendingPtSetPath;
+            if (string.IsNullOrWhiteSpace(path))
+                return;
+
+            _pendingPtSetPath = null;
+            try
+            {
+                DiffViewControl?.LoadPtSetFile(path);
+                DiffViewButton_MouseDown(null, null);
+                Stats.Content = $"PT SET LOADED: {Path.GetFileName(path)}";
+                ShowStatusToast($"loaded: {Path.GetFileName(path)}");
+            }
+            catch (Exception ex)
+            {
+                Stats.Content = $"Failed to open PT Set: {ex.Message}";
+                ShowStatusToast("pt-set load failed", isError: true);
+            }
+            UpdateX64DbgStatusUi();
+        }
+
+        private void X64DbgStatusBadge_MouseLeftButtonUp(object sender, MouseButtonEventArgs e)
+        {
+            if (!string.IsNullOrWhiteSpace(_pendingPtSetPath))
+            {
+                OpenPendingPtSet();
+                return;
+            }
+
+            if (X64DbgStatusPopup != null)
+            {
+                UpdateX64DbgStatusUi();
+                X64DbgStatusPopup.IsOpen = !X64DbgStatusPopup.IsOpen;
+            }
+        }
+
+        private void X64DbgPopupOpenPtSetButton_Click(object sender, RoutedEventArgs e)
+        {
+            if (X64DbgStatusPopup != null)
+                X64DbgStatusPopup.IsOpen = false;
+            OpenPendingPtSet();
         }
 
         private void LiveUiTimer_Tick(object? sender, EventArgs e)
@@ -272,6 +411,7 @@ namespace TraceViewer
             }
 
             ScrollTo(forceScrollTail ? maxTop : CurrentTopIndex);
+            TraceMiniTimeline?.SetSource(TraceHandler.Trace, ActiveTrace?.BookmarkSet, CurrentTopIndex, visibleCount);
         }
 
         private void UpdateX64DbgStatusUi()
@@ -279,38 +419,58 @@ namespace TraceViewer
             if (X64DbgStatusDot == null || X64DbgStatusText == null)
                 return;
 
-            if (_bridgeServer?.IsConnected != true)
+            var snapshot = new X64DbgBadgeSnapshot(
+                IsConnected: _bridgeServer?.IsConnected == true,
+                State: _lastX64DbgState,
+                IsSessionTracing: _activeLiveSession != null && !_activeLiveSession.IsFinished,
+                IsIntelPt: _activeLiveSession?.IsIntelPt == true,
+                LiveRows: _activeLiveSession?.RowCount ?? 0,
+                LiveStepsPerSec: _activeLiveSession?.CurrentStepsPerSec ?? 0,
+                PtSetProgress: _lastPtSetProgress,
+                PendingPtSetPath: _pendingPtSetPath,
+                LastStatusLog: _lastStatusLog,
+                LastStatusLogTime: _lastStatusLogTime,
+                LastCmdError: X64DbgCmdClient.LastError,
+                LastStateUpdateUtc: _lastStateUpdateUtc,
+                ToastText: _toastText,
+                ToastIsError: _toastIsError,
+                ToastExpiresUtc: _toastExpiresUtc);
+
+            var view = X64DbgStatusFormatter.FormatBadge(snapshot, DateTimeOffset.UtcNow);
+            X64DbgStatusText.Text = view.Text;
+            X64DbgStatusDot.Fill = GetBadgeDotBrush(view.Kind);
+
+            if (X64DbgStatusBadge != null)
             {
-                X64DbgStatusDot.Fill = new SolidColorBrush(Color.FromRgb(120, 120, 120));
-                X64DbgStatusText.Text = "x64dbg: waiting";
-                return;
+                X64DbgStatusBadge.ToolTip = view.Tooltip;
+                X64DbgStatusBadge.BorderBrush = view.Kind switch
+                {
+                    X64DbgBadgeKind.PtSetReady => new SolidColorBrush(Color.FromRgb(0xC8, 0xC8, 0xC8)),
+                    X64DbgBadgeKind.ToastError => new SolidColorBrush(Color.FromRgb(0xC4, 0x62, 0x56)),
+                    X64DbgBadgeKind.Toast => new SolidColorBrush(Color.FromRgb(0x88, 0x88, 0x88)),
+                    _ => new SolidColorBrush(Color.FromRgb(0x38, 0x38, 0x38))
+                };
             }
 
-            bool tracing = (_activeLiveSession != null && !_activeLiveSession.IsFinished) ||
-                           (_lastX64DbgState?.IsTracing == true);
-            if (tracing)
-            {
-                X64DbgStatusDot.Fill = Brushes.OrangeRed;
-                int rows = _activeLiveSession?.RowCount ?? 0;
-                double rateK = (_activeLiveSession?.CurrentStepsPerSec ?? 0) / 1000.0;
-                X64DbgStatusText.Text = rateK > 0.1
-                    ? $"LIVE: {rows:N0} rows ({rateK:0.0}k/s)"
-                    : $"LIVE: {rows:N0} rows";
-                return;
-            }
-
-            if (_lastX64DbgState is { IsDebugging: true } st)
-            {
-                X64DbgStatusDot.Fill = st.IsRunning ? Brushes.Gold : Brushes.LimeGreen;
-                string mod = string.IsNullOrWhiteSpace(st.ModuleName) ? "pid:" + st.Pid : st.ModuleName;
-                X64DbgStatusText.Text = $"x64dbg: {mod}";
-            }
-            else
-            {
-                X64DbgStatusDot.Fill = Brushes.LimeGreen;
-                X64DbgStatusText.Text = "x64dbg: connected";
-            }
+            if (X64DbgPopupDetails != null)
+                X64DbgPopupDetails.Text = view.DetailsText;
+            if (X64DbgPopupOpenPtSetButton != null)
+                X64DbgPopupOpenPtSetButton.Visibility = view.HasPendingPtSet ? Visibility.Visible : Visibility.Collapsed;
         }
+
+        private static Brush GetBadgeDotBrush(X64DbgBadgeKind kind) => kind switch
+        {
+            X64DbgBadgeKind.Waiting => new SolidColorBrush(Color.FromRgb(120, 120, 120)),
+            X64DbgBadgeKind.ConnectedNoTarget => new SolidColorBrush(Color.FromRgb(150, 150, 150)),
+            X64DbgBadgeKind.Paused => Brushes.LimeGreen,
+            X64DbgBadgeKind.Running => Brushes.Gold,
+            X64DbgBadgeKind.Tracing => Brushes.OrangeRed,
+            X64DbgBadgeKind.PtSetCapturing => Brushes.OrangeRed,
+            X64DbgBadgeKind.PtSetReady => Brushes.White,
+            X64DbgBadgeKind.Toast => Brushes.Silver,
+            X64DbgBadgeKind.ToastError => Brushes.IndianRed,
+            _ => new SolidColorBrush(Color.FromRgb(120, 120, 120))
+        };
 
         private void X64DbgExportTrace_Click(object sender, RoutedEventArgs e)
         {
@@ -332,10 +492,13 @@ namespace TraceViewer
                 TraceWriter.WriteX64dbgTrace(ActiveTrace.TraceData, sfd.FileName);
                 ActiveTrace.FilePath = sfd.FileName;
                 ActiveTrace.TraceData.Filename = sfd.FileName;
-                Stats.Content = $"Exported trace to {Path.GetFileName(sfd.FileName)}";
+                string fileName = Path.GetFileName(sfd.FileName);
+                Stats.Content = $"Exported trace to {fileName}";
+                ShowStatusToast(SmartCopyFormatter.FormatShortToastPreview("exported: ", fileName, 44));
             }
             catch (Exception ex)
             {
+                ShowStatusToast("export failed", isError: true);
                 new MessageDialog($"Failed to export trace:\n{ex.Message}").ShowDialog();
             }
         }

@@ -38,6 +38,7 @@ namespace TraceViewer.Core.Bridge
         public event Action<TraceEndInfo>? TraceEnded;
         public event Action<string>? StatusMessageReceived;
         public event Action<string>? PtSetReadyReceived;
+        public event Action<PtSetProgressInfo>? PtSetProgressReceived;
 
         public X64DbgBridgeServer(string pipeName = X64DbgBridgeProtocol.PipeName)
         {
@@ -238,6 +239,12 @@ namespace TraceViewer.Core.Bridge
                         string path = X64DbgBridgeProtocol.ParsePtSetReady(payload);
                         if (!string.IsNullOrWhiteSpace(path))
                             _dispatchChannel.Writer.TryWrite(() => PtSetReadyReceived?.Invoke(path));
+                        break;
+                    }
+                    case BridgeMsgType.PtSetProgress:
+                    {
+                        var prog = X64DbgBridgeProtocol.ParsePtSetProgress(payload);
+                        PtSetProgressReceived?.Invoke(prog);
                         break;
                     }
                 }

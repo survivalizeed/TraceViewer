@@ -481,6 +481,14 @@ namespace TraceViewer.Tests
                 Console.WriteLine("[VERIFY 13] PtSetFormat round-trip + PtSetDiffAnalyzer noise cancellation...");
                 if (!VerifyPtSetFormatAndNoiseDiff(tmpDir))
                     failures++;
+
+                Console.WriteLine("[VERIFY 14] Status badge formatting, toasts, PtSetProgress, Mini-Timeline & Smart Copy...");
+                if (!VerifyStatusBadgeAndPtSetProgress())
+                    failures++;
+                if (!VerifyMiniTimelineCalculations())
+                    failures++;
+                if (!VerifySmartCopyHelpers())
+                    failures++;
             }
             finally
             {
@@ -1775,6 +1783,279 @@ namespace TraceViewer.Tests
             }
 
             Console.WriteLine($"  [PASS] PtSet round-trip + noise-filtered diff verified (flips={report.FlipCount}, onlyB={report.OnlyBCount}, noiseFiltered={report.NoiseFilteredCount}).");
+            return true;
+        }
+
+        private static bool VerifyStatusBadgeAndPtSetProgress()
+        {
+            // 1. Protocol compatibility: DebugState legacy (Flags=0) and extended (Flags=IntelPtActive|PtSetActive)
+            static byte[] BuildDebugStatePayload(uint pid, uint tid, bool dbg, bool run, bool trc, byte flags, ulong rip, string mod)
+            {
+                using var ms = new MemoryStream();
+                using var bw = new BinaryWriter(ms, Encoding.UTF8, true);
+                bw.Write(pid);
+                bw.Write(tid);
+                bw.Write((byte)(dbg ? 1 : 0));
+                bw.Write((byte)(run ? 1 : 0));
+                bw.Write((byte)(trc ? 1 : 0));
+                bw.Write(flags);
+                bw.Write(rip);
+                byte[] mb = Encoding.UTF8.GetBytes(mod);
+                bw.Write((ushort)mb.Length);
+                bw.Write(mb);
+                return ms.ToArray();
+            }
+
+            var dsLegacy = X64DbgBridgeProtocol.ParseDebugState(BuildDebugStatePayload(100, 200, true, false, false, 0, 0x140001000UL, "app.exe"));
+            if (dsLegacy.IsIntelPtActive || dsLegacy.IsPtSetActive || dsLegacy.Pid != 100 || dsLegacy.Tid != 200 || dsLegacy.ModuleName != "app.exe")
+            {
+                Console.WriteLine("  [FAIL] Legacy DebugState parse mismatch");
+                return false;
+            }
+
+            byte extFlags = (byte)(DebugStateFlags.IntelPtActive | DebugStateFlags.PtSetActive);
+            var dsExt = X64DbgBridgeProtocol.ParseDebugState(BuildDebugStatePayload(100, 200, true, false, true, extFlags, 0x140001234UL, "app.exe"));
+            if (!dsExt.IsIntelPtActive || !dsExt.IsPtSetActive)
+            {
+                Console.WriteLine("  [FAIL] Extended DebugState flags parse mismatch");
+                return false;
+            }
+
+            // 2. Named pipe roundtrip for PtSetProgress
+            byte[] progPayload = new byte[12];
+            progPayload[0] = 1; // active
+            progPayload[1] = 0; // group A
+            BinaryPrimitives.WriteUInt32LittleEndian(progPayload.AsSpan(4, 4), 3);
+            BinaryPrimitives.WriteUInt32LittleEndian(progPayload.AsSpan(8, 4), 5);
+            var parsedProg = X64DbgBridgeProtocol.ParsePtSetProgress(progPayload);
+            if (!parsedProg.Active || parsedProg.Group != 0 || parsedProg.Current != 3 || parsedProg.Total != 5)
+            {
+                Console.WriteLine("  [FAIL] ParsePtSetProgress mismatch");
+                return false;
+            }
+
+            string pipeName = $"TraceViewerBridge_Prog_{Guid.NewGuid():N}";
+            using var server = new X64DbgBridgeServer(pipeName);
+            var progTcs = new TaskCompletionSource<PtSetProgressInfo>(TaskCreationOptions.RunContinuationsAsynchronously);
+            server.PtSetProgressReceived += p => progTcs.TrySetResult(p);
+            server.Start();
+            using (var client = new NamedPipeClientStream(".", pipeName, PipeDirection.Out, PipeOptions.Asynchronous))
+            {
+                client.Connect(5000);
+                client.Write(X64DbgBridgeProtocol.BuildFrame(BridgeMsgType.PtSetProgress, progPayload));
+                client.Flush();
+            }
+            if (!progTcs.Task.Wait(5000) || progTcs.Task.Result.Current != 3 || progTcs.Task.Result.Total != 5)
+            {
+                Console.WriteLine("  [FAIL] Pipe roundtrip for PtSetProgress failed");
+                return false;
+            }
+
+            // 3. Badge state formatting
+            var now = new DateTimeOffset(2026, 12, 26, 12, 0, 20, TimeSpan.Zero);
+            var waiting = X64DbgStatusFormatter.FormatBadge(new X64DbgBadgeSnapshot(
+                false, null, false, false, 0, 0, null, null, null, null, "", null, null, false, null), now);
+            if (waiting.Text != "x64dbg: waiting" || waiting.Kind != X64DbgBadgeKind.Waiting)
+            {
+                Console.WriteLine($"  [FAIL] Waiting badge mismatch: {waiting.Text}");
+                return false;
+            }
+
+            var noTarget = X64DbgStatusFormatter.FormatBadge(new X64DbgBadgeSnapshot(
+                true, null, false, false, 0, 0, null, null, null, null, "", now, null, false, null), now);
+            if (noTarget.Text != "x64dbg: connected (no target)" || noTarget.Kind != X64DbgBadgeKind.ConnectedNoTarget)
+            {
+                Console.WriteLine($"  [FAIL] Connected no-target badge mismatch: {noTarget.Text}");
+                return false;
+            }
+
+            var paused = X64DbgStatusFormatter.FormatBadge(new X64DbgBadgeSnapshot(
+                true, dsLegacy, false, false, 0, 0, null, null, "[WARN] Intel PT ring buffer wrapped", now.AddSeconds(-2), "pipe busy", now.AddSeconds(-18), null, false, null), now);
+            if (paused.Text != "x64dbg: paused \u00B7 app.exe" ||
+                !paused.Tooltip.Contains("PID: 100") ||
+                !paused.Tooltip.Contains("TID: 200") ||
+                !paused.Tooltip.Contains("0x140001000") ||
+                !paused.Tooltip.Contains("Warning") ||
+                !paused.Tooltip.Contains("pipe busy") ||
+                !paused.Tooltip.Contains("stale"))
+            {
+                Console.WriteLine($"  [FAIL] Paused badge/tooltip mismatch: '{paused.Text}' / '{paused.Tooltip}'");
+                return false;
+            }
+
+            var runningState = new DebugStateInfo(42, 77, true, true, false, 0, "target.exe");
+            var running = X64DbgStatusFormatter.FormatBadge(new X64DbgBadgeSnapshot(
+                true, runningState, false, false, 0, 0, null, null, null, null, "", now, null, false, null), now);
+            if (running.Text != "x64dbg: running \u00B7 target.exe (pid 42)" || running.Kind != X64DbgBadgeKind.Running)
+            {
+                Console.WriteLine($"  [FAIL] Running badge mismatch: {running.Text}");
+                return false;
+            }
+
+            var liveFast = X64DbgStatusFormatter.FormatBadge(new X64DbgBadgeSnapshot(
+                true, dsLegacy, true, false, 120000, 15200, null, null, null, null, "", now, null, false, null), now);
+            if (!liveFast.Text.StartsWith("LIVE:", StringComparison.Ordinal) || !liveFast.Text.Contains("15.2k/s"))
+            {
+                Console.WriteLine($"  [FAIL] Live fast badge mismatch: {liveFast.Text}");
+                return false;
+            }
+
+            var livePt = X64DbgStatusFormatter.FormatBadge(new X64DbgBadgeSnapshot(
+                true, dsExt, true, true, 45000, 8400, null, null, null, null, "", now, null, false, null), now);
+            if (!livePt.Text.StartsWith("PT LIVE:", StringComparison.Ordinal) || !livePt.Text.Contains("edges"))
+            {
+                Console.WriteLine($"  [FAIL] Live PT badge mismatch: {livePt.Text}");
+                return false;
+            }
+
+            var ptSetCap = X64DbgStatusFormatter.FormatBadge(new X64DbgBadgeSnapshot(
+                true, dsExt, true, true, 0, 0, parsedProg, null, null, null, "", now, null, false, null), now);
+            if (ptSetCap.Text != "PT-SET: A 3/5" || ptSetCap.Kind != X64DbgBadgeKind.PtSetCapturing)
+            {
+                Console.WriteLine($"  [FAIL] PT-SET progress badge mismatch: {ptSetCap.Text}");
+                return false;
+            }
+
+            var ptSetReady = X64DbgStatusFormatter.FormatBadge(new X64DbgBadgeSnapshot(
+                true, dsLegacy, false, false, 0, 0, null, @"C:\tmp\test.ptset", null, null, "", now, null, false, null), now);
+            if (ptSetReady.Text != "PT-SET ready \u2014 click to open" || !ptSetReady.HasPendingPtSet)
+            {
+                Console.WriteLine($"  [FAIL] PT-SET ready badge mismatch: {ptSetReady.Text}");
+                return false;
+            }
+
+            // 4. Toast override & revert after expiry
+            var toastSnap = new X64DbgBadgeSnapshot(
+                true, dsLegacy, false, false, 0, 0, null, null, null, null, "", now, "copied: app.exe+0x14A20", false, now.AddSeconds(2));
+            var duringToast = X64DbgStatusFormatter.FormatBadge(toastSnap, now.AddSeconds(1));
+            var afterToast = X64DbgStatusFormatter.FormatBadge(toastSnap, now.AddSeconds(3));
+            if (duringToast.Text != "copied: app.exe+0x14A20" || duringToast.Kind != X64DbgBadgeKind.Toast ||
+                afterToast.Text != "x64dbg: paused \u00B7 app.exe" || afterToast.Kind != X64DbgBadgeKind.Paused)
+            {
+                Console.WriteLine($"  [FAIL] Toast override/revert mismatch: during='{duringToast.Text}', after='{afterToast.Text}'");
+                return false;
+            }
+
+            Console.WriteLine("  [PASS] Status badge formatting, tooltip, toast revert, and PtSetProgress protocol verified.");
+            return true;
+        }
+
+        private static bool VerifyMiniTimelineCalculations()
+        {
+            var td = new TraceData { Arch = "x64", IpReg = "rip", PointerSize = 8, Regs = REGDUMP.RegNameToIndex };
+            for (int i = 0; i < 1000; i++)
+            {
+                td.Trace.Add(new TraceRow
+                {
+                    Id = i,
+                    Ip = 0x140001000UL + (ulong)i,
+                    comments = (i == 100 || i == 900) ? $"note {i}" : ""
+                });
+            }
+
+            var markers = MiniTimelineCalculator.BuildMarkers(td, [0, 500, 999, -5, 5000], [250, 750], maxBins: 200);
+            int bmCount = markers.Count(m => m.Kind == TimelineMarkerKind.Bookmark);
+            int slCount = markers.Count(m => m.Kind == TimelineMarkerKind.SliceHit);
+            int cmCount = markers.Count(m => m.Kind == TimelineMarkerKind.Comment);
+            if (bmCount != 3 || slCount != 2 || cmCount != 2)
+            {
+                Console.WriteLine($"  [FAIL] MiniTimeline marker counts mismatch: bm={bmCount}, slice={slCount}, cmt={cmCount}");
+                return false;
+            }
+
+            var bmFirst = markers.First(m => m.Kind == TimelineMarkerKind.Bookmark && m.RowIndex == 0);
+            var bmMid = markers.First(m => m.Kind == TimelineMarkerKind.Bookmark && m.RowIndex == 500);
+            var bmLast = markers.First(m => m.Kind == TimelineMarkerKind.Bookmark && m.RowIndex == 999);
+            if (Math.Abs(bmFirst.NormalizedY - 0.0) > 1e-6 ||
+                Math.Abs(bmMid.NormalizedY - (500.0 / 999.0)) > 1e-6 ||
+                Math.Abs(bmLast.NormalizedY - 1.0) > 1e-6)
+            {
+                Console.WriteLine("  [FAIL] MiniTimeline normalized positions mismatch");
+                return false;
+            }
+
+            int topAtMid = MiniTimelineCalculator.MapYToTopRowIndex(100, 200, 1000, 40);
+            if (topAtMid < 479 || topAtMid > 481)
+            {
+                Console.WriteLine($"  [FAIL] MapYToTopRowIndex midpoint mismatch: got {topAtMid}");
+                return false;
+            }
+
+            int topAtStart = MiniTimelineCalculator.MapYToTopRowIndex(0, 200, 1000, 40);
+            int topAtEnd = MiniTimelineCalculator.MapYToTopRowIndex(200, 200, 1000, 40);
+            if (topAtStart != 0 || topAtEnd != 960)
+            {
+                Console.WriteLine($"  [FAIL] MapYToTopRowIndex bounds mismatch: start={topAtStart}, end={topAtEnd}");
+                return false;
+            }
+
+            // Downsampling cap check on dense comment trace
+            var dense = new TraceData { Arch = "x64", IpReg = "rip", PointerSize = 8, Regs = REGDUMP.RegNameToIndex };
+            for (int i = 0; i < 5000; i++)
+                dense.Trace.Add(new TraceRow { Id = i, Ip = 0x140001000UL + (ulong)i, comments = "x" });
+            var denseMarkers = MiniTimelineCalculator.BuildMarkers(dense, null, null, maxBins: 128);
+            if (denseMarkers.Count > 128 || denseMarkers.Count == 0)
+            {
+                Console.WriteLine($"  [FAIL] MiniTimeline dense downsampling cap violated: {denseMarkers.Count}");
+                return false;
+            }
+
+            Console.WriteLine("  [PASS] MiniTimeline marker mapping, bounds, and downsampling cap verified.");
+            return true;
+        }
+
+        private static bool VerifySmartCopyHelpers()
+        {
+            var td = new TraceData
+            {
+                Arch = "x64",
+                IpReg = "rip",
+                PointerSize = 8,
+                Regs = REGDUMP.RegNameToIndex,
+                MainModuleName = "app.exe",
+                MainModuleBase = 0x7FF610000000UL,
+                MainModuleSize = 0x100000UL,
+                ModuleBaseResolutionAttempted = true
+            };
+
+            bool okIn = SmartCopyFormatter.TryResolveModuleAndRva(td, 0x7FF610014A20UL, out string mod, out uint rva);
+            if (!okIn || mod != "app.exe" || rva != 0x14A20u)
+            {
+                Console.WriteLine($"  [FAIL] SmartCopy module+RVA resolve failed: ok={okIn}, mod={mod}, rva=0x{rva:X}");
+                return false;
+            }
+
+            string modRva = SmartCopyFormatter.FormatModulePlusRva(0x7FF610014A20UL, mod, rva, okIn);
+            string bpCmd = SmartCopyFormatter.FormatX64DbgBpCommand(0x7FF610014A20UL, mod, rva, okIn);
+            if (modRva != "app.exe+0x14A20" || bpCmd != "bp app.exe+0x14A20")
+            {
+                Console.WriteLine($"  [FAIL] SmartCopy formatting mismatch: modRva='{modRva}', bp='{bpCmd}'");
+                return false;
+            }
+
+            bool okOut = SmartCopyFormatter.TryResolveModuleAndRva(td, 0x7FF999999999UL, out string outMod, out uint outRva);
+            string fallbackModRva = SmartCopyFormatter.FormatModulePlusRva(0x7FF999999999UL, outMod, outRva, okOut);
+            string fallbackBp = SmartCopyFormatter.FormatX64DbgBpCommand(0x7FF999999999UL, outMod, outRva, okOut);
+            if (okOut || fallbackModRva != "0x7FF999999999" || fallbackBp != "bp 0x7FF999999999")
+            {
+                Console.WriteLine($"  [FAIL] SmartCopy fallback mismatch: modRva='{fallbackModRva}', bp='{fallbackBp}'");
+                return false;
+            }
+
+            if (!SmartCopyFormatter.TryExtractRegisterName("[eax,", out string canon) || canon != "rax")
+            {
+                Console.WriteLine($"  [FAIL] SmartCopy register extraction mismatch: {canon}");
+                return false;
+            }
+
+            var row = new TraceRow { Id = 0, Ip = 0x7FF610014A20UL, Regs = MakeGprRegs(rax: 0x123456789ABCDEF0UL) };
+            if (!SmartCopyFormatter.TryFormatRegisterValue(row, "eax", out string regVal) || regVal != "0x123456789ABCDEF0")
+            {
+                Console.WriteLine($"  [FAIL] SmartCopy register value format mismatch: {regVal}");
+                return false;
+            }
+
+            Console.WriteLine("  [PASS] Smart Copy formatting, module+RVA resolution, fallbacks, and register extraction verified.");
             return true;
         }
     }

@@ -119,6 +119,11 @@ namespace TraceViewer
             ScrollTo((int)e.NewValue);
         }
 
+        private void TraceMiniTimeline_JumpRequested(int targetTopIndex)
+        {
+            ScrollTo(targetTopIndex);
+        }
+
         /// <summary>
         /// Initializes the reusable pool of WPF_TraceRow controls and configures the vertical scrollbar.
         /// </summary>
@@ -163,6 +168,7 @@ namespace TraceViewer
 
             CurrentTopIndex = 0;
             ScrollTo(0);
+            TraceMiniTimeline?.SetSource(TraceHandler.Trace, ActiveTrace?.BookmarkSet, 0, visibleCount);
         }
 
         /// <summary>
@@ -186,6 +192,7 @@ namespace TraceViewer
             {
                 TraceScrollBar.Value = clamped;
             }
+            TraceMiniTimeline?.UpdateViewport(clamped, visibleCount);
 
             var briefLookup = TraceHandler.BriefLookup;
             var fullLookup = TraceHandler.FullLookup;

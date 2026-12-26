@@ -6,7 +6,13 @@
              xmlns:local="clr-namespace:TraceViewer"
              mc:Ignorable="d" 
              d:DesignHeight="450" d:DesignWidth="800">
-    <Grid Margin="0,2,0,0" >
+    <Grid Margin="0,2,0,0" Background="Transparent">
+        <Grid.ContextMenu>
+            <ContextMenu Style="{StaticResource DisasmContextMenu}">
+                <MenuItem Header="Copy selected register value" Click="CopyRegisterValue_Click"/>
+                <MenuItem Header="Copy register = value" Click="CopyRegisterPair_Click"/>
+            </ContextMenu>
+        </Grid.ContextMenu>
         <DockPanel LastChildFill="False">
             <TextBlock x:Name="register" Width="60" Foreground="Coral" Style="{StaticResource DisasmTextBlock}" Padding="0,1,0,1"/>
             <TextBlock x:Name="value" Width="Auto" Foreground="White" Style="{StaticResource DisasmTextBlock}" Padding="0,1,0,1" MouseDown="value_MouseDown"/>

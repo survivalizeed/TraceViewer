@@ -44,6 +44,7 @@ namespace TraceViewer
         {
             if (TraceHandler.Trace == null) return;
             ScrollTo(CurrentTopIndex);
+            TraceMiniTimeline?.InvalidateMarkers();
         }
     }
 }

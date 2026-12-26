@@ -16,6 +16,10 @@ namespace tvbridge
     constexpr uint16_t kTraceStartFlagBranchOnly = 0x0001u;
     constexpr uint16_t kTraceStartFlagIntelPt    = 0x0002u;
 
+    // Optional flags stored in DebugState/Hello reserved byte (backward-compatible)
+    constexpr uint8_t kDebugStateFlagIntelPtActive = 0x01u;
+    constexpr uint8_t kDebugStateFlagPtSetActive   = 0x02u;
+
     enum class MsgType : uint16_t
     {
         // One-way: x64dbg Plugin -> TraceViewer
@@ -29,6 +33,7 @@ namespace tvbridge
         BranchBatch = 15,
         ModuleSnapshot = 16,
         PtSetReady = 17,
+        PtSetProgress = 18,
 
         // One-way: TraceViewer -> x64dbg Plugin (on kCmdPipeName)
         GotoAddress = 100,

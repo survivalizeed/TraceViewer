@@ -89,6 +89,10 @@ namespace TraceViewer.Core.Bridge
             {
                 Filename = "",
                 TargetModulePath = baseName,
+                MainModuleName = baseName,
+                MainModuleBase = info.MainBase,
+                MainModuleSize = info.MainSize,
+                ModuleBaseResolutionAttempted = info.MainBase != 0 && info.MainSize != 0,
                 Arch = "x64",
                 IpReg = "rip",
                 PointerSize = 8,

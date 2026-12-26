@@ -38,6 +38,8 @@ namespace TraceViewer
         private TraceRow? traceRow;
         public TraceRow? CurrentTraceRow => traceRow;
         private string mnemonic = "";
+        private string _contextRegName = "";
+        private string _contextRegValue = "";
         private MainWindow window;
 
         public WPF_TraceRow()
@@ -780,7 +782,10 @@ namespace TraceViewer
         private void TextChangedComments(object sender, TextChangedEventArgs e)
         {
             if (traceRow == null) return;
+            bool changed = traceRow.comments != comments.Text;
             traceRow.comments = comments.Text;
+            if (changed && isFocused)
+                window.TraceMiniTimeline?.InvalidateMarkers();
             if (isFocused)
                 window.SyncBookmarkComment(traceRow.Id, comments.Text);
 
@@ -913,11 +918,93 @@ namespace TraceViewer
             }
         }
 
+        private static bool TrySetClipboardText(string text)
+        {
+            if (string.IsNullOrEmpty(text)) return false;
+            try
+            {
+                Clipboard.SetText(text);
+                return true;
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        private string GetTokenUnderPointer(TextBlock tb)
+        {
+            try
+            {
+                Point pt = Mouse.GetPosition(tb);
+                TextPointer tp = tb.GetPositionFromPoint(pt, true);
+                if (tp == null) return "";
+
+                TextPointer start = tp;
+                TextPointer end = tp;
+                while (start != null && start.GetPointerContext(LogicalDirection.Backward) == TextPointerContext.Text)
+                {
+                    string run = start.GetTextInRun(LogicalDirection.Backward);
+                    if (string.IsNullOrEmpty(run) || char.IsWhiteSpace(run.Last()) || run.Last() is ',' or '[' or ']' or ':' or '*' or '+' or '-')
+                        break;
+                    start = start.GetPositionAtOffset(-1, LogicalDirection.Backward);
+                }
+                while (end != null && end.GetPointerContext(LogicalDirection.Forward) == TextPointerContext.Text)
+                {
+                    string run = end.GetTextInRun(LogicalDirection.Forward);
+                    if (string.IsNullOrEmpty(run) || char.IsWhiteSpace(run.First()) || run.First() is ',' or '[' or ']' or ':' or '*' or '+' or '-')
+                        break;
+                    end = end.GetPositionAtOffset(1, LogicalDirection.Forward);
+                }
+                if (start == null || end == null) return "";
+                return new TextRange(start, end).Text.Trim();
+            }
+            catch
+            {
+                return "";
+            }
+        }
+
+        private void CopyAddress_Click(object sender, RoutedEventArgs e)
+        {
+            if (traceRow == null) return;
+            string text = SmartCopyFormatter.FormatAddress(traceRow.Ip);
+            if (TrySetClipboardText(text))
+                window.ShowStatusToast(SmartCopyFormatter.FormatShortToastPreview("copied: ", text));
+        }
+
+        private void CopyModuleRva_Click(object sender, RoutedEventArgs e)
+        {
+            if (traceRow == null) return;
+            bool hasMod = SmartCopyFormatter.TryResolveModuleAndRva(TraceHandler.Trace, traceRow.Ip, out string mod, out uint rva, traceRow.Id);
+            string text = SmartCopyFormatter.FormatModulePlusRva(traceRow.Ip, mod, rva, hasMod);
+            if (TrySetClipboardText(text))
+                window.ShowStatusToast(SmartCopyFormatter.FormatShortToastPreview("copied: ", text));
+        }
+
+        private void CopyX64DbgCmd_Click(object sender, RoutedEventArgs e)
+        {
+            if (traceRow == null) return;
+            bool hasMod = SmartCopyFormatter.TryResolveModuleAndRva(TraceHandler.Trace, traceRow.Ip, out string mod, out uint rva, traceRow.Id);
+            string cmd = SmartCopyFormatter.FormatX64DbgBpCommand(traceRow.Ip, mod, rva, hasMod);
+            if (TrySetClipboardText(cmd))
+                window.ShowStatusToast(SmartCopyFormatter.FormatShortToastPreview("copied: ", cmd));
+        }
+
+        private void CopyRegValue_Click(object sender, RoutedEventArgs e)
+        {
+            if (string.IsNullOrEmpty(_contextRegValue)) return;
+            if (TrySetClipboardText(_contextRegValue))
+                window.ShowStatusToast(SmartCopyFormatter.FormatShortToastPreview($"copied {_contextRegName.ToUpperInvariant()}: ", _contextRegValue));
+        }
+
         private void CopyRow_Click(object sender, RoutedEventArgs e)
         {
             if (traceRow == null) return;
             string changesText = traceRow.Regchanges != null ? string.Concat(traceRow.Regchanges) : "";
-            Clipboard.SetText($"#: {id.Text} | {address.Text} | {traceRow.Disasm} | {changesText} | {comments.Text}");
+            string rowText = $"#: {id.Text} | {address.Text} | {traceRow.Disasm} | {changesText} | {comments.Text}";
+            if (TrySetClipboardText(rowText))
+                window.ShowStatusToast($"copied row #{traceRow.Id}");
         }
 
         private void MarkUnmarkAsBlockStart_Click(object sender, RoutedEventArgs e)
@@ -1006,6 +1093,43 @@ namespace TraceViewer
                 var taintItem = cm.Items.OfType<MenuItem>().FirstOrDefault(x => x.Name == "ForwardTaint");
                 var clearSliceItem = cm.Items.OfType<MenuItem>().FirstOrDefault(x => x.Name == "ClearSliceFilter");
                 var devirtItem = cm.Items.OfType<MenuItem>().FirstOrDefault(x => x.Name == "DevirtualizeFunction");
+                var copyModRvaItem = cm.Items.OfType<MenuItem>().FirstOrDefault(x => x.Name == "CopyModuleRva");
+                var copyRegItem = cm.Items.OfType<MenuItem>().FirstOrDefault(x => x.Name == "CopyRegValue");
+
+                if (copyModRvaItem != null)
+                {
+                    bool hasMod = SmartCopyFormatter.TryResolveModuleAndRva(TraceHandler.Trace, traceRow.Ip, out string mod, out uint rva, traceRow.Id);
+                    copyModRvaItem.Header = hasMod
+                        ? $"Copy module+RVA ({mod}+0x{rva:X})"
+                        : $"Copy module+RVA (0x{traceRow.Ip:X})";
+                }
+
+                if (copyRegItem != null)
+                {
+                    _contextRegName = "";
+                    _contextRegValue = "";
+                    TextBlock? targetTb = cm.PlacementTarget as TextBlock;
+                    if (targetTb == disasm || targetTb == changes)
+                    {
+                        string token = GetTokenUnderPointer(targetTb);
+                        if (SmartCopyFormatter.TryExtractRegisterName(token, out string canonical) &&
+                            SmartCopyFormatter.TryFormatRegisterValue(traceRow, canonical, out string regVal))
+                        {
+                            _contextRegName = canonical;
+                            _contextRegValue = regVal;
+                        }
+                    }
+
+                    if (!string.IsNullOrEmpty(_contextRegValue))
+                    {
+                        copyRegItem.Header = $"Copy {_contextRegName.ToUpperInvariant()} value ({_contextRegValue})";
+                        copyRegItem.Visibility = Visibility.Visible;
+                    }
+                    else
+                    {
+                        copyRegItem.Visibility = Visibility.Collapsed;
+                    }
+                }
 
                 if (markItem != null)
                 {
@@ -1141,12 +1265,23 @@ namespace TraceViewer
         {
             if (traceRow == null || traceRow.Ip == 0)
                 return;
-            bool ok = TraceViewer.Core.Bridge.X64DbgCmdClient.TryGoto(traceRow.Ip);
-            if (window?.Stats != null)
+            bool hasMod = SmartCopyFormatter.TryResolveModuleAndRva(TraceHandler.Trace, traceRow.Ip, out string mod, out uint rva, traceRow.Id);
+            string display = SmartCopyFormatter.FormatModulePlusRva(traceRow.Ip, mod, rva, hasMod);
+            bool ok = TraceViewer.Core.Bridge.X64DbgCmdClient.TryGoto(traceRow.Ip, hasMod ? mod : null, hasMod ? rva : 0);
+            if (window != null)
             {
-                window.Stats.Content = ok
-                    ? $"Sent goto 0x{traceRow.Ip:X} to x64dbg."
-                    : "x64dbg command pipe not connected.";
+                if (ok)
+                {
+                    window.Stats.Content = $"Sent goto {display} to x64dbg.";
+                    window.ShowStatusToast(SmartCopyFormatter.FormatShortToastPreview("jumped \u2192 ", display));
+                }
+                else
+                {
+                    string err = TraceViewer.Core.Bridge.X64DbgCmdClient.LastError;
+                    string shortErr = string.IsNullOrWhiteSpace(err) ? "pipe not connected" : err;
+                    window.Stats.Content = $"x64dbg goto failed: {shortErr}";
+                    window.ShowStatusToast(SmartCopyFormatter.FormatShortToastPreview("goto failed: ", shortErr, 48), isError: true);
+                }
             }
         }
 

@@ -18,6 +18,15 @@ namespace TraceViewer.Core.Bridge
         BranchBatch = 15,
         ModuleSnapshot = 16,
         PtSetReady = 17,
+        PtSetProgress = 18,
+    }
+
+    [Flags]
+    public enum DebugStateFlags : byte
+    {
+        None = 0,
+        IntelPtActive = 0x01,
+        PtSetActive = 0x02,
     }
 
     [Flags]
@@ -35,7 +44,8 @@ namespace TraceViewer.Core.Bridge
         bool IsRunning,
         bool IsTracing,
         ulong Rip,
-        string ModuleName);
+        string ModuleName,
+        byte Flags = 0);
 
     public sealed record DebugStateInfo(
         uint Pid,
@@ -44,7 +54,18 @@ namespace TraceViewer.Core.Bridge
         bool IsRunning,
         bool IsTracing,
         ulong Rip,
-        string ModuleName);
+        string ModuleName,
+        byte Flags = 0)
+    {
+        public bool IsIntelPtActive => (Flags & (byte)DebugStateFlags.IntelPtActive) != 0;
+        public bool IsPtSetActive => (Flags & (byte)DebugStateFlags.PtSetActive) != 0;
+    }
+
+    public sealed record PtSetProgressInfo(
+        bool Active,
+        byte Group,
+        uint Current,
+        uint Total);
 
     public sealed record TraceStartInfo(
         uint SessionId,
@@ -119,10 +140,10 @@ namespace TraceViewer.Core.Bridge
             bool dbg = ReadU8(payload, ref off) != 0;
             bool run = ReadU8(payload, ref off) != 0;
             bool trc = ReadU8(payload, ref off) != 0;
-            off += 1;
+            byte flags = ReadU8(payload, ref off);
             ulong rip = ReadU64(payload, ref off);
             string mod = ReadStr16(payload, ref off);
-            return new HelloInfo(proto, pid, dbg, run, trc, rip, mod);
+            return new HelloInfo(proto, pid, dbg, run, trc, rip, mod, flags);
         }
 
         public static DebugStateInfo ParseDebugState(ReadOnlySpan<byte> payload)
@@ -133,10 +154,21 @@ namespace TraceViewer.Core.Bridge
             bool dbg = ReadU8(payload, ref off) != 0;
             bool run = ReadU8(payload, ref off) != 0;
             bool trc = ReadU8(payload, ref off) != 0;
-            off += 1;
+            byte flags = ReadU8(payload, ref off);
             ulong rip = ReadU64(payload, ref off);
             string mod = ReadStr16(payload, ref off);
-            return new DebugStateInfo(pid, tid, dbg, run, trc, rip, mod);
+            return new DebugStateInfo(pid, tid, dbg, run, trc, rip, mod, flags);
+        }
+
+        public static PtSetProgressInfo ParsePtSetProgress(ReadOnlySpan<byte> payload)
+        {
+            int off = 0;
+            bool active = ReadU8(payload, ref off) != 0;
+            byte group = ReadU8(payload, ref off);
+            off += 2; // reserved
+            uint current = ReadU32(payload, ref off);
+            uint total = ReadU32(payload, ref off);
+            return new PtSetProgressInfo(active, group, current, total);
         }
 
         public static TraceStartInfo ParseTraceStart(ReadOnlySpan<byte> payload)

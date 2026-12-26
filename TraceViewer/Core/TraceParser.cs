@@ -536,6 +536,10 @@ namespace TraceViewer.Core
     {
         public string Filename { get; set; } = "";
         public string TargetModulePath { get; set; } = "";
+        public string MainModuleName { get; set; } = "";
+        public ulong MainModuleBase { get; set; }
+        public ulong MainModuleSize { get; set; }
+        public bool ModuleBaseResolutionAttempted { get; set; }
         public string Arch { get; set; } = "";
         public string IpReg { get; set; } = "";
         public IReadOnlyDictionary<string, int> Regs { get; set; } = new Dictionary<string, int>();

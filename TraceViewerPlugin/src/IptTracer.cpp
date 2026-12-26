@@ -907,6 +907,7 @@ namespace tvbridge
                                             m_lastWrapped = true;
                                             _plugin_logprintf("[TraceViewerPlugin] [WARN] Intel PT ring buffer WRAPPED (chunkSize=%zu, ringOff=%u): oldest start instructions were overwritten! Increase buffer in plugin menu or use 'tvipt 0 <MB>'.\n",
                                                 chunkSize, ringOff);
+                                            SendStatusLog("[WARN] Intel PT ring buffer wrapped: oldest instructions were overwritten. Increase buffer size.");
                                             size_t prevSize = rawThreadPt.size();
                                             rawThreadPt.resize(prevSize + chunkSize);
                                             std::memcpy(rawThreadPt.data() + prevSize, tail, tailLen);

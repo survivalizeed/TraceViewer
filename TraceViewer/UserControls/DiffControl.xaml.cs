@@ -603,27 +603,119 @@ namespace TraceViewer.UserControls
         {
             if (_isPtSetMode)
             {
-                if (List_PtSet.SelectedItem is PtSetDiffItem item && _ptSetDoc != null)
-                {
-                    string? modName = item.SrcModIdx < _ptSetDoc.Modules.Count
-                        ? _ptSetDoc.Modules[item.SrcModIdx]
-                        : null;
-                    bool ok = X64DbgCmdClient.TryGoto(0, modName, item.SrcRva);
-                    if (Application.Current?.MainWindow is MainWindow mw)
-                        mw.Stats.Content = ok
-                            ? $"Sent goto {item.Location} to x64dbg."
-                            : "x64dbg command pipe not connected.";
-                }
+                GotoSelectedPtSetInX64Dbg();
                 return;
             }
+            GotoSelectedBranchInX64Dbg();
+        }
 
-            if (_selectedBranch != null)
+        private void GotoSelectedBranchInX64Dbg()
+        {
+            if (_selectedBranch == null) return;
+            bool hasMod = SmartCopyFormatter.TryResolveModuleAndRva(_traceA, _selectedBranch.AddressA, out string mod, out uint rva, _selectedBranch.RowIdA);
+            string display = SmartCopyFormatter.FormatModulePlusRva(_selectedBranch.AddressA, mod, rva, hasMod);
+            bool ok = X64DbgCmdClient.TryGoto(_selectedBranch.AddressA, hasMod ? mod : null, hasMod ? rva : 0);
+            if (Application.Current?.MainWindow is MainWindow mw)
             {
-                bool ok = X64DbgCmdClient.TryGoto(_selectedBranch.AddressA);
+                if (ok)
+                {
+                    mw.Stats.Content = $"Sent goto {display} to x64dbg.";
+                    mw.ShowStatusToast(SmartCopyFormatter.FormatShortToastPreview("jumped \u2192 ", display));
+                }
+                else
+                {
+                    string shortErr = string.IsNullOrWhiteSpace(X64DbgCmdClient.LastError) ? "pipe not connected" : X64DbgCmdClient.LastError;
+                    mw.Stats.Content = $"x64dbg goto failed: {shortErr}";
+                    mw.ShowStatusToast(SmartCopyFormatter.FormatShortToastPreview("goto failed: ", shortErr, 48), isError: true);
+                }
+            }
+        }
+
+        private void GotoSelectedPtSetInX64Dbg()
+        {
+            if (List_PtSet.SelectedItem is not PtSetDiffItem item || _ptSetDoc == null)
+                return;
+            string? modName = item.SrcModIdx < _ptSetDoc.Modules.Count
+                ? _ptSetDoc.Modules[item.SrcModIdx]
+                : null;
+            bool ok = X64DbgCmdClient.TryGoto(0, modName, item.SrcRva);
+            if (Application.Current?.MainWindow is MainWindow mw)
+            {
+                if (ok)
+                {
+                    mw.Stats.Content = $"Sent goto {item.Location} to x64dbg.";
+                    mw.ShowStatusToast(SmartCopyFormatter.FormatShortToastPreview("jumped \u2192 ", item.Location));
+                }
+                else
+                {
+                    string shortErr = string.IsNullOrWhiteSpace(X64DbgCmdClient.LastError) ? "pipe not connected" : X64DbgCmdClient.LastError;
+                    mw.Stats.Content = $"x64dbg goto failed: {shortErr}";
+                    mw.ShowStatusToast(SmartCopyFormatter.FormatShortToastPreview("goto failed: ", shortErr, 48), isError: true);
+                }
+            }
+        }
+
+        private static void CopyAndToast(string text, string prefix = "copied: ")
+        {
+            if (string.IsNullOrEmpty(text)) return;
+            try
+            {
+                Clipboard.SetText(text);
                 if (Application.Current?.MainWindow is MainWindow mw)
-                    mw.Stats.Content = ok
-                        ? $"Sent goto 0x{_selectedBranch.AddressA:X} to x64dbg."
-                        : "x64dbg command pipe not connected.";
+                    mw.ShowStatusToast(SmartCopyFormatter.FormatShortToastPreview(prefix, text));
+            }
+            catch { }
+        }
+
+        private void BranchCtx_GotoX64Dbg_Click(object sender, RoutedEventArgs e) => GotoSelectedBranchInX64Dbg();
+
+        private void BranchCtx_CopyAddress_Click(object sender, RoutedEventArgs e)
+        {
+            if (List_Branches.SelectedItem is BranchDivergence branch)
+                CopyAndToast(SmartCopyFormatter.FormatAddress(branch.AddressA));
+        }
+
+        private void BranchCtx_CopyModuleRva_Click(object sender, RoutedEventArgs e)
+        {
+            if (List_Branches.SelectedItem is BranchDivergence branch)
+            {
+                bool hasMod = SmartCopyFormatter.TryResolveModuleAndRva(_traceA, branch.AddressA, out string mod, out uint rva, branch.RowIdA);
+                CopyAndToast(SmartCopyFormatter.FormatModulePlusRva(branch.AddressA, mod, rva, hasMod));
+            }
+        }
+
+        private void BranchCtx_CopyX64DbgCmd_Click(object sender, RoutedEventArgs e)
+        {
+            if (List_Branches.SelectedItem is BranchDivergence branch)
+            {
+                bool hasMod = SmartCopyFormatter.TryResolveModuleAndRva(_traceA, branch.AddressA, out string mod, out uint rva, branch.RowIdA);
+                CopyAndToast(SmartCopyFormatter.FormatX64DbgBpCommand(branch.AddressA, mod, rva, hasMod));
+            }
+        }
+
+        private void BranchCtx_DiffSlice_Click(object sender, RoutedEventArgs e) => ExecuteDifferentialSlice();
+
+        private void PtSetCtx_GotoX64Dbg_Click(object sender, RoutedEventArgs e) => GotoSelectedPtSetInX64Dbg();
+
+        private void PtSetCtx_CopyModuleRva_Click(object sender, RoutedEventArgs e)
+        {
+            if (List_PtSet.SelectedItem is PtSetDiffItem item && _ptSetDoc != null)
+            {
+                string? modName = item.SrcModIdx < _ptSetDoc.Modules.Count ? _ptSetDoc.Modules[item.SrcModIdx] : null;
+                bool hasMod = !string.IsNullOrWhiteSpace(modName);
+                string text = hasMod ? SmartCopyFormatter.FormatModulePlusRva(0, modName, item.SrcRva, true) : item.Location;
+                CopyAndToast(text);
+            }
+        }
+
+        private void PtSetCtx_CopyX64DbgCmd_Click(object sender, RoutedEventArgs e)
+        {
+            if (List_PtSet.SelectedItem is PtSetDiffItem item && _ptSetDoc != null)
+            {
+                string? modName = item.SrcModIdx < _ptSetDoc.Modules.Count ? _ptSetDoc.Modules[item.SrcModIdx] : null;
+                bool hasMod = !string.IsNullOrWhiteSpace(modName);
+                string cmd = hasMod ? SmartCopyFormatter.FormatX64DbgBpCommand(0, modName, item.SrcRva, true) : $"bp {item.Location}";
+                CopyAndToast(cmd);
             }
         }
 

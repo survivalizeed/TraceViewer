@@ -63,5 +63,30 @@ namespace TraceViewer
                 dialog.ShowDialog();
             }
         }
+
+        private void CopyRegisterValue_Click(object sender, RoutedEventArgs e)
+        {
+            string val = value.Text ?? "";
+            if (string.IsNullOrEmpty(val)) return;
+            try
+            {
+                Clipboard.SetText(val);
+                if (Application.Current?.MainWindow is MainWindow mw)
+                    mw.ShowStatusToast(TraceViewer.Core.SmartCopyFormatter.FormatShortToastPreview($"copied {register.Text}: ", val));
+            }
+            catch { }
+        }
+
+        private void CopyRegisterPair_Click(object sender, RoutedEventArgs e)
+        {
+            string pair = $"{register.Text} = {value.Text}";
+            try
+            {
+                Clipboard.SetText(pair);
+                if (Application.Current?.MainWindow is MainWindow mw)
+                    mw.ShowStatusToast(TraceViewer.Core.SmartCopyFormatter.FormatShortToastPreview("copied: ", pair));
+            }
+            catch { }
+        }
     }
 }

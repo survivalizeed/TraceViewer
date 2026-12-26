@@ -106,6 +106,7 @@ namespace tvbridge
         std::string BuildOutputPathLocked() const;
         void FinishSessionLocked(bool saveFile, const char* msg);
         void CleanupTempStartBp();
+        void SendPtSetProgress(bool active, uint8_t group, uint32_t current, uint32_t total);
 
         IptTracer& m_iptTracer;
         ModuleCache& m_moduleCache;

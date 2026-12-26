@@ -38,6 +38,7 @@ namespace TraceViewer
                 }
                 ActiveTrace.BookmarkSet.Remove(targetId);
                 ActiveTrace.Bookmarks.Remove(targetId);
+                TraceMiniTimeline?.InvalidateMarkers();
                 return;
             }
 
@@ -48,6 +49,7 @@ namespace TraceViewer
                     if (BookmarkViewItems[i].RowId == targetId)
                     {
                         BookmarkViewItems.RemoveAt(i);
+                        TraceMiniTimeline?.InvalidateMarkers();
                         return;
                     }
                 }
@@ -60,6 +62,7 @@ namespace TraceViewer
                 ActiveTrace.BookmarkSet.Add(targetId);
                 ActiveTrace.Bookmarks.Add(targetId);
             }
+            TraceMiniTimeline?.InvalidateMarkers();
         }
 
         public void RemoveBookmarkItem(BookmarkItem item)
@@ -71,6 +74,7 @@ namespace TraceViewer
                 ActiveTrace.BookmarkSet.Remove(item.RowId);
                 ActiveTrace.Bookmarks.Remove(item.RowId);
             }
+            TraceMiniTimeline?.InvalidateMarkers();
         }
 
         public void SyncBookmarkComment(int rowId, string comment)

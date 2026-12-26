@@ -454,6 +454,7 @@ namespace tvbridge
 
         _plugin_logprintf("[PTSET] Starting 2x%u session: <<PTSTART>>=%s+0x%X, <<PTEND>>=%s+0x%X\n",
             countPerGroup, m_startMod.c_str(), m_startRva, m_stopMod.c_str(), m_stopRva);
+        SendPtSetProgress(true, 0, 0, m_targetCount);
 
         if (atStartNow)
         {
@@ -641,6 +642,7 @@ namespace tvbridge
         }
 
         _plugin_logputs(logBuf);
+        SendPtSetProgress(true, (groupLabel[0] == 'B') ? 1 : 0, doneCount, targetCount);
 
         if (action == NextAction::Restart)
         {
@@ -669,6 +671,7 @@ namespace tvbridge
                     m_needArmStartBp = true;
                 }
                 _plugin_logputs("[PTSET] Starting Group B...");
+                SendPtSetProgress(true, 1, 0, m_targetCount);
                 RestartDebuggee();
             }
             else
@@ -763,14 +766,31 @@ namespace tvbridge
         return out.good();
     }
 
+    void PtSetRecorder::SendPtSetProgress(bool active, uint8_t group, uint32_t current, uint32_t total)
+    {
+        if (!m_pipeClient.IsConnected())
+            return;
+        std::vector<uint8_t> payload;
+        AppendU8(payload, active ? 1 : 0);
+        AppendU8(payload, group);
+        AppendU16(payload, 0);
+        AppendU32(payload, current);
+        AppendU32(payload, total);
+        m_pipeClient.EnqueuePacket(MsgType::PtSetProgress, payload, false);
+    }
+
     void PtSetRecorder::FinishSessionLocked(bool saveFile, const char* msg)
     {
+        uint8_t finalGroup = (m_phase == Phase::GroupB) ? 1 : 0;
+        uint32_t finalDone = m_groupCount;
+        uint32_t finalTotal = m_targetCount;
         CleanupTempStartBp();
         RestoreSavedBreakpointsLocked();
         m_waitingForStartBp = false;
         m_needArmStartBp = false;
         m_phase = Phase::Idle;
         m_active.store(false, std::memory_order_release);
+        SendPtSetProgress(false, finalGroup, finalDone, finalTotal);
 
         if (msg)
             _plugin_logputs(msg);

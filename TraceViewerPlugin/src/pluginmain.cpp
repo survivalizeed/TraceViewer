@@ -264,6 +264,11 @@ namespace
         bool debugging = DbgIsDebugging();
         bool running = debugging && DbgIsRunning();
         bool tracing = IsAnyTraceActive();
+        uint8_t stateFlags = 0;
+        if (g_iptTracer && g_iptTracer->IsTracing())
+            stateFlags |= tvbridge::kDebugStateFlagIntelPtActive;
+        if (g_ptSetRecorder && g_ptSetRecorder->IsActive())
+            stateFlags |= tvbridge::kDebugStateFlagPtSetActive;
         uint32_t pid = debugging ? DbgGetProcessId() : 0;
         uint32_t tid = debugging ? DbgGetThreadId() : 0;
         uint64_t rip = (debugging && !running) ? DbgValFromString("cip") : 0;
@@ -286,7 +291,7 @@ namespace
             tvbridge::AppendU8(payload, debugging ? 1 : 0);
             tvbridge::AppendU8(payload, running ? 1 : 0);
             tvbridge::AppendU8(payload, tracing ? 1 : 0);
-            tvbridge::AppendU8(payload, 0);
+            tvbridge::AppendU8(payload, stateFlags);
             tvbridge::AppendU64(payload, rip);
             tvbridge::AppendStr16(payload, modName);
         }
@@ -297,7 +302,7 @@ namespace
             tvbridge::AppendU8(payload, debugging ? 1 : 0);
             tvbridge::AppendU8(payload, running ? 1 : 0);
             tvbridge::AppendU8(payload, tracing ? 1 : 0);
-            tvbridge::AppendU8(payload, 0);
+            tvbridge::AppendU8(payload, stateFlags);
             tvbridge::AppendU64(payload, rip);
             tvbridge::AppendStr16(payload, modName);
         }
@@ -477,6 +482,25 @@ namespace
         g_moduleCache.Refresh();
         if (g_ptSetRecorder && g_ptSetRecorder->IsActive())
             g_ptSetRecorder->OnSystemBreakpoint();
+        SendDebugStatePacket();
+    }
+
+    void cbCreateProcess(CBTYPE, void*)
+    {
+        g_moduleCache.Refresh();
+        SendDebugStatePacket();
+    }
+
+    void cbAttach(CBTYPE, void*)
+    {
+        g_moduleCache.Refresh();
+        SendDebugStatePacket();
+    }
+
+    void cbDetach(CBTYPE, void*)
+    {
+        g_moduleCache.Clear();
+        SendDebugStatePacket();
     }
 
     void cbExitProcess(CBTYPE, void*)
@@ -490,6 +514,7 @@ namespace
             g_fastTracer->RequestStop();
             g_fastTracer->OnExternalPauseOrStop("Process exited");
         }
+        SendDebugStatePacket();
     }
 
     void cbPauseDebug(CBTYPE, void*)
@@ -519,6 +544,7 @@ namespace
             g_fastTracer->RequestStop();
             g_fastTracer->OnExternalPauseOrStop("Hit breakpoint");
         }
+        SendDebugStatePacket();
     }
 
     void cbResumeDebug(CBTYPE, void*)
@@ -856,6 +882,9 @@ extern "C" __declspec(dllexport) bool pluginit(PLUG_INITSTRUCT* initStruct)
     _plugin_registercallback(g_pluginHandle, CB_TRACEEXECUTE, cbTraceExecute);
     _plugin_registercallback(g_pluginHandle, CB_INITDEBUG, cbInitDebug);
     _plugin_registercallback(g_pluginHandle, CB_STOPDEBUG, cbStopDebug);
+    _plugin_registercallback(g_pluginHandle, CB_CREATEPROCESS, cbCreateProcess);
+    _plugin_registercallback(g_pluginHandle, CB_ATTACH, cbAttach);
+    _plugin_registercallback(g_pluginHandle, CB_DETACH, cbDetach);
     _plugin_registercallback(g_pluginHandle, CB_EXITPROCESS, cbExitProcess);
     _plugin_registercallback(g_pluginHandle, CB_PAUSEDEBUG, cbPauseDebug);
     _plugin_registercallback(g_pluginHandle, CB_BREAKPOINT, cbBreakpoint);

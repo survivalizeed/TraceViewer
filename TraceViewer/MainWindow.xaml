@@ -71,13 +71,28 @@
                                 <MenuItem x:Name="EditorSettings" Header="Settings" Click="EditorSettings_Click"/>
                             </MenuItem>
                         </Menu>
-                        <Border DockPanel.Dock="Right"
+                        <Border x:Name="X64DbgStatusBadge"
+                                DockPanel.Dock="Right"
                                 Margin="12,3,10,3"
                                 Padding="8,2"
                                 Background="#141414"
                                 BorderBrush="#383838"
                                 BorderThickness="0.5"
-                                VerticalAlignment="Center">
+                                VerticalAlignment="Center"
+                                Cursor="Hand"
+                                MouseLeftButtonUp="X64DbgStatusBadge_MouseLeftButtonUp"
+                                ToolTipService.InitialShowDelay="250"
+                                ToolTipService.ShowDuration="30000">
+                            <Border.Style>
+                                <Style TargetType="Border">
+                                    <Style.Triggers>
+                                        <Trigger Property="IsMouseOver" Value="True">
+                                            <Setter Property="Background" Value="#202020"/>
+                                            <Setter Property="BorderBrush" Value="#707070"/>
+                                        </Trigger>
+                                    </Style.Triggers>
+                                </Style>
+                            </Border.Style>
                             <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
                                 <Ellipse x:Name="X64DbgStatusDot" Width="8" Height="8" Fill="#787878" Margin="0,0,7,0" VerticalAlignment="Center"/>
                                 <TextBlock x:Name="X64DbgStatusText"
@@ -88,6 +103,46 @@
                                            VerticalAlignment="Center"/>
                             </StackPanel>
                         </Border>
+                        <Popup x:Name="X64DbgStatusPopup"
+                               PlacementTarget="{Binding ElementName=X64DbgStatusBadge}"
+                               Placement="Bottom"
+                               StaysOpen="False"
+                               AllowsTransparency="True">
+                            <Border Background="#121212"
+                                    BorderBrush="#505050"
+                                    BorderThickness="1"
+                                    Padding="10,8"
+                                    MinWidth="290"
+                                    MaxWidth="460">
+                                <StackPanel>
+                                    <TextBlock Text="x64dbg Bridge Status"
+                                               Foreground="#FFFFFF"
+                                               FontFamily="Consolas"
+                                               FontSize="12"
+                                               FontWeight="Bold"
+                                               Margin="0,0,0,6"/>
+                                    <TextBlock x:Name="X64DbgPopupDetails"
+                                               Foreground="#D0D0D0"
+                                               FontFamily="Consolas"
+                                               FontSize="11.5"
+                                               TextWrapping="Wrap"/>
+                                    <Button x:Name="X64DbgPopupOpenPtSetButton"
+                                            Content="Open PT-Set in DIFF"
+                                            Margin="0,8,0,0"
+                                            Padding="8,3"
+                                            HorizontalAlignment="Left"
+                                            Background="#242424"
+                                            Foreground="#FFFFFF"
+                                            BorderBrush="#707070"
+                                            BorderThickness="1"
+                                            FontFamily="Consolas"
+                                            FontSize="11"
+                                            Cursor="Hand"
+                                            Visibility="Collapsed"
+                                            Click="X64DbgPopupOpenPtSetButton_Click"/>
+                                </StackPanel>
+                            </Border>
+                        </Popup>
                     </DockPanel>
 
                     <!-- ImHex-style Trace Tabs Bar -->
@@ -220,6 +275,7 @@
                         <Grid.ColumnDefinitions>
                             <ColumnDefinition Width="Auto"/>
                             <ColumnDefinition Width="Auto"/>
+                            <ColumnDefinition Width="Auto"/>
                         </Grid.ColumnDefinitions>
                         <ItemsControl x:Name="InstructionsView" Grid.Column="0"
                                       ScrollViewer.CanContentScroll="False">
@@ -241,6 +297,8 @@
                         <ScrollBar x:Name="TraceScrollBar" Grid.Column="1" Orientation="Vertical" Margin="4,0,0,0"
                                    Minimum="0" Maximum="0" Value="0" SmallChange="1" LargeChange="10"
                                    Scroll="TraceScrollBar_Scroll"/>
+                        <uc:MiniTimelineControl x:Name="TraceMiniTimeline" Grid.Column="2" Margin="2,0,0,0"
+                                                JumpRequested="TraceMiniTimeline_JumpRequested"/>
                     </Grid>
                     <Grid Margin="20,0,0,0">
                         <Grid.RowDefinitions>
