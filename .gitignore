@@ -379,9 +379,16 @@ cmake_install.cmake
 *.trace64
 *.trace32
 *.tvproj
+*.ptset
 *.dmp
 *.dd64
 *.dd32
+
+# Local Build Scripts, Demo Test Files & Agent Customizations
+build.bat
+demo/
+AGENTS.md
+.agents/
 
 # Editor & OS Files
 .vscode/

@@ -473,6 +473,14 @@ namespace TraceViewer.Tests
                 Console.WriteLine("[VERIFY 11] BranchDivergenceAnalyzer concrete Value Diff toggle (reg + mem + ASLR filter)...");
                 if (!VerifyBranchValueDiffToggle())
                     failures++;
+
+                Console.WriteLine("[VERIFY 12] Intel PT BranchBatch + ModuleSnapshot + basic-block reconstruction E2E...");
+                if (!VerifyIntelPtBranchBatchAndReconstruction())
+                    failures++;
+
+                Console.WriteLine("[VERIFY 13] PtSetFormat round-trip + PtSetDiffAnalyzer noise cancellation...");
+                if (!VerifyPtSetFormatAndNoiseDiff(tmpDir))
+                    failures++;
             }
             finally
             {
@@ -1505,6 +1513,268 @@ namespace TraceViewer.Tests
             }
 
             Console.WriteLine("  [PASS] Value Diff toggle verified (branches-only=0, value-diff=2: row 1 RAX + row 3 MEM, ASLR filtered).");
+            return true;
+        }
+
+        private static bool VerifyIntelPtBranchBatchAndReconstruction()
+        {
+            // 1. Verify TraceStart flags parsing (legacy Flags=0 and BranchOnly|IntelPt)
+            static byte[] BuildStartPayload(uint sessId, ulong startRip, ulong baseAddr, ulong modSize, ushort flags)
+            {
+                using var ms = new MemoryStream();
+                using var bw = new BinaryWriter(ms, Encoding.UTF8, true);
+                bw.Write(sessId);
+                bw.Write(1234u); // pid
+                bw.Write(5678u); // tid
+                bw.Write(startRip);
+                bw.Write(baseAddr);
+                bw.Write(modSize);
+                bw.Write((byte)0); // skipSys
+                bw.Write((byte)1); // skipNonMain
+                bw.Write(flags);
+                byte[] name = "pt_target.exe"u8.ToArray();
+                bw.Write((ushort)name.Length);
+                bw.Write(name);
+                return ms.ToArray();
+            }
+
+            var legacyStart = X64DbgBridgeProtocol.ParseTraceStart(BuildStartPayload(1, 0x140001000UL, 0x140000000UL, 0x2000UL, 0));
+            if (legacyStart.Flags != 0 || legacyStart.IsBranchOnly || legacyStart.IsIntelPt)
+            {
+                Console.WriteLine($"  [FAIL] Legacy TraceStart flags mismatch: {legacyStart.Flags}");
+                return false;
+            }
+
+            ushort ptFlags = (ushort)(TraceStartFlags.BranchOnly | TraceStartFlags.IntelPt);
+            var ptStart = X64DbgBridgeProtocol.ParseTraceStart(BuildStartPayload(99, 0x140001000UL, 0x140001000UL, 0x100UL, ptFlags));
+            if (!ptStart.IsBranchOnly || !ptStart.IsIntelPt)
+            {
+                Console.WriteLine($"  [FAIL] PT TraceStart flags mismatch: {ptStart.Flags}");
+                return false;
+            }
+
+            // 2. Assemble a small x64 code snippet at 0x140001000:
+            //    +0x00: 31 C0        xor eax, eax
+            //    +0x02: B9 03 00 00 00  mov ecx, 3
+            //    +0x07: FF C0        inc eax          <-- loop header
+            //    +0x09: FF C9        dec ecx
+            //    +0x0B: 75 FA        jnz -6 (-> +0x07)
+            //    +0x0D: C3           ret
+            const ulong codeBase = 0x140001000UL;
+            byte[] code =
+            [
+                0x31, 0xC0,                         // +0x00: xor eax, eax
+                0xB9, 0x03, 0x00, 0x00, 0x00,       // +0x02: mov ecx, 3
+                0xFF, 0xC0,                         // +0x07: inc eax
+                0xFF, 0xC9,                         // +0x09: dec ecx
+                0x75, 0xFA,                         // +0x0B: jnz 0x140001007
+                0xC3                                // +0x0D: ret
+            ];
+
+            string pipeName = $"TraceViewerBridge_PT_{Guid.NewGuid():N}";
+            using var server = new X64DbgBridgeServer(pipeName);
+            LiveTraceSession? session = null;
+            var endedTcs = new TaskCompletionSource<TraceEndInfo>(TaskCreationOptions.RunContinuationsAsynchronously);
+
+            server.TraceStarted += st => session = LiveTraceSession.Create(st);
+            server.ModuleSnapshotReceived += chunk => session?.IngestModuleSnapshot(chunk);
+            server.BranchBatchReceived += (sid, payload) =>
+            {
+                if (session != null && session.SessionId == sid)
+                    session.IngestBranchBatch(payload);
+            };
+            server.TraceEnded += end =>
+            {
+                if (session != null && session.SessionId == end.SessionId)
+                {
+                    session.FinalizeSession(end);
+                    endedTcs.TrySetResult(end);
+                }
+            };
+            server.Start();
+
+            using var client = new NamedPipeClientStream(".", pipeName, PipeDirection.Out, PipeOptions.Asynchronous);
+            client.Connect(5000);
+
+            // Send TraceStart
+            byte[] startFrame = X64DbgBridgeProtocol.BuildFrame(
+                BridgeMsgType.TraceStart,
+                BuildStartPayload(99, codeBase, codeBase, (ulong)code.Length, ptFlags));
+            client.Write(startFrame);
+
+            // Send ModuleSnapshot
+            byte[] snapPayload;
+            using (var ms = new MemoryStream())
+            using (var bw = new BinaryWriter(ms, Encoding.UTF8, true))
+            {
+                bw.Write(99u);
+                bw.Write(codeBase);
+                bw.Write((ulong)code.Length);
+                bw.Write(0UL); // chunkOffset
+                bw.Write((uint)code.Length);
+                bw.Write(code);
+                snapPayload = ms.ToArray();
+            }
+            client.Write(X64DbgBridgeProtocol.BuildFrame(BridgeMsgType.ModuleSnapshot, snapPayload));
+
+            // Edges:
+            //   (0x14000100B, 0x140001007)  -> block [0x00, 0x02, 0x07, 0x09, 0x0B]
+            //   (0x14000100B, 0x140001007)  -> block [0x07, 0x09, 0x0B]
+            //   (0x14000100B, 0x14000100D)  -> block [0x07, 0x09, 0x0B]
+            //   (0x14000100D, 0x7FF000000000) -> block [0x0D]
+            //   (0x7FF000000000, 0)         -> unmapped placeholder
+            //   (0, 0x14000100D)            -> sync anchor
+            //   (0x14000100D, 0)            -> terminal block [0x0D]
+            var edges = new (ulong Src, ulong Dst)[]
+            {
+                (codeBase + 0x0B, codeBase + 0x07),
+                (codeBase + 0x0B, codeBase + 0x07),
+                (codeBase + 0x0B, codeBase + 0x0D),
+                (codeBase + 0x0D, 0x7FF000000000UL),
+                (0x7FF000000000UL, 0),
+                (0, codeBase + 0x0D),
+                (codeBase + 0x0D, 0),
+            };
+            byte[] batchPayload;
+            using (var ms = new MemoryStream())
+            using (var bw = new BinaryWriter(ms, Encoding.UTF8, true))
+            {
+                bw.Write(99u);
+                bw.Write((uint)edges.Length);
+                foreach (var (s, d) in edges)
+                {
+                    bw.Write(s);
+                    bw.Write(d);
+                }
+                batchPayload = ms.ToArray();
+            }
+            var (parsedSid, parsedEdges) = X64DbgBridgeProtocol.ParseBranchBatch(batchPayload);
+            if (parsedSid != 99 || parsedEdges.Count != edges.Length)
+            {
+                Console.WriteLine("  [FAIL] ParseBranchBatch returned unexpected session/edge count");
+                return false;
+            }
+            client.Write(X64DbgBridgeProtocol.BuildFrame(BridgeMsgType.BranchBatch, batchPayload));
+
+            // Send TraceEnd
+            byte[] endPayload;
+            using (var ms = new MemoryStream())
+            using (var bw = new BinaryWriter(ms, Encoding.UTF8, true))
+            {
+                bw.Write(99u);
+                bw.Write((uint)edges.Length);
+                bw.Write(0u);
+                bw.Write(5u);
+                byte[] reason = "Done"u8.ToArray();
+                bw.Write((ushort)reason.Length);
+                bw.Write(reason);
+                endPayload = ms.ToArray();
+            }
+            client.Write(X64DbgBridgeProtocol.BuildFrame(BridgeMsgType.TraceEnd, endPayload));
+            client.Flush();
+
+            if (!endedTcs.Task.Wait(5000) || session == null)
+            {
+                Console.WriteLine("  [FAIL] Intel PT E2E session did not finish in time");
+                return false;
+            }
+
+            var rows = session.Document.TraceData.Trace;
+            // Expected: 5 + 3 + 3 + 1 + 1 (unmapped) + 1 (after sync anchor) = 14 rows
+            if (rows.Count != 14)
+            {
+                Console.WriteLine($"  [FAIL] Expected 14 reconstructed PT rows, got {rows.Count}");
+                return false;
+            }
+
+            if (rows[0].Ip != codeBase || rows[4].Ip != codeBase + 0x0B || rows[11].Ip != codeBase + 0x0D ||
+                rows[12].Disasm != "<unmapped>" || rows[13].Ip != codeBase + 0x0D)
+            {
+                Console.WriteLine($"  [FAIL] Reconstructed sequence mismatch: r0=0x{rows[0].Ip:X}, r4=0x{rows[4].Ip:X}, r11=0x{rows[11].Ip:X}, r12='{rows[12].Disasm}', r13=0x{rows[13].Ip:X}");
+                return false;
+            }
+
+            if (rows.Take(rows.Count - 1).Any(r => r.Regchanges.Count != 0) ||
+                rows[^1].Regchanges.Count != 1 || rows[^1].Regchanges[0] != "UNTRACED" ||
+                rows.Any(r => r.highlights.Count != 0))
+            {
+                Console.WriteLine("  [FAIL] Branch-only PT rows must not fabricate register changes");
+                return false;
+            }
+
+            var graph = session.Document.GraphState;
+            if (graph.GraphBlocks == null || graph.GraphBlocks.Count == 0 ||
+                graph.UniqueIPAccesses == null || graph.UniqueIPAccesses.Count == 0)
+            {
+                Console.WriteLine("  [FAIL] GraphState empty after Intel PT reconstruction");
+                return false;
+            }
+
+            Console.WriteLine($"  [PASS] Intel PT E2E verified ({rows.Count} reconstructed rows, {graph.GraphBlocks.Count} CFG blocks, unmapped placeholder OK, 0 fake reg diffs).");
+            return true;
+        }
+
+        private static bool VerifyPtSetFormatAndNoiseDiff(string tmpDir)
+        {
+            var doc = new PtSetDocument
+            {
+                GroupNameA = "A",
+                GroupNameB = "B",
+                Modules = ["c4d_base.dll", "app.exe"],
+                Opcodes =
+                [
+                    new PtSetOpcodeEntry { ModIdx = 0, Rva = 0x100, Bytes = [0x74, 0x0E] }, // je +0x10
+                    new PtSetOpcodeEntry { ModIdx = 0, Rva = 0x400, Bytes = [0xEB, 0x10] }, // jmp +0x12
+                ]
+            };
+
+            for (uint s = 1; s <= 10; s++)
+            {
+                var edgesA = new List<PtSetEdge>
+                {
+                    new(0, 0x050, 0, 0x060, 1),   // common identical
+                    new(0, 0x100, 0, 0x200, 1),   // license check: 10/10 -> +0x200 in A
+                };
+                if ((s & 1) == 0)
+                    edgesA.Add(new(1, 0x900, 1, 0x910, 1)); // noise: 5/10 in A
+                doc.Samples.Add(new PtSetSample { Group = 0, SampleIndex = s, Edges = edgesA });
+
+                var edgesB = new List<PtSetEdge>
+                {
+                    new(0, 0x050, 0, 0x060, 1),   // common identical
+                    new(0, 0x100, 0, 0x300, 1),   // license check: 10/10 -> +0x300 in B (FLIP!)
+                    new(0, 0x400, 0, 0x412, 1),   // ONLY B: 10/10 in B, 0/10 in A
+                };
+                if ((s & 1) == 1)
+                    edgesB.Add(new(1, 0x900, 1, 0x910, 1)); // noise: 5/10 in B
+                doc.Samples.Add(new PtSetSample { Group = 1, SampleIndex = s, Edges = edgesB });
+            }
+
+            string path = Path.Combine(tmpDir, "test_ab.ptset");
+            PtSetDocument.Save(doc, path);
+            var loaded = PtSetDocument.Load(path);
+
+            if (loaded.Modules.Count != 2 || loaded.CountA != 10 || loaded.CountB != 10 || !loaded.DisasmMap.ContainsKey((0, 0x100)))
+            {
+                Console.WriteLine("  [FAIL] PtSet round-trip metadata/disasm mismatch");
+                return false;
+            }
+
+            var report = PtSetDiffAnalyzer.Analyze(loaded, minConsistency: 1.0);
+            if (report.FlipCount != 1 || report.OnlyACount != 0 || report.OnlyBCount != 1 || report.NoiseFilteredCount != 1)
+            {
+                Console.WriteLine($"  [FAIL] PtSetDiff mismatch: flips={report.FlipCount}, onlyA={report.OnlyACount}, onlyB={report.OnlyBCount}, noise={report.NoiseFilteredCount}");
+                return false;
+            }
+
+            if (report.Items[0].Kind != PtSetDiffKind.Flip || report.Items[0].SrcRva != 0x100 ||
+                report.Items[1].Kind != PtSetDiffKind.OnlyB || report.Items[1].SrcRva != 0x400)
+            {
+                Console.WriteLine("  [FAIL] PtSetDiff item ranking mismatch");
+                return false;
+            }
+
+            Console.WriteLine($"  [PASS] PtSet round-trip + noise-filtered diff verified (flips={report.FlipCount}, onlyB={report.OnlyBCount}, noiseFiltered={report.NoiseFilteredCount}).");
             return true;
         }
     }

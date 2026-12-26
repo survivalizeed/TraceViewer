@@ -1137,6 +1137,19 @@ namespace TraceViewer
             }
         }
 
+        private void GotoInX64Dbg_Click(object sender, RoutedEventArgs e)
+        {
+            if (traceRow == null || traceRow.Ip == 0)
+                return;
+            bool ok = TraceViewer.Core.Bridge.X64DbgCmdClient.TryGoto(traceRow.Ip);
+            if (window?.Stats != null)
+            {
+                window.Stats.Content = ok
+                    ? $"Sent goto 0x{traceRow.Ip:X} to x64dbg."
+                    : "x64dbg command pipe not connected.";
+            }
+        }
+
         private void block_TextChanged(object sender, TextChangedEventArgs e)
         {
             if (traceRow != null && traceRow.isBlockStart && traceRow.block != block.Text)

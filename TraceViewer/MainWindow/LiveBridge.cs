@@ -37,9 +37,12 @@ namespace TraceViewer
             _bridgeServer.DebugStateUpdated += Bridge_DebugStateUpdated;
             _bridgeServer.TraceStarted += Bridge_TraceStarted;
             _bridgeServer.TraceRawBatchReceived += Bridge_TraceRawBatchReceived;
+            _bridgeServer.BranchBatchReceived += Bridge_BranchBatchReceived;
+            _bridgeServer.ModuleSnapshotReceived += Bridge_ModuleSnapshotReceived;
             _bridgeServer.TraceAnnotationReceived += Bridge_TraceAnnotationReceived;
             _bridgeServer.TraceEnded += Bridge_TraceEnded;
             _bridgeServer.StatusMessageReceived += Bridge_StatusMessageReceived;
+            _bridgeServer.PtSetReadyReceived += Bridge_PtSetReadyReceived;
             _bridgeServer.Start();
 
             UpdateX64DbgStatusUi();
@@ -61,9 +64,12 @@ namespace TraceViewer
                 _bridgeServer.DebugStateUpdated -= Bridge_DebugStateUpdated;
                 _bridgeServer.TraceStarted -= Bridge_TraceStarted;
                 _bridgeServer.TraceRawBatchReceived -= Bridge_TraceRawBatchReceived;
+                _bridgeServer.BranchBatchReceived -= Bridge_BranchBatchReceived;
+                _bridgeServer.ModuleSnapshotReceived -= Bridge_ModuleSnapshotReceived;
                 _bridgeServer.TraceAnnotationReceived -= Bridge_TraceAnnotationReceived;
                 _bridgeServer.TraceEnded -= Bridge_TraceEnded;
                 _bridgeServer.StatusMessageReceived -= Bridge_StatusMessageReceived;
+                _bridgeServer.PtSetReadyReceived -= Bridge_PtSetReadyReceived;
                 _bridgeServer.Dispose();
                 _bridgeServer = null;
             }
@@ -133,6 +139,25 @@ namespace TraceViewer
             _liveBatchDirty = true;
         }
 
+        private void Bridge_BranchBatchReceived(uint sessionId, byte[] payload)
+        {
+            var session = _activeLiveSession;
+            if (session == null || session.SessionId != sessionId)
+                return;
+
+            session.IngestBranchBatch(payload);
+            _liveBatchDirty = true;
+        }
+
+        private void Bridge_ModuleSnapshotReceived(ModuleSnapshotChunk chunk)
+        {
+            var session = _activeLiveSession;
+            if (session == null || session.SessionId != chunk.SessionId)
+                return;
+
+            session.IngestModuleSnapshot(chunk);
+        }
+
         private void Bridge_TraceAnnotationReceived(TraceAnnotationInfo ann)
         {
             var session = _activeLiveSession;
@@ -157,14 +182,17 @@ namespace TraceViewer
                     _liveUiTimer?.Stop();
                     _liveBatchDirty = false;
 
-                    session.Document.DisplayName = $"{session.BaseTargetName} ({end.TotalRows:N0})";
+                    long displayRows = Math.Max((long)end.TotalRows, session.RowCount);
+                    session.Document.DisplayName = $"{session.BaseTargetName} ({displayRows:N0})";
                     if (ActiveTrace == session.Document)
                     {
                         GraphHandler.ActiveState = graph;
                         MemoryHandler.ActiveState = session.Document.MemoryState;
                         SyncLiveTraceView(forceScrollTail: true);
-                        double rateK = end.ElapsedMs > 0 ? (double)end.TotalRows / end.ElapsedMs : 0.0;
-                        Stats.Content = $"IDs: {end.TotalRows:N0}  -  Unique Addresses: {graph.UniqueIPAccesses?.Count ?? 0}  (Live: {end.ElapsedMs} ms, {rateK:0.0}k steps/s, Skipped APIs: {end.SkippedApiCalls}, {end.Reason})";
+                        double rateK = end.ElapsedMs > 0 ? (double)displayRows / end.ElapsedMs : 0.0;
+                        Stats.Content = session.IsIntelPt
+                            ? $"IDs: {displayRows:N0}  -  Unique Addresses: {graph.UniqueIPAccesses?.Count ?? 0}  (Intel PT: {end.ElapsedMs} ms, {end.TotalRows:N0} edges, Sync errors: {end.SkippedApiCalls}, {end.Reason})"
+                            : $"IDs: {displayRows:N0}  -  Unique Addresses: {graph.UniqueIPAccesses?.Count ?? 0}  (Live: {end.ElapsedMs} ms, {rateK:0.0}k steps/s, Skipped APIs: {end.SkippedApiCalls}, {end.Reason})";
                         if (BlocksView.Visibility == Visibility.Visible)
                             BlocksHandler.FillBlocks();
                     }
@@ -181,6 +209,23 @@ namespace TraceViewer
             Dispatcher.BeginInvoke(() =>
             {
                 Stats.Content = $"x64dbg: {message}";
+            });
+        }
+
+        private void Bridge_PtSetReadyReceived(string filePath)
+        {
+            Dispatcher.BeginInvoke(() =>
+            {
+                try
+                {
+                    DiffViewControl?.LoadPtSetFile(filePath);
+                    DiffViewButton_MouseDown(null, null);
+                    Stats.Content = $"PT SET LOADED: {Path.GetFileName(filePath)}";
+                }
+                catch (Exception ex)
+                {
+                    Stats.Content = $"Failed to open PT Set: {ex.Message}";
+                }
             });
         }
 

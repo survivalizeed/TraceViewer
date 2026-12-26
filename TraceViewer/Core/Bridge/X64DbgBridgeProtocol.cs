@@ -15,6 +15,17 @@ namespace TraceViewer.Core.Bridge
         TraceAnnotation = 12,
         TraceEnd = 13,
         StatusLog = 14,
+        BranchBatch = 15,
+        ModuleSnapshot = 16,
+        PtSetReady = 17,
+    }
+
+    [Flags]
+    public enum TraceStartFlags : ushort
+    {
+        None = 0,
+        BranchOnly = 0x0001,
+        IntelPt = 0x0002,
     }
 
     public sealed record HelloInfo(
@@ -44,7 +55,21 @@ namespace TraceViewer.Core.Bridge
         ulong MainSize,
         bool SkipSystemDlls,
         bool SkipNonMainModule,
-        string TargetName);
+        string TargetName,
+        ushort Flags = 0)
+    {
+        public bool IsBranchOnly => (Flags & (ushort)TraceStartFlags.BranchOnly) != 0;
+        public bool IsIntelPt => (Flags & (ushort)TraceStartFlags.IntelPt) != 0;
+    }
+
+    public readonly record struct BranchEdge(ulong SrcRip, ulong DstRip);
+
+    public sealed record ModuleSnapshotChunk(
+        uint SessionId,
+        ulong BaseAddress,
+        ulong ModuleSize,
+        ulong ChunkOffset,
+        byte[] Data);
 
     public readonly record struct LiveRegChange(byte RegIdx, byte[] Value);
     public readonly record struct LiveMemAccess(bool IsWrite, byte Size, ulong Address, ulong Value);
@@ -125,9 +150,40 @@ namespace TraceViewer.Core.Bridge
             ulong mainSize = ReadU64(payload, ref off);
             bool skipSys = ReadU8(payload, ref off) != 0;
             bool skipNonMain = ReadU8(payload, ref off) != 0;
-            off += 2;
+            ushort flags = ReadU16(payload, ref off);
             string target = ReadStr16(payload, ref off);
-            return new TraceStartInfo(sessId, pid, tid, startRip, mainBase, mainSize, skipSys, skipNonMain, target);
+            return new TraceStartInfo(sessId, pid, tid, startRip, mainBase, mainSize, skipSys, skipNonMain, target, flags);
+        }
+
+        public static (uint SessionId, List<BranchEdge> Edges) ParseBranchBatch(ReadOnlySpan<byte> payload)
+        {
+            int off = 0;
+            uint sessionId = ReadU32(payload, ref off);
+            uint edgeCount = ReadU32(payload, ref off);
+            int maxEdges = Math.Max(0, (payload.Length - off) / 16);
+            int count = (int)Math.Min(edgeCount, (uint)maxEdges);
+            var edges = new List<BranchEdge>(count);
+            for (int i = 0; i < count; i++)
+            {
+                ulong srcRip = ReadU64(payload, ref off);
+                ulong dstRip = ReadU64(payload, ref off);
+                edges.Add(new BranchEdge(srcRip, dstRip));
+            }
+            return (sessionId, edges);
+        }
+
+        public static ModuleSnapshotChunk ParseModuleSnapshot(ReadOnlySpan<byte> payload)
+        {
+            int off = 0;
+            uint sessionId = ReadU32(payload, ref off);
+            ulong baseAddress = ReadU64(payload, ref off);
+            ulong moduleSize = ReadU64(payload, ref off);
+            ulong chunkOffset = ReadU64(payload, ref off);
+            uint rawLen = ReadU32(payload, ref off);
+            if (rawLen > (uint)Math.Max(0, payload.Length - off))
+                throw new ArgumentException($"ModuleSnapshot rawLen ({rawLen}) exceeds payload length.");
+            byte[] data = rawLen > 0 ? payload.Slice(off, (int)rawLen).ToArray() : [];
+            return new ModuleSnapshotChunk(sessionId, baseAddress, moduleSize, chunkOffset, data);
         }
 
         public static (uint SessionId, List<LiveTraceRowPacket> Rows) ParseTraceBatch(ReadOnlySpan<byte> payload)
@@ -204,6 +260,12 @@ namespace TraceViewer.Core.Bridge
         }
 
         public static string ParseStatusLog(ReadOnlySpan<byte> payload)
+        {
+            int off = 0;
+            return ReadStr16(payload, ref off);
+        }
+
+        public static string ParsePtSetReady(ReadOnlySpan<byte> payload)
         {
             int off = 0;
             return ReadStr16(payload, ref off);

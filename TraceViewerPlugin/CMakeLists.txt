@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(TraceViewerPlugin LANGUAGES CXX ASM_MASM)
+project(TraceViewerPlugin LANGUAGES C CXX ASM_MASM)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -10,8 +10,28 @@ if(MSVC)
     set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
 endif()
 
-set(X64DBG_SDK_DIR "F:/Tools/Reversing/x64dbg/pluginsdk" CACHE PATH "Path to x64dbg pluginsdk directory")
-set(X64DBG_PLUGIN_DEPLOY_DIR "F:/Tools/Reversing/x64dbg/release/x64/plugins" CACHE PATH "Target x64dbg plugins folder")
+# Intel libipt (static BSD-licensed PT decoder)
+include(FetchContent)
+set(CMAKE_POLICY_VERSION_MINIMUM 3.5)
+set(BUILD_SHARED_LIBS OFF CACHE BOOL "" FORCE)
+set(PTUNIT OFF CACHE BOOL "" FORCE)
+set(PTDUMP OFF CACHE BOOL "" FORCE)
+set(PTXED OFF CACHE BOOL "" FORCE)
+set(PTSEG OFF CACHE BOOL "" FORCE)
+set(PTTEST OFF CACHE BOOL "" FORCE)
+set(DEVBUILD OFF CACHE BOOL "" FORCE)
+set(MAN OFF CACHE BOOL "" FORCE)
+set(FEATURE_ELF OFF CACHE BOOL "" FORCE)
+FetchContent_Declare(
+    libipt
+    GIT_REPOSITORY https://github.com/intel/libipt.git
+    GIT_TAG v2.1.1
+    GIT_SHALLOW TRUE
+)
+FetchContent_MakeAvailable(libipt)
+
+set(X64DBG_SDK_DIR "" CACHE PATH "Path to x64dbg pluginsdk directory")
+set(X64DBG_PLUGIN_DEPLOY_DIR "" CACHE PATH "Optional target x64dbg plugins folder")
 
 # ---------------------------------------------------------------------------
 # 1. TraceViewerPlugin.dp64 (x64dbg host plugin)
@@ -27,6 +47,10 @@ add_library(TraceViewerPlugin SHARED
     src/PipeClient.cpp
     src/FastTracer.h
     src/FastTracer.cpp
+    src/IptTracer.h
+    src/IptTracer.cpp
+    src/PtSetRecorder.h
+    src/PtSetRecorder.cpp
     src/AgentHost.h
     src/AgentHost.cpp
     src/pluginmain.cpp
@@ -41,6 +65,7 @@ set_target_properties(TraceViewerPlugin PROPERTIES
 target_include_directories(TraceViewerPlugin PRIVATE
     "${X64DBG_SDK_DIR}"
     "${CMAKE_CURRENT_SOURCE_DIR}/src"
+    "${libipt_BINARY_DIR}/libipt/include"
 )
 
 target_link_directories(TraceViewerPlugin PRIVATE
@@ -48,16 +73,20 @@ target_link_directories(TraceViewerPlugin PRIVATE
 )
 
 target_link_libraries(TraceViewerPlugin PRIVATE
+    libipt
     x64dbg
     x64bridge
     kernel32
     user32
+    advapi32
+    comdlg32
 )
 
 target_compile_definitions(TraceViewerPlugin PRIVATE
     WIN32_LEAN_AND_MEAN
     NOMINMAX
     _CRT_SECURE_NO_WARNINGS
+    pt_export=
 )
 
 if(MSVC)
@@ -124,7 +153,7 @@ target_compile_definitions(AgentSelfTest PRIVATE
     _CRT_SECURE_NO_WARNINGS
 )
 
-if(EXISTS "${X64DBG_PLUGIN_DEPLOY_DIR}")
+if(NOT "${X64DBG_PLUGIN_DEPLOY_DIR}" STREQUAL "" AND EXISTS "${X64DBG_PLUGIN_DEPLOY_DIR}")
     add_custom_command(TARGET TraceViewerPlugin POST_BUILD
         COMMAND ${CMAKE_COMMAND} -E copy_if_different
             "$<TARGET_FILE:TraceViewerPlugin>"

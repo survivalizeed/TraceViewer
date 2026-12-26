@@ -57,6 +57,32 @@
                     <Border x:Name="Btn_ToggleValueDiff" Style="{StaticResource ToolbarButtonStyle}" MouseDown="Btn_ToggleValueDiff_MouseDown" ToolTip="Toggle concrete register &amp; memory value comparison (alongside branch divergences)">
                         <TextBlock x:Name="Txt_ValueDiffToggle" Text="VALUE DIFF: OFF" Foreground="#CCCCCC" FontFamily="Consolas" FontWeight="Bold" FontSize="11" Margin="8,4"/>
                     </Border>
+
+                    <Rectangle Width="1" Height="16" Fill="#333333" Margin="10,0" VerticalAlignment="Center"/>
+
+                    <Border x:Name="Btn_LoadPtSet" Style="{StaticResource ToolbarButtonStyle}" MouseDown="Btn_LoadPtSet_MouseDown" ToolTip="Open multi-sample Intel PT set (.ptset) for noise-filtered A vs B diffing">
+                        <TextBlock Text="PT SET..." Foreground="White" FontFamily="Consolas" FontWeight="Bold" FontSize="11" Margin="8,4"/>
+                    </Border>
+
+                    <StackPanel x:Name="Panel_PtSetControls" Orientation="Horizontal" VerticalAlignment="Center" Visibility="Collapsed">
+                        <Border x:Name="Btn_ExitPtSet" Style="{StaticResource ToolbarButtonStyle}" Margin="6,0,0,0" MouseDown="Btn_ExitPtSet_MouseDown" ToolTip="Return to 1:1 Trace Diff">
+                            <TextBlock Text="← 1:1" Foreground="#CCCCCC" FontFamily="Consolas" FontWeight="Bold" FontSize="11" Margin="8,4"/>
+                        </Border>
+                        <TextBlock Text="MIN:" Foreground="#888888" FontFamily="Consolas" FontWeight="Bold" FontSize="11" VerticalAlignment="Center" Margin="10,0,4,0"/>
+                        <ComboBox x:Name="Cmb_PtMinConsistency" Style="{StaticResource DarkComboBoxStyle}" Width="70" SelectedIndex="0" SelectionChanged="Cmb_PtFilter_SelectionChanged">
+                            <ComboBoxItem Content="100%"/>
+                            <ComboBoxItem Content="90%"/>
+                            <ComboBoxItem Content="80%"/>
+                            <ComboBoxItem Content="70%"/>
+                        </ComboBox>
+                        <TextBlock Text="SHOW:" Foreground="#888888" FontFamily="Consolas" FontWeight="Bold" FontSize="11" VerticalAlignment="Center" Margin="10,0,4,0"/>
+                        <ComboBox x:Name="Cmb_PtFilterMode" Style="{StaticResource DarkComboBoxStyle}" Width="86" SelectedIndex="1" SelectionChanged="Cmb_PtFilter_SelectionChanged">
+                            <ComboBoxItem Content="ALL"/>
+                            <ComboBoxItem Content="FLIPS"/>
+                            <ComboBoxItem Content="ONLY A"/>
+                            <ComboBoxItem Content="ONLY B"/>
+                        </ComboBox>
+                    </StackPanel>
                 </StackPanel>
             </DockPanel>
         </Border>
@@ -68,7 +94,7 @@
                 <RowDefinition Height="*"/>
             </Grid.RowDefinitions>
 
-            <Grid Grid.Row="0" Background="#151515" Height="26">
+            <Grid x:Name="Header_Branches" Grid.Row="0" Background="#151515" Height="26">
                 <Grid.ColumnDefinitions>
                     <ColumnDefinition Width="45"/>
                     <ColumnDefinition Width="115"/>
@@ -83,6 +109,23 @@
                 <Label Grid.Column="3" Style="{StaticResource InstructionsViewTitles}" Content="TRACE A" FontSize="12" Padding="4,2"/>
                 <Label Grid.Column="4" Style="{StaticResource InstructionsViewTitles}" Content="TRACE B" FontSize="12" Padding="4,2"/>
                 <Label Grid.Column="5" Style="{StaticResource InstructionsViewTitles}" Content="CAUSE" FontSize="12" Padding="4,2"/>
+            </Grid>
+
+            <Grid x:Name="Header_PtSet" Grid.Row="0" Background="#151515" Height="26" Visibility="Collapsed">
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="45"/>
+                    <ColumnDefinition Width="185"/>
+                    <ColumnDefinition Width="1.1*"/>
+                    <ColumnDefinition Width="1.0*"/>
+                    <ColumnDefinition Width="1.0*"/>
+                    <ColumnDefinition Width="115"/>
+                </Grid.ColumnDefinitions>
+                <Label Grid.Column="0" Style="{StaticResource InstructionsViewTitles}" Content="#" FontSize="12" Padding="4,2"/>
+                <Label Grid.Column="1" Style="{StaticResource InstructionsViewTitles}" Content="MODULE + RVA" FontSize="12" Padding="4,2"/>
+                <Label Grid.Column="2" Style="{StaticResource InstructionsViewTitles}" Content="DISASM" FontSize="12" Padding="4,2"/>
+                <Label Grid.Column="3" Style="{StaticResource InstructionsViewTitles}" Content="GROUP A" FontSize="12" Padding="4,2"/>
+                <Label Grid.Column="4" Style="{StaticResource InstructionsViewTitles}" Content="GROUP B" FontSize="12" Padding="4,2"/>
+                <Label Grid.Column="5" Style="{StaticResource InstructionsViewTitles}" Content="SIGNAL" FontSize="12" Padding="4,2"/>
             </Grid>
 
             <ListBox x:Name="List_Branches" Grid.Row="1"
@@ -157,6 +200,78 @@
                 </ListBox.ItemTemplate>
             </ListBox>
 
+            <!-- PT Set Noise-Filtered Diff List -->
+            <ListBox x:Name="List_PtSet" Grid.Row="1"
+                     Visibility="Collapsed"
+                     Background="Transparent"
+                     BorderThickness="0"
+                     ScrollViewer.HorizontalScrollBarVisibility="Disabled"
+                     ScrollViewer.VerticalScrollBarVisibility="Auto"
+                     VirtualizingStackPanel.IsVirtualizing="True"
+                     VirtualizingStackPanel.VirtualizationMode="Recycling"
+                     SelectionChanged="List_PtSet_SelectionChanged">
+                <ListBox.ItemContainerStyle>
+                    <Style TargetType="ListBoxItem">
+                        <Setter Property="HorizontalContentAlignment" Value="Stretch"/>
+                        <Setter Property="Padding" Value="0"/>
+                        <Setter Property="Margin" Value="0"/>
+                        <Setter Property="Background" Value="Transparent"/>
+                        <Setter Property="BorderThickness" Value="0,0,0,0.5"/>
+                        <Setter Property="BorderBrush" Value="{StaticResource ViewBorderBrush}"/>
+                        <Setter Property="Template">
+                            <Setter.Value>
+                                <ControlTemplate TargetType="ListBoxItem">
+                                    <Border x:Name="ItemBorder" Background="{TemplateBinding Background}" BorderBrush="{TemplateBinding BorderBrush}" BorderThickness="{TemplateBinding BorderThickness}">
+                                        <ContentPresenter/>
+                                    </Border>
+                                    <ControlTemplate.Triggers>
+                                        <Trigger Property="IsMouseOver" Value="True">
+                                            <Setter TargetName="ItemBorder" Property="Background" Value="{StaticResource ViewBackgroundHoverBrush}"/>
+                                        </Trigger>
+                                        <Trigger Property="IsSelected" Value="True">
+                                            <Setter TargetName="ItemBorder" Property="Background" Value="#303030"/>
+                                            <Setter TargetName="ItemBorder" Property="BorderBrush" Value="White"/>
+                                        </Trigger>
+                                    </ControlTemplate.Triggers>
+                                </ControlTemplate>
+                            </Setter.Value>
+                        </Setter>
+                    </Style>
+                </ListBox.ItemContainerStyle>
+                <ListBox.ItemTemplate>
+                    <DataTemplate>
+                        <Grid Height="22">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="45"/>
+                                <ColumnDefinition Width="185"/>
+                                <ColumnDefinition Width="1.1*"/>
+                                <ColumnDefinition Width="1.0*"/>
+                                <ColumnDefinition Width="1.0*"/>
+                                <ColumnDefinition Width="115"/>
+                            </Grid.ColumnDefinitions>
+                            <Border Grid.Column="0" Style="{StaticResource DisasmTextBlockBorder}">
+                                <TextBlock Style="{StaticResource DisasmTextBlock}" Text="{Binding Index}" Foreground="White" FontSize="11"/>
+                            </Border>
+                            <Border Grid.Column="1" Style="{StaticResource DisasmTextBlockBorder}">
+                                <TextBlock Style="{StaticResource DisasmTextBlock}" Text="{Binding Location}" Foreground="DarkGoldenrod" FontSize="11" TextTrimming="CharacterEllipsis"/>
+                            </Border>
+                            <Border Grid.Column="2" Style="{StaticResource DisasmTextBlockBorder}">
+                                <TextBlock Style="{StaticResource DisasmTextBlock}" userWindows:DisasmHighlighter.DisasmText="{Binding Disasm}" FontSize="11" TextTrimming="CharacterEllipsis"/>
+                            </Border>
+                            <Border Grid.Column="3" Style="{StaticResource DisasmTextBlockBorder}">
+                                <TextBlock Style="{StaticResource DisasmTextBlock}" Text="{Binding SummaryA}" Foreground="#DCDCDC" FontSize="11" TextTrimming="CharacterEllipsis"/>
+                            </Border>
+                            <Border Grid.Column="4" Style="{StaticResource DisasmTextBlockBorder}">
+                                <TextBlock Style="{StaticResource DisasmTextBlock}" Text="{Binding SummaryB}" Foreground="#AAAAAA" FontSize="11" TextTrimming="CharacterEllipsis"/>
+                            </Border>
+                            <Border Grid.Column="5" Style="{StaticResource DisasmTextBlockBorder}">
+                                <TextBlock Style="{StaticResource DisasmTextBlock}" Text="{Binding KindLabel}" Foreground="#CCCCCC" FontSize="11" TextTrimming="CharacterEllipsis"/>
+                            </Border>
+                        </Grid>
+                    </DataTemplate>
+                </ListBox.ItemTemplate>
+            </ListBox>
+
             <!-- Empty State -->
             <StackPanel x:Name="Placeholder_Empty" Grid.Row="1" HorizontalAlignment="Center" VerticalAlignment="Center">
                 <TextBlock Text="Select a loaded trace in TRACE B above, or load from file." Foreground="#888888" FontFamily="Consolas" FontSize="12" HorizontalAlignment="Center" Margin="0,0,0,10"/>
@@ -186,6 +301,9 @@
                 <Border Grid.Row="0" Background="#141414" BorderBrush="{StaticResource ViewBorderBrighterBrush}" BorderThickness="0,1,0,1" Padding="8,4">
                     <DockPanel LastChildFill="True">
                         <StackPanel DockPanel.Dock="Right" Orientation="Horizontal">
+                            <Border x:Name="Btn_GotoX64Dbg" Style="{StaticResource ToolbarButtonStyle}" Margin="0,0,6,0" MouseDown="Btn_GotoX64Dbg_MouseDown" ToolTip="Navigate to this address in x64dbg (if connected and module is loaded)">
+                                <TextBlock Text="GO TO IN X64DBG" Foreground="#CCCCCC" FontFamily="Consolas" FontWeight="Bold" FontSize="11" Margin="8,3"/>
+                            </Border>
                             <Border x:Name="Btn_JumpDisasm" Style="{StaticResource ToolbarButtonStyle}" Margin="0,0,6,0" MouseDown="Btn_JumpDisasm_MouseDown" ToolTip="Jump to this instruction in DISASM">
                                 <TextBlock Text="GO TO DISASM" Foreground="#CCCCCC" FontFamily="Consolas" FontWeight="Bold" FontSize="11" Margin="8,3"/>
                             </Border>

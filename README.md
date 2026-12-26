@@ -13,15 +13,18 @@ Trace Viewer is a modern C# WPF reverse-engineering environment paired with a na
 
 ## Highlights & Features
 
-### 1. Ultra-Fast Live Tracing from x64dbg (In-Process JIT)
-- **Native In-Process JIT Agent (`TraceAgent64.dll`):** Relocates and executes x64 instructions natively inside the debuggee via a 32 MB lock-free shared-memory ring buffer — achieving **multi-million steps/sec** without debugger single-step overhead.
-- **Engine-Agnostic Support:** Works seamlessly with both **GleeBug** and **TitanEngine** in x64dbg (plus a Safe Debugger fallback mode).
-- **Smart System-DLL Skipping:** Skips system DLL internals natively while logging API calls, arguments (including ASCII/UTF-16 string previews), and `RAX` return values directly onto the calling instruction.
-- **No 100k Step Limit:** Stream unlimited trace lengths directly over a one-way Named Pipe (`\\.\pipe\TraceViewerBridge`) into Trace Viewer with **~1M+ rows/sec** lock-free lazy-disassembly ingestion and parallel Capstone finalization.
+### 1. Live Tracing from x64dbg (Fast Debugger, Intel PT & Legacy JIT)
+- **Fast Debugger Trace (`tvtrace`, Default):** Safe TitanEngine/GleeBug callback stepping with full register & memory deltas, smart system-DLL skipping (logs API calls, string previews, and `RAX` return values), and unlimited streaming over `\\.\pipe\TraceViewerBridge`.
+- **Intel PT Branch-Only Realtime Trace (`tvipt`, Admin):** Hardware-assisted control-flow tracing via Windows `ipt.sys` + statically linked `libipt` across all user modules. Streams compact `(srcRip, dstRip)` edges and executable code snapshots (`BranchBatch` / `ModuleSnapshot`), reconstructing basic blocks lazily in Trace Viewer without fabricating register/memory values.
+  - Per-thread ToPA buffer sizing is configurable (`0` = Auto, `1..16` MB) with safety caps against kernel-pool exhaustion and explicit ring-buffer wrap warnings.
+- **Multi-Sample Intel PT Set Diff (`tviptset`, `.ptset`):** Records two groups of ASLR-normalized samples (`A` vs `B`) with automatic process restarts between `<<PTSTART>>` and `<<PTEND>>` x64dbg comments. Temporarily disables existing breakpoints during capture and restores them afterward. Saves a compact `.ptset` file (auto-opened in Trace Viewer's `DIFF` tab via `PtSetReady`).
+- **Legacy In-Process JIT Agent (`tvjit`, Experimental):** Retained in the build via `TraceAgent64.dll` for opt-in experimental use.
 - **Standalone Export:** Export any live-streamed trace directly to standard `.trace64` via `FILE → Export Trace (.trace64)...` or save it inside a `.tvproj` archive.
 
-### 2. Trace Diff & Concrete Value Diffing
+### 2. Trace Diff, PT-Set Noise Filtering & Duo Navigation
 - **Branch Divergence Analysis:** Automatically aligns two traces (with ASLR & stack normalization), highlights every conditional branch divergence, identifies flag/register causes, and tracks reconvergence points.
+- **PT-Set Noise-Filtered Diff (`PT SET...`):** Load any `.ptset` archive (or auto-open after `tviptset`) to filter out run-to-run noise across samples and isolate reproducible `FLIPS` (default), `ONLY A`, and `ONLY B` edges with a `MIN:` consistency threshold (`100%`–`70%`).
+- **Go to in x64dbg:** Jump directly from any row in the `DIFF` view (ASLR-safe `module + RVA` in PT-Set mode, address in 1:1 mode) or `DISASM` context menu into x64dbg over the `\\.\pipe\TraceViewerCmd` command pipe (accessible from non-elevated Trace Viewer to elevated x64dbg).
 - **Concrete Value Diff Toggle (`VALUE DIFF: OFF/ON`):** Switch on concrete register & memory value diffing to catch exact value differences even when both traces follow the exact same control-flow path — with automatic filtering of pure ASLR/stack-pointer shifts.
 - **Differential Backward Slicing (`F9`):** Isolate the causal instruction chains that produced a differing branch or register value between Trace A and Trace B.
 
@@ -89,8 +92,9 @@ Trace Viewer is a modern C# WPF reverse-engineering environment paired with a na
    ```
 3. Launch **TraceViewer.exe** and **x64dbg** (the status badge in TraceViewer will switch to `x64dbg: connected`).
 4. Pause your target in x64dbg and start tracing via:
-   - Menu: `Plugins → TraceViewer Bridge → Start Ultra-Fast Trace (In-Process JIT)`
-   - Command bar: `tvtrace [maxSteps] [skipSystemDlls] [stopAddress]` (or `tvto <addr>`, `tvstop`, `tvstatus`).
+   - Menu: `Plugins → TraceViewer Bridge → Start Fast Trace (Safe Debugger)` (default) or `Start Intel PT Trace (Branch-Only, Realtime)` (requires Admin)
+   - Multi-sample PT diff: place `<<PTSTART>>` and `<<PTEND>>` comments in disassembly, then run `Start Intel PT Set Diff (A/B Auto-Restart)...` or `tviptset [count]`
+   - Command bar: `tvtrace [maxSteps] [skipSystemDlls] [stopAddress]`, `tvipt [stopAddr] [bufferMb]`, `tviptset [count]`, `tvto <addr>`, `tvsafe`, `tvjit` (legacy), `tvstop`, `tvstatus`.
 
 ---
 
@@ -107,7 +111,7 @@ Trace Viewer is a modern C# WPF reverse-engineering environment paired with a na
 dotnet build TraceViewer.sln -c Release
 ```
 
-### Build x64dbg Plugin (C++ / MASM)
+### Build x64dbg Plugin (C++ / MASM, static `libipt`)
 ```powershell
 cmake -S TraceViewerPlugin -B TraceViewerPlugin/build -A x64 `
   -DX64DBG_SDK_DIR="C:/path/to/x64dbg/pluginsdk" `
@@ -115,6 +119,7 @@ cmake -S TraceViewerPlugin -B TraceViewerPlugin/build -A x64 `
 
 cmake --build TraceViewerPlugin/build --config Release
 ```
+Note: `libipt` is fetched and linked statically via CMake `FetchContent` (`/MT`).
 ---
 
 ## Contributing

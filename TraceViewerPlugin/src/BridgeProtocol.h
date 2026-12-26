@@ -11,6 +11,10 @@ namespace tvbridge
     constexpr uint32_t kBridgeMagic = 0x54564231u; // 'TVB1'
     constexpr uint32_t kProtocolVersion = 1;
     constexpr wchar_t kPipeName[] = L"\\\\.\\pipe\\TraceViewerBridge";
+    constexpr wchar_t kCmdPipeName[] = L"\\\\.\\pipe\\TraceViewerCmd";
+
+    constexpr uint16_t kTraceStartFlagBranchOnly = 0x0001u;
+    constexpr uint16_t kTraceStartFlagIntelPt    = 0x0002u;
 
     enum class MsgType : uint16_t
     {
@@ -22,6 +26,12 @@ namespace tvbridge
         TraceAnnotation = 12,
         TraceEnd = 13,
         StatusLog = 14,
+        BranchBatch = 15,
+        ModuleSnapshot = 16,
+        PtSetReady = 17,
+
+        // One-way: TraceViewer -> x64dbg Plugin (on kCmdPipeName)
+        GotoAddress = 100,
     };
 
 #pragma pack(push, 1)

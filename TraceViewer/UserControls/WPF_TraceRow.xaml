@@ -20,6 +20,7 @@
             <MenuItem Name="BackwardSlice" Header="Backward Slice (Isolate Dependencies)" Click="BackwardSlice_Click"/>
             <MenuItem Name="ForwardTaint" Header="Forward Taint (Track Data Flow)" Click="ForwardTaint_Click"/>
             <MenuItem Name="ClearSliceFilter" Header="Clear Slice / Taint Filter" Click="ClearSliceFilter_Click" Visibility="Collapsed"/>
+            <MenuItem Name="GotoInX64Dbg" Header="Go to in x64dbg" Click="GotoInX64Dbg_Click"/>
             <MenuItem Name="DevirtualizeFunction" Header="Devirtualize Function..." Click="DevirtualizeFunction_Click"/>
         </ContextMenu>
     </UserControl.Resources>

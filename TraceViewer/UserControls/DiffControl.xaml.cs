@@ -8,6 +8,7 @@ using System.Windows.Input;
 using System.Windows.Media;
 using Microsoft.Win32;
 using TraceViewer.Core;
+using TraceViewer.Core.Bridge;
 using TraceViewer.Core.Diff;
 
 namespace TraceViewer.UserControls
@@ -38,6 +39,9 @@ namespace TraceViewer.UserControls
         private DiffTraceChoice? _externalTraceB;
         private BranchDiffReport? _report;
         private BranchDivergence? _selectedBranch;
+        private PtSetDocument? _ptSetDoc;
+        private PtSetDiffReport? _ptSetReport;
+        private bool _isPtSetMode;
         private bool _isUpdatingCombos;
         private bool _includeValueDiffs;
 
@@ -478,6 +482,148 @@ namespace TraceViewer.UserControls
             else
             {
                 Txt_DifferingRegsDetail.Text = "No direct dependencies could be isolated.";
+            }
+        }
+
+        public void LoadPtSetFile(string filePath)
+        {
+            var doc = PtSetDocument.Load(filePath);
+            _ptSetDoc = doc;
+            _isPtSetMode = true;
+            Panel_PtSetControls.Visibility = Visibility.Visible;
+            Header_Branches.Visibility = Visibility.Collapsed;
+            List_Branches.Visibility = Visibility.Collapsed;
+            Placeholder_Empty.Visibility = Visibility.Collapsed;
+            Header_PtSet.Visibility = Visibility.Visible;
+            List_PtSet.Visibility = Visibility.Visible;
+            Btn_JumpDisasm.Visibility = Visibility.Collapsed;
+            Btn_DiffSlice.Visibility = Visibility.Collapsed;
+            RunPtSetDiff();
+        }
+
+        private void ExitPtSetMode()
+        {
+            _isPtSetMode = false;
+            Panel_PtSetControls.Visibility = Visibility.Collapsed;
+            Header_PtSet.Visibility = Visibility.Collapsed;
+            List_PtSet.Visibility = Visibility.Collapsed;
+            Header_Branches.Visibility = Visibility.Visible;
+            List_Branches.Visibility = Visibility.Visible;
+            Btn_JumpDisasm.Visibility = Visibility.Visible;
+            Btn_DiffSlice.Visibility = Visibility.Visible;
+            Placeholder_Identical.Visibility = Visibility.Collapsed;
+            if (_report == null)
+                Placeholder_Empty.Visibility = Visibility.Visible;
+            else
+                Placeholder_Identical.Visibility = _report.DivergentBranches.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
+        }
+
+        private void RunPtSetDiff()
+        {
+            if (!_isPtSetMode || _ptSetDoc == null)
+                return;
+
+            double minC = Cmb_PtMinConsistency.SelectedIndex switch
+            {
+                1 => 0.90,
+                2 => 0.80,
+                3 => 0.70,
+                _ => 1.00
+            };
+
+            _ptSetReport = PtSetDiffAnalyzer.Analyze(_ptSetDoc, minC);
+            var filtered = Cmb_PtFilterMode.SelectedIndex switch
+            {
+                1 => _ptSetReport.Items.Where(i => i.Kind == PtSetDiffKind.Flip).ToList(),
+                2 => _ptSetReport.Items.Where(i => i.Kind == PtSetDiffKind.OnlyA).ToList(),
+                3 => _ptSetReport.Items.Where(i => i.Kind == PtSetDiffKind.OnlyB).ToList(),
+                _ => _ptSetReport.Items
+            };
+
+            List_PtSet.ItemsSource = filtered;
+            Placeholder_Identical.Visibility = filtered.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
+            if (filtered.Count == 0)
+            {
+                Txt_IdenticalTitle.Text = "No reproducible differences found.";
+                Txt_IdenticalSub.Text = "Try lowering MIN consistency (e.g. 90% or 80%) or changing SHOW filter.";
+            }
+
+            Txt_Summary.Text = $"A:{_ptSetReport.TotalSamplesA}  B:{_ptSetReport.TotalSamplesB}  |  " +
+                               $"{_ptSetReport.FlipCount} flips  {_ptSetReport.OnlyACount} onlyA  {_ptSetReport.OnlyBCount} onlyB  |  " +
+                               $"{_ptSetReport.NoiseFilteredCount:N0} noise filtered";
+            Txt_DetailBranchTitle.Text = System.IO.Path.GetFileName(_ptSetDoc.FilePath);
+            Items_ContextA.ItemsSource = null;
+            Items_ContextB.ItemsSource = null;
+            Txt_DifferingRegsDetail.Text = filtered.Count > 0
+                ? "Select a row to inspect sample consistency."
+                : "No rows matched the current filter.";
+        }
+
+        private void Btn_LoadPtSet_MouseDown(object sender, MouseButtonEventArgs e)
+        {
+            var ofd = new OpenFileDialog
+            {
+                Filter = "Intel PT Set Files (*.ptset)|*.ptset|All files (*.*)|*.*",
+                Title = "Open Multi-Sample Intel PT Set (.ptset)"
+            };
+            if (ofd.ShowDialog() == true)
+            {
+                try
+                {
+                    LoadPtSetFile(ofd.FileName);
+                }
+                catch (Exception ex)
+                {
+                    MessageBox.Show($"Failed to load .ptset: {ex.Message}", "PT Set Diff Error", MessageBoxButton.OK, MessageBoxImage.Error);
+                }
+            }
+        }
+
+        private void Btn_ExitPtSet_MouseDown(object sender, MouseButtonEventArgs e)
+        {
+            ExitPtSetMode();
+        }
+
+        private void Cmb_PtFilter_SelectionChanged(object sender, SelectionChangedEventArgs e)
+        {
+            if (IsLoaded && _isPtSetMode)
+                RunPtSetDiff();
+        }
+
+        private void List_PtSet_SelectionChanged(object sender, SelectionChangedEventArgs e)
+        {
+            if (List_PtSet.SelectedItem is PtSetDiffItem item)
+            {
+                Txt_DetailBranchTitle.Text = $"{item.KindLabel}  {item.Location}  {item.Disasm}";
+                Txt_DifferingRegsDetail.Text = item.Details;
+            }
+        }
+
+        private void Btn_GotoX64Dbg_MouseDown(object sender, MouseButtonEventArgs e)
+        {
+            if (_isPtSetMode)
+            {
+                if (List_PtSet.SelectedItem is PtSetDiffItem item && _ptSetDoc != null)
+                {
+                    string? modName = item.SrcModIdx < _ptSetDoc.Modules.Count
+                        ? _ptSetDoc.Modules[item.SrcModIdx]
+                        : null;
+                    bool ok = X64DbgCmdClient.TryGoto(0, modName, item.SrcRva);
+                    if (Application.Current?.MainWindow is MainWindow mw)
+                        mw.Stats.Content = ok
+                            ? $"Sent goto {item.Location} to x64dbg."
+                            : "x64dbg command pipe not connected.";
+                }
+                return;
+            }
+
+            if (_selectedBranch != null)
+            {
+                bool ok = X64DbgCmdClient.TryGoto(_selectedBranch.AddressA);
+                if (Application.Current?.MainWindow is MainWindow mw)
+                    mw.Stats.Content = ok
+                        ? $"Sent goto 0x{_selectedBranch.AddressA:X} to x64dbg."
+                        : "x64dbg command pipe not connected.";
             }
         }
 

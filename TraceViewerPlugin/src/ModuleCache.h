@@ -28,6 +28,7 @@ namespace tvbridge
         duint MainBase() const;
         duint MainSize() const;
         std::string MainName() const;
+        std::vector<CachedModule> GetAllModules() const;
 
     private:
         mutable std::shared_mutex m_mutex;

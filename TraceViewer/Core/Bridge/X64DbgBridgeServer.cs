@@ -32,9 +32,12 @@ namespace TraceViewer.Core.Bridge
         public event Action<TraceStartInfo>? TraceStarted;
         public event Action<uint, List<LiveTraceRowPacket>>? TraceBatchReceived;
         public event Action<uint, byte[]>? TraceRawBatchReceived;
+        public event Action<uint, byte[]>? BranchBatchReceived;
+        public event Action<ModuleSnapshotChunk>? ModuleSnapshotReceived;
         public event Action<TraceAnnotationInfo>? TraceAnnotationReceived;
         public event Action<TraceEndInfo>? TraceEnded;
         public event Action<string>? StatusMessageReceived;
+        public event Action<string>? PtSetReadyReceived;
 
         public X64DbgBridgeServer(string pipeName = X64DbgBridgeProtocol.PipeName)
         {
@@ -197,6 +200,21 @@ namespace TraceViewer.Core.Bridge
                         }
                         break;
                     }
+                    case BridgeMsgType.BranchBatch:
+                    {
+                        if (payload.Length >= 8)
+                        {
+                            uint sessId = BinaryPrimitives.ReadUInt32LittleEndian(payload.AsSpan(0, 4));
+                            _dispatchChannel.Writer.TryWrite(() => BranchBatchReceived?.Invoke(sessId, payload));
+                        }
+                        break;
+                    }
+                    case BridgeMsgType.ModuleSnapshot:
+                    {
+                        var chunk = X64DbgBridgeProtocol.ParseModuleSnapshot(payload);
+                        _dispatchChannel.Writer.TryWrite(() => ModuleSnapshotReceived?.Invoke(chunk));
+                        break;
+                    }
                     case BridgeMsgType.TraceAnnotation:
                     {
                         var ann = X64DbgBridgeProtocol.ParseTraceAnnotation(payload);
@@ -213,6 +231,13 @@ namespace TraceViewer.Core.Bridge
                     {
                         string msg = X64DbgBridgeProtocol.ParseStatusLog(payload);
                         StatusMessageReceived?.Invoke(msg);
+                        break;
+                    }
+                    case BridgeMsgType.PtSetReady:
+                    {
+                        string path = X64DbgBridgeProtocol.ParsePtSetReady(payload);
+                        if (!string.IsNullOrWhiteSpace(path))
+                            _dispatchChannel.Writer.TryWrite(() => PtSetReadyReceived?.Invoke(path));
                         break;
                     }
                 }

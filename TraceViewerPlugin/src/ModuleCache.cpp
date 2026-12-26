@@ -180,4 +180,10 @@ namespace tvbridge
         std::shared_lock lock(m_mutex);
         return m_mainName;
     }
+
+    std::vector<CachedModule> ModuleCache::GetAllModules() const
+    {
+        std::shared_lock lock(m_mutex);
+        return m_modules;
+    }
 }

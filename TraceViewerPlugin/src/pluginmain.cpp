@@ -3,14 +3,21 @@
 #include "AgentHost.h"
 #include "BridgeProtocol.h"
 #include "FastTracer.h"
+#include "IptTracer.h"
 #include "ModuleCache.h"
 #include "PipeClient.h"
+#include "PtSetRecorder.h"
 
+#include <Windows.h>
+#include <sddl.h>
+#include <atomic>
+#include <cctype>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <memory>
 #include <string>
+#include <thread>
 
 #define PLUGIN_NAME "TraceViewer Bridge"
 #define PLUGIN_VERSION 2
@@ -26,6 +33,7 @@ namespace
     {
         MENU_TRACE_START_JIT = 1,
         MENU_TRACE_START_SAFE = 2,
+        MENU_TRACE_START_IPT = 13,
         MENU_TRACE_STOP = 3,
         MENU_SET_MAX_STEPS = 4,
         MENU_SET_STOP_ADDR = 5,
@@ -36,10 +44,13 @@ namespace
         MENU_TRACE_TO_SELECTION = 10,
         MENU_SYNC_RIP = 11,
         MENU_RECONNECT = 12,
+        MENU_SET_IPT_BUF = 14,
+        MENU_TRACE_START_PTSET = 15,
     };
 
     uint32_t g_cfgMaxSteps = 0; // 0 = Unlimited
     uint64_t g_cfgStopAddr = 0;
+    uint32_t g_cfgIptBufMb = 0; // 0 = Auto (up to ~384 MB total across threads)
     bool g_cfgSkipSystemDlls = true;
     bool g_cfgSkipNonMain = false;
     bool g_cfgCaptureStrings = true;
@@ -48,7 +59,141 @@ namespace
     tvbridge::ModuleCache g_moduleCache;
     tvbridge::PipeClient g_pipeClient;
     std::unique_ptr<tvbridge::FastTracer> g_fastTracer;
+    std::unique_ptr<tvbridge::IptTracer> g_iptTracer;
+    std::unique_ptr<tvbridge::PtSetRecorder> g_ptSetRecorder;
     std::unique_ptr<tvbridge::AgentHost> g_agentHost;
+
+    std::atomic<bool> g_cmdStop{ false };
+    std::thread g_cmdThread;
+
+    void HandleGotoCommand(const uint8_t* payload, uint32_t payloadLen)
+    {
+        if (payloadLen < 14 || !DbgIsDebugging())
+            return;
+
+        uint64_t absAddr = 0;
+        std::memcpy(&absAddr, payload, 8);
+        uint16_t modLen = 0;
+        std::memcpy(&modLen, payload + 8, 2);
+        if (10u + modLen + 4u > payloadLen)
+            return;
+
+        std::string modName(reinterpret_cast<const char*>(payload + 10), modLen);
+        uint32_t rva = 0;
+        std::memcpy(&rva, payload + 10 + modLen, 4);
+
+        duint target = 0;
+        if (!modName.empty())
+        {
+            std::string want = modName;
+            for (char& c : want) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+            g_moduleCache.Refresh();
+            auto mods = g_moduleCache.GetAllModules();
+            for (const auto& m : mods)
+            {
+                std::string have = m.name;
+                for (char& c : have) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+                if (have == want)
+                {
+                    target = m.base + rva;
+                    break;
+                }
+            }
+        }
+
+        if (target == 0 && absAddr != 0)
+        {
+            if (DbgMemIsValidReadPtr(static_cast<duint>(absAddr)))
+                target = static_cast<duint>(absAddr);
+        }
+
+        if (target == 0)
+        {
+            _plugin_logprintf("[TraceViewerPlugin] Goto ignored: module '%s' not loaded or invalid address 0x%llX.\n",
+                modName.c_str(), static_cast<unsigned long long>(absAddr));
+            return;
+        }
+
+        char cmd[64]{};
+        std::snprintf(cmd, sizeof(cmd), "disasm 0x%llX", static_cast<unsigned long long>(target));
+        DbgCmdExec(cmd);
+    }
+
+    void CmdPipeThreadProc()
+    {
+        // Allow Medium-IL TraceViewer (non-admin) to connect to elevated (admin) x64dbg
+        PSECURITY_DESCRIPTOR pSD = nullptr;
+        SECURITY_ATTRIBUTES sa{};
+        sa.nLength = sizeof(sa);
+        sa.bInheritHandle = FALSE;
+        bool hasSa = ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            L"D:(A;;GRGW;;;AU)S:(ML;;NW;;;ME)",
+            SDDL_REVISION_1, &pSD, nullptr) != FALSE;
+        if (hasSa)
+            sa.lpSecurityDescriptor = pSD;
+
+        while (!g_cmdStop.load(std::memory_order_acquire))
+        {
+            HANDLE hPipe = CreateNamedPipeW(
+                tvbridge::kCmdPipeName,
+                PIPE_ACCESS_INBOUND,
+                PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT,
+                1,
+                0,
+                4096,
+                500,
+                hasSa ? &sa : nullptr);
+            if (hPipe == INVALID_HANDLE_VALUE)
+            {
+                Sleep(200);
+                continue;
+            }
+
+            BOOL connected = ConnectNamedPipe(hPipe, nullptr) || (GetLastError() == ERROR_PIPE_CONNECTED);
+            if (connected && !g_cmdStop.load(std::memory_order_acquire))
+            {
+                tvbridge::FrameHeader hdr{};
+                DWORD read = 0;
+                if (ReadFile(hPipe, &hdr, sizeof(hdr), &read, nullptr) &&
+                    read == sizeof(hdr) &&
+                    hdr.magic == tvbridge::kBridgeMagic &&
+                    hdr.payloadLen <= 65536)
+                {
+                    std::vector<uint8_t> payload(hdr.payloadLen);
+                    if (hdr.payloadLen == 0 ||
+                        (ReadFile(hPipe, payload.data(), hdr.payloadLen, &read, nullptr) && read == hdr.payloadLen))
+                    {
+                        if (hdr.type == static_cast<uint16_t>(tvbridge::MsgType::GotoAddress))
+                            HandleGotoCommand(payload.data(), hdr.payloadLen);
+                    }
+                }
+            }
+
+            DisconnectNamedPipe(hPipe);
+            CloseHandle(hPipe);
+        }
+
+        if (pSD)
+            LocalFree(pSD);
+    }
+
+    void StartCmdPipe()
+    {
+        g_cmdStop.store(false, std::memory_order_release);
+        if (!g_cmdThread.joinable())
+            g_cmdThread = std::thread(CmdPipeThreadProc);
+    }
+
+    void StopCmdPipe()
+    {
+        g_cmdStop.store(true, std::memory_order_release);
+        // Unblock ConnectNamedPipe cleanly by briefly connecting as client
+        HANDLE hWake = CreateFileW(tvbridge::kCmdPipeName, GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, 0, nullptr);
+        if (hWake != INVALID_HANDLE_VALUE)
+            CloseHandle(hWake);
+        if (g_cmdThread.joinable())
+            g_cmdThread.join();
+    }
 
     void LoadSettings()
     {
@@ -63,6 +208,8 @@ namespace
             g_cfgCaptureStrings = (val != 0);
         if (BridgeSettingGetUint(SETTING_SECTION, "CaptureXmm", &val))
             g_cfgCaptureXmm = (val != 0);
+        if (BridgeSettingGetUint(SETTING_SECTION, "IptBufferMb", &val))
+            g_cfgIptBufMb = static_cast<uint32_t>(val);
     }
 
     void SaveSettings()
@@ -72,6 +219,7 @@ namespace
         BridgeSettingSetUint(SETTING_SECTION, "SkipNonMain", g_cfgSkipNonMain ? 1 : 0);
         BridgeSettingSetUint(SETTING_SECTION, "CaptureStrings", g_cfgCaptureStrings ? 1 : 0);
         BridgeSettingSetUint(SETTING_SECTION, "CaptureXmm", g_cfgCaptureXmm ? 1 : 0);
+        BridgeSettingSetUint(SETTING_SECTION, "IptBufferMb", g_cfgIptBufMb);
     }
 
     void RefreshMenuLabels()
@@ -89,6 +237,12 @@ namespace
             std::snprintf(buf, sizeof(buf), "Set Stop Address (Current: 0x%llX)...", static_cast<unsigned long long>(g_cfgStopAddr));
         _plugin_menuentrysetname(g_pluginHandle, MENU_SET_STOP_ADDR, buf);
 
+        if (g_cfgIptBufMb == 0)
+            std::snprintf(buf, sizeof(buf), "Set Intel PT Buffer/Thread (Current: Auto)...");
+        else
+            std::snprintf(buf, sizeof(buf), "Set Intel PT Buffer/Thread (Current: %u MB)...", g_cfgIptBufMb);
+        _plugin_menuentrysetname(g_pluginHandle, MENU_SET_IPT_BUF, buf);
+
         _plugin_menuentrysetchecked(g_pluginHandle, MENU_TOGGLE_SKIP_SYS, g_cfgSkipSystemDlls);
         _plugin_menuentrysetchecked(g_pluginHandle, MENU_TOGGLE_MAIN_ONLY, g_cfgSkipNonMain);
         _plugin_menuentrysetchecked(g_pluginHandle, MENU_TOGGLE_STRINGS, g_cfgCaptureStrings);
@@ -98,7 +252,9 @@ namespace
     bool IsAnyTraceActive()
     {
         return (g_agentHost && g_agentHost->IsTracing()) ||
-               (g_fastTracer && g_fastTracer->IsTracing());
+               (g_fastTracer && g_fastTracer->IsTracing()) ||
+               (g_iptTracer && g_iptTracer->IsTracing()) ||
+               (g_ptSetRecorder && g_ptSetRecorder->IsActive());
     }
 
     void SendDebugStatePacket(tvbridge::MsgType msgType = tvbridge::MsgType::DebugState)
@@ -217,8 +373,23 @@ namespace
     void StartSafeDebuggerTrace(bool skipSystemDlls, uint32_t maxSteps, uint64_t stopAddr,
                                 bool skipNonMain, bool captureXmm, bool captureStrings)
     {
-        if (!DbgIsDebugging() || DbgIsRunning() || IsAnyTraceActive())
+        if (!DbgIsDebugging())
+        {
+            _plugin_logputs("[TraceViewerPlugin] Cannot start trace: no active debuggee.");
+            SendStatusLog("Cannot start trace: no active debuggee.");
             return;
+        }
+        if (DbgIsRunning())
+        {
+            _plugin_logputs("[TraceViewerPlugin] Cannot start trace while debuggee is running. Pause first.");
+            SendStatusLog("Cannot start trace while debuggee is running. Pause first.");
+            return;
+        }
+        if (IsAnyTraceActive())
+        {
+            _plugin_logputs("[TraceViewerPlugin] A trace is already running.");
+            return;
+        }
 
         tvbridge::TraceStartConfig fcfg{};
         fcfg.maxSteps = maxSteps;
@@ -238,8 +409,38 @@ namespace
         }
     }
 
+    uint8_t MbToTopaPow2(uint32_t mb)
+    {
+        if (mb >= 16) return 12; // max 16 MB/thread (further clamped to <=256 MB total)
+        if (mb >= 8)  return 11;
+        if (mb >= 4)  return 10;
+        if (mb >= 2)  return 9;
+        if (mb >= 1)  return 8;
+        return 10; // default 4 MB ceiling for Auto
+    }
+
+    void StartIntelPtTrace(uint64_t stopAddr, uint8_t topaPagesPow2 = 10, bool autoScaleBuffer = true)
+    {
+        if (IsAnyTraceActive())
+        {
+            _plugin_logputs("[TraceViewerPlugin] A trace is already running.");
+            return;
+        }
+
+        tvbridge::IptTraceConfig icfg{};
+        icfg.stopAddress = stopAddr;
+        icfg.skipSystemDlls = g_cfgSkipSystemDlls;
+        icfg.topaPagesPow2 = topaPagesPow2;
+        icfg.autoScaleBuffer = autoScaleBuffer;
+
+        if (g_iptTracer && g_iptTracer->StartTrace(icfg))
+            SendDebugStatePacket();
+    }
+
     void StopAllTraces()
     {
+        if (g_ptSetRecorder && g_ptSetRecorder->IsActive()) g_ptSetRecorder->Cancel("Stopped by user");
+        if (g_iptTracer) g_iptTracer->RequestStopFromUser();
         if (g_agentHost) g_agentHost->RequestStopFromUser();
         if (g_fastTracer) g_fastTracer->RequestStopFromUser();
     }
@@ -258,6 +459,8 @@ namespace
 
     void cbStopDebug(CBTYPE, void*)
     {
+        if (g_iptTracer && g_iptTracer->IsTracing())
+            g_iptTracer->OnExternalPauseOrStop("Debug stopped");
         if (g_agentHost && g_agentHost->IsTracing())
             g_agentHost->ForceStopOnDebugEnd("Debug stopped");
         if (g_fastTracer && g_fastTracer->IsTracing())
@@ -269,8 +472,17 @@ namespace
         SendDebugStatePacket();
     }
 
+    void cbSystemBreakpoint(CBTYPE, void*)
+    {
+        g_moduleCache.Refresh();
+        if (g_ptSetRecorder && g_ptSetRecorder->IsActive())
+            g_ptSetRecorder->OnSystemBreakpoint();
+    }
+
     void cbExitProcess(CBTYPE, void*)
     {
+        if (g_iptTracer && g_iptTracer->IsTracing())
+            g_iptTracer->OnExternalPauseOrStop("Process exited");
         if (g_agentHost && g_agentHost->IsTracing())
             g_agentHost->ForceStopOnDebugEnd("Process exited");
         if (g_fastTracer && g_fastTracer->IsTracing())
@@ -282,6 +494,8 @@ namespace
 
     void cbPauseDebug(CBTYPE, void*)
     {
+        if (g_iptTracer && g_iptTracer->IsTracing())
+            g_iptTracer->OnExternalPauseOrStop("Paused by debugger/exception");
         if (g_fastTracer && g_fastTracer->IsTitanActive())
         {
             g_fastTracer->RequestStop();
@@ -290,8 +504,16 @@ namespace
         SendDebugStatePacket();
     }
 
-    void cbBreakpoint(CBTYPE, void*)
+    void cbBreakpoint(CBTYPE, void* callbackInfo)
     {
+        auto* info = static_cast<PLUG_CB_BREAKPOINT*>(callbackInfo);
+        duint addr = (info && info->breakpoint) ? info->breakpoint->addr : 0;
+        if (g_ptSetRecorder && g_ptSetRecorder->IsActive() && g_ptSetRecorder->OnBreakpoint(addr))
+            return;
+        if (g_iptTracer && g_iptTracer->IsTracing())
+        {
+            g_iptTracer->OnBreakpoint(addr);
+        }
         if (g_fastTracer && g_fastTracer->IsTitanActive())
         {
             g_fastTracer->RequestStop();
@@ -314,6 +536,8 @@ namespace
     void cbLoadUnloadDll(CBTYPE, void*)
     {
         g_moduleCache.Refresh();
+        if (g_ptSetRecorder && g_ptSetRecorder->IsActive())
+            g_ptSetRecorder->OnLoadDll();
         if (g_fastTracer && g_fastTracer->IsTracing())
             g_fastTracer->OnModulesChanged();
     }
@@ -341,6 +565,31 @@ namespace
                     g_cfgSkipSystemDlls, g_cfgMaxSteps, g_cfgStopAddr,
                     g_cfgSkipNonMain, g_cfgCaptureXmm, g_cfgCaptureStrings);
                 break;
+            case MENU_TRACE_START_IPT:
+                StartIntelPtTrace(
+                    g_cfgStopAddr,
+                    g_cfgIptBufMb > 0 ? MbToTopaPow2(g_cfgIptBufMb) : 10,
+                    g_cfgIptBufMb == 0);
+                break;
+            case MENU_TRACE_START_PTSET:
+            {
+                char line[GUI_MAX_LINE_SIZE]{};
+                std::snprintf(line, sizeof(line), "10");
+                if (GuiGetLineWindow("PT-Set Samples per Group (uses <<PTSTART>> / <<PTEND>> comments)", line))
+                {
+                    uint32_t count = static_cast<uint32_t>(std::strtoul(line, nullptr, 0));
+                    if (count == 0) count = 10;
+                    if (g_ptSetRecorder)
+                    {
+                        g_ptSetRecorder->StartSession(
+                            count,
+                            g_cfgIptBufMb > 0 ? MbToTopaPow2(g_cfgIptBufMb) : 10,
+                            g_cfgIptBufMb == 0,
+                            g_cfgSkipSystemDlls);
+                    }
+                }
+                break;
+            }
             case MENU_TRACE_STOP:
                 StopAllTraces();
                 break;
@@ -375,6 +624,20 @@ namespace
                 }
                 break;
             }
+            case MENU_SET_IPT_BUF:
+            {
+                char line[GUI_MAX_LINE_SIZE]{};
+                std::snprintf(line, sizeof(line), "%u", g_cfgIptBufMb);
+                if (GuiGetLineWindow("Intel PT Buffer/Thread MB (0=Auto, 1..16; clamped <=768 MB total)", line))
+                {
+                    unsigned long mb = std::strtoul(line, nullptr, 0);
+                    if (mb > 16) mb = 16;
+                    g_cfgIptBufMb = static_cast<uint32_t>(mb);
+                    SaveSettings();
+                    RefreshMenuLabels();
+                }
+                break;
+            }
             case MENU_TOGGLE_SKIP_SYS:
                 g_cfgSkipSystemDlls = !g_cfgSkipSystemDlls;
                 SaveSettings();
@@ -400,7 +663,7 @@ namespace
                 SELECTIONDATA sel{};
                 if (GuiSelectionGet(GUI_DISASSEMBLY, &sel) && sel.start != 0)
                 {
-                    StartUltraFastJitTrace(
+                    StartSafeDebuggerTrace(
                         g_cfgSkipSystemDlls, g_cfgMaxSteps, sel.start,
                         g_cfgSkipNonMain, g_cfgCaptureXmm, g_cfgCaptureStrings);
                 }
@@ -433,8 +696,63 @@ namespace
             stopAddr = ok ? static_cast<uint64_t>(val) : std::strtoull(argv[3], nullptr, 16);
         }
 
+        StartSafeDebuggerTrace(skipSys, maxSteps, stopAddr, g_cfgSkipNonMain, g_cfgCaptureXmm, g_cfgCaptureStrings);
+        return true;
+    }
+
+    bool cmdTvJit(int argc, char** argv)
+    {
+        uint32_t maxSteps = g_cfgMaxSteps;
+        bool skipSys = g_cfgSkipSystemDlls;
+        uint64_t stopAddr = g_cfgStopAddr;
+
+        if (argc >= 2) maxSteps = static_cast<uint32_t>(std::strtoul(argv[1], nullptr, 0));
+        if (argc >= 3) skipSys = std::atoi(argv[2]) != 0;
+        if (argc >= 4)
+        {
+            bool ok = false;
+            duint val = DbgEval(argv[3], &ok);
+            stopAddr = ok ? static_cast<uint64_t>(val) : std::strtoull(argv[3], nullptr, 16);
+        }
+
         StartUltraFastJitTrace(skipSys, maxSteps, stopAddr, g_cfgSkipNonMain, g_cfgCaptureXmm, g_cfgCaptureStrings);
         return true;
+    }
+
+    bool cmdTvIpt(int argc, char** argv)
+    {
+        uint64_t stopAddr = g_cfgStopAddr;
+        uint8_t topaPow2 = g_cfgIptBufMb > 0 ? MbToTopaPow2(g_cfgIptBufMb) : 10;
+        bool autoScale = (g_cfgIptBufMb == 0);
+
+        if (argc >= 2 && argv[1][0] != '\0' && std::strcmp(argv[1], "0") != 0)
+        {
+            bool ok = false;
+            duint val = DbgEval(argv[1], &ok);
+            stopAddr = ok ? static_cast<uint64_t>(val) : std::strtoull(argv[1], nullptr, 16);
+        }
+        if (argc >= 3)
+        {
+            unsigned long mb = std::strtoul(argv[2], nullptr, 0);
+            topaPow2 = MbToTopaPow2(static_cast<uint32_t>(mb));
+            autoScale = (mb == 0);
+        }
+
+        StartIntelPtTrace(stopAddr, topaPow2, autoScale);
+        return true;
+    }
+
+    bool cmdTvIptSet(int argc, char** argv)
+    {
+        uint32_t count = 10;
+        if (argc >= 2)
+            count = static_cast<uint32_t>(std::strtoul(argv[1], nullptr, 0));
+        if (count == 0) count = 10;
+        return g_ptSetRecorder && g_ptSetRecorder->StartSession(
+            count,
+            g_cfgIptBufMb > 0 ? MbToTopaPow2(g_cfgIptBufMb) : 10,
+            g_cfgIptBufMb == 0,
+            g_cfgSkipSystemDlls);
     }
 
     bool cmdTvSafe(int argc, char** argv)
@@ -459,7 +777,7 @@ namespace
         duint target = DbgEval(argv[1], &ok);
         uint64_t stopAddr = ok ? static_cast<uint64_t>(target) : std::strtoull(argv[1], nullptr, 16);
         if (stopAddr == 0) return false;
-        StartUltraFastJitTrace(g_cfgSkipSystemDlls, g_cfgMaxSteps, stopAddr, g_cfgSkipNonMain, g_cfgCaptureXmm, g_cfgCaptureStrings);
+        StartSafeDebuggerTrace(g_cfgSkipSystemDlls, g_cfgMaxSteps, stopAddr, g_cfgSkipNonMain, g_cfgCaptureXmm, g_cfgCaptureStrings);
         return true;
     }
 
@@ -471,14 +789,33 @@ namespace
 
     bool cmdTvStatus(int, char**)
     {
-        uint32_t steps = (g_agentHost && g_agentHost->IsTracing())
-            ? g_agentHost->CurrentStepCount()
-            : (g_fastTracer ? g_fastTracer->CurrentStepCount() : 0u);
-        _plugin_logprintf("[TraceViewerPlugin] Connected=%s, Tracing=%s (%s), Steps=%u\n",
+        const char* mode = "Idle";
+        uint64_t count = 0;
+        if (g_iptTracer && g_iptTracer->IsTracing())
+        {
+            mode = "IntelPT";
+            count = g_iptTracer->CurrentEdgeCount();
+        }
+        else if (g_iptTracer && g_iptTracer->IsDecoding())
+        {
+            mode = "IntelPT-Decoding";
+            count = g_iptTracer->CurrentEdgeCount();
+        }
+        else if (g_agentHost && g_agentHost->IsTracing())
+        {
+            mode = "LegacyJIT";
+            count = g_agentHost->CurrentStepCount();
+        }
+        else if (g_fastTracer && g_fastTracer->IsTracing())
+        {
+            mode = "FastTracer";
+            count = g_fastTracer->CurrentStepCount();
+        }
+        _plugin_logprintf("[TraceViewerPlugin] Connected=%s, Tracing=%s (%s), Count=%llu\n",
             g_pipeClient.IsConnected() ? "yes" : "no",
             IsAnyTraceActive() ? "yes" : "no",
-            (g_agentHost && g_agentHost->IsTracing()) ? "JIT" : "TitanEngine",
-            steps);
+            mode,
+            static_cast<unsigned long long>(count));
         if (g_agentHost && g_agentHost->IsTracing())
             g_agentHost->LogDetailedStatus();
         return true;
@@ -512,6 +849,8 @@ extern "C" __declspec(dllexport) bool pluginit(PLUG_INITSTRUCT* initStruct)
 
     LoadSettings();
     g_fastTracer = std::make_unique<tvbridge::FastTracer>(g_moduleCache, g_pipeClient);
+    g_iptTracer = std::make_unique<tvbridge::IptTracer>(g_moduleCache, g_pipeClient);
+    g_ptSetRecorder = std::make_unique<tvbridge::PtSetRecorder>(*g_iptTracer, g_moduleCache, g_pipeClient);
     g_agentHost = std::make_unique<tvbridge::AgentHost>(g_moduleCache, g_pipeClient);
 
     _plugin_registercallback(g_pluginHandle, CB_TRACEEXECUTE, cbTraceExecute);
@@ -520,6 +859,7 @@ extern "C" __declspec(dllexport) bool pluginit(PLUG_INITSTRUCT* initStruct)
     _plugin_registercallback(g_pluginHandle, CB_EXITPROCESS, cbExitProcess);
     _plugin_registercallback(g_pluginHandle, CB_PAUSEDEBUG, cbPauseDebug);
     _plugin_registercallback(g_pluginHandle, CB_BREAKPOINT, cbBreakpoint);
+    _plugin_registercallback(g_pluginHandle, CB_SYSTEMBREAKPOINT, cbSystemBreakpoint);
     _plugin_registercallback(g_pluginHandle, CB_RESUMEDEBUG, cbResumeDebug);
     _plugin_registercallback(g_pluginHandle, CB_STEPPED, cbStepped);
     _plugin_registercallback(g_pluginHandle, CB_LOADDLL, cbLoadUnloadDll);
@@ -528,8 +868,11 @@ extern "C" __declspec(dllexport) bool pluginit(PLUG_INITSTRUCT* initStruct)
     _plugin_registercallback(g_pluginHandle, CB_MENUENTRY, cbMenuEntry);
 
     _plugin_registercommand(g_pluginHandle, "tvtrace", cmdTvTrace, true);
+    _plugin_registercommand(g_pluginHandle, "tvipt", cmdTvIpt, true);
+    _plugin_registercommand(g_pluginHandle, "tviptset", cmdTvIptSet, true);
     _plugin_registercommand(g_pluginHandle, "tvsafe", cmdTvSafe, true);
     _plugin_registercommand(g_pluginHandle, "tvto", cmdTvTo, true);
+    _plugin_registercommand(g_pluginHandle, "tvjit", cmdTvJit, true);
     _plugin_registercommand(g_pluginHandle, "tvstop", cmdTvStop, false);
     _plugin_registercommand(g_pluginHandle, "tvstatus", cmdTvStatus, false);
     _plugin_registercommand(g_pluginHandle, "tvthreads", cmdTvThreads, false);
@@ -538,21 +881,28 @@ extern "C" __declspec(dllexport) bool pluginit(PLUG_INITSTRUCT* initStruct)
         g_moduleCache.Refresh();
         SendDebugStatePacket(tvbridge::MsgType::Hello);
     });
+    StartCmdPipe();
 
-    _plugin_logputs("[TraceViewerPlugin] Initialized (In-Process JIT Agent + Safe TitanEngine Fallback).");
+    _plugin_logputs("[TraceViewerPlugin] Initialized (FastTracer Default + Intel PT Realtime + Legacy JIT via tvjit).");
     return true;
 }
 
 extern "C" __declspec(dllexport) bool plugstop()
 {
+    StopCmdPipe();
     _plugin_unregistercommand(g_pluginHandle, "tvtrace");
+    _plugin_unregistercommand(g_pluginHandle, "tvipt");
+    _plugin_unregistercommand(g_pluginHandle, "tviptset");
     _plugin_unregistercommand(g_pluginHandle, "tvsafe");
     _plugin_unregistercommand(g_pluginHandle, "tvto");
+    _plugin_unregistercommand(g_pluginHandle, "tvjit");
     _plugin_unregistercommand(g_pluginHandle, "tvstop");
     _plugin_unregistercommand(g_pluginHandle, "tvstatus");
     _plugin_unregistercommand(g_pluginHandle, "tvthreads");
 
     StopAllTraces();
+    g_ptSetRecorder.reset();
+    g_iptTracer.reset();
     g_agentHost.reset();
     g_fastTracer.reset();
     g_pipeClient.Stop();
@@ -565,23 +915,28 @@ extern "C" __declspec(dllexport) void plugsetup(PLUG_SETUPSTRUCT* setupStruct)
     g_hMenu = setupStruct->hMenu;
     g_hMenuDisasm = setupStruct->hMenuDisasm;
 
-    _plugin_menuaddentry(g_hMenu, MENU_TRACE_START_JIT, "Start Ultra-Fast Trace (In-Process JIT)");
-    _plugin_menuaddentry(g_hMenu, MENU_TRACE_START_SAFE, "Start Safe Debugger Trace (Fast Stepping)");
+    _plugin_menuaddentry(g_hMenu, MENU_TRACE_START_SAFE, "Start Fast Trace (Safe Debugger)");
+    _plugin_menuaddentry(g_hMenu, MENU_TRACE_START_IPT, "Start Intel PT Trace (Branch-Only, Realtime)");
+    _plugin_menuaddentry(g_hMenu, MENU_TRACE_START_PTSET, "Start Intel PT Set Diff (A/B Auto-Restart)...");
     _plugin_menuaddentry(g_hMenu, MENU_TRACE_STOP, "Stop Live Trace");
     _plugin_menuaddseparator(g_hMenu);
     _plugin_menuaddentry(g_hMenu, MENU_SET_MAX_STEPS, "Set Max Steps (Current: Unlimited)...");
     _plugin_menuaddentry(g_hMenu, MENU_SET_STOP_ADDR, "Set Stop Address (Current: None)...");
+    _plugin_menuaddentry(g_hMenu, MENU_SET_IPT_BUF, "Set Intel PT Buffer/Thread (Current: Auto)...");
+    _plugin_menuaddseparator(g_hMenu);
     _plugin_menuaddentry(g_hMenu, MENU_TOGGLE_SKIP_SYS, "Skip System DLLs (log API + args)");
     _plugin_menuaddentry(g_hMenu, MENU_TOGGLE_MAIN_ONLY, "Trace Main Module Only");
     _plugin_menuaddentry(g_hMenu, MENU_TOGGLE_STRINGS, "Preview API String Arguments");
     _plugin_menuaddentry(g_hMenu, MENU_TOGGLE_XMM, "Capture XMM Registers");
     _plugin_menuaddseparator(g_hMenu);
-    _plugin_menuaddentry(g_hMenu, MENU_SYNC_RIP, "Sync Current RIP to TraceViewer");
+    _plugin_menuaddentry(g_hMenu, MENU_TRACE_START_JIT, "Start Legacy In-Process JIT Trace (Experimental)");
+    _plugin_menuaddseparator(g_hMenu);
     _plugin_menuaddentry(g_hMenu, MENU_RECONNECT, "Reconnect to TraceViewer");
 
     if (g_hMenuDisasm >= 0)
     {
-        _plugin_menuaddentry(g_hMenuDisasm, MENU_TRACE_START_JIT, "TraceViewer: Ultra-Fast JIT Trace");
+        _plugin_menuaddentry(g_hMenuDisasm, MENU_TRACE_START_SAFE, "TraceViewer: Fast Trace (Safe Debugger)");
+        _plugin_menuaddentry(g_hMenuDisasm, MENU_TRACE_START_IPT, "TraceViewer: Intel PT Trace (Realtime)");
         _plugin_menuaddentry(g_hMenuDisasm, MENU_TRACE_TO_SELECTION, "TraceViewer: Trace Until Here");
         _plugin_menuaddentry(g_hMenuDisasm, MENU_TRACE_STOP, "TraceViewer: Stop Live Trace");
     }
