@@ -27,7 +27,8 @@ namespace tvbridge
         PtSetRecorder& operator=(const PtSetRecorder&) = delete;
 
         bool StartSession(uint32_t countPerGroup,
-            uint8_t topaPow2, bool autoScale, bool skipSystemDlls);
+            uint8_t topaPow2, bool autoScale, bool skipSystemDlls,
+            IptIpFilterMode ipFilterMode = IptIpFilterMode::AutoUserModules);
         void Cancel(const char* reason = "Cancelled by user");
 
         bool IsActive() const { return m_active.load(std::memory_order_acquire); }
@@ -120,9 +121,10 @@ namespace tvbridge
 
         uint32_t m_targetCount = 10;
         uint32_t m_groupCount = 0;
-        uint8_t m_topaPow2 = 10;
+        uint8_t m_topaPow2 = kIptDefaultAutoMaxPow2;
         bool m_autoScale = true;
         bool m_skipSystemDlls = true;
+        IptIpFilterMode m_ipFilterMode = IptIpFilterMode::AutoUserModules;
 
         std::string m_targetName;
         std::string m_targetPath;

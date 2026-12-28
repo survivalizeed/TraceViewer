@@ -388,7 +388,8 @@ namespace tvbridge
     }
 
     bool PtSetRecorder::StartSession(uint32_t countPerGroup,
-        uint8_t topaPow2, bool autoScale, bool skipSystemDlls)
+        uint8_t topaPow2, bool autoScale, bool skipSystemDlls,
+        IptIpFilterMode ipFilterMode)
     {
         if (m_active.load(std::memory_order_acquire))
         {
@@ -419,6 +420,7 @@ namespace tvbridge
             m_topaPow2 = topaPow2;
             m_autoScale = autoScale;
             m_skipSystemDlls = skipSystemDlls;
+            m_ipFilterMode = ipFilterMode;
             m_targetName = m_moduleCache.MainName();
             if (m_targetName.empty())
                 m_targetName = "target";
@@ -452,8 +454,9 @@ namespace tvbridge
             m_active.store(true, std::memory_order_release);
         }
 
-        _plugin_logprintf("[PTSET] Starting 2x%u session: <<PTSTART>>=%s+0x%X, <<PTEND>>=%s+0x%X\n",
-            countPerGroup, m_startMod.c_str(), m_startRva, m_stopMod.c_str(), m_stopRva);
+        _plugin_logprintf("[PTSET] Starting 2x%u session: <<PTSTART>>=%s+0x%X, <<PTEND>>=%s+0x%X, ipFilter=%s\n",
+            countPerGroup, m_startMod.c_str(), m_startRva, m_stopMod.c_str(), m_stopRva,
+            IptIpFilterModeName(m_ipFilterMode));
         SendPtSetProgress(true, 0, 0, m_targetCount);
 
         if (atStartNow)
@@ -488,6 +491,7 @@ namespace tvbridge
         cfg.skipSystemDlls = m_skipSystemDlls;
         cfg.topaPagesPow2 = m_topaPow2;
         cfg.autoScaleBuffer = m_autoScale;
+        cfg.ipFilterMode = m_ipFilterMode;
         cfg.sampleMode = true;
         cfg.onSampleDone = [this](IptSampleResult&& res) {
             WorkerEvent ev{};

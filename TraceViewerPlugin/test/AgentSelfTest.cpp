@@ -1,4 +1,5 @@
 #include "../src/AgentShared.h"
+#include "../src/IptHelpers.h"
 #include "../src/X64Decoder.h"
 #include <Windows.h>
 #include <algorithm>
@@ -1569,6 +1570,160 @@ namespace
         UnmapViewOfFile(hdr); CloseHandle(hShm);
         return ok;
     }
+
+    bool TestIptHelpers()
+    {
+        bool ok = true;
+        auto check = [&](bool cond, const char* label) {
+            if (!cond)
+            {
+                std::printf("  [FAIL] %s\n", label);
+                ok = false;
+            }
+        };
+
+        // 1. MbToTopaPow2 mapping
+        check(tvbridge::MbToTopaPow2(0) == 13, "MbToTopaPow2(0) == 13 (32 MB Auto ceiling)");
+        check(tvbridge::MbToTopaPow2(1) == 8, "MbToTopaPow2(1) == 8 (1 MB)");
+        check(tvbridge::MbToTopaPow2(2) == 9, "MbToTopaPow2(2) == 9 (2 MB)");
+        check(tvbridge::MbToTopaPow2(4) == 10, "MbToTopaPow2(4) == 10 (4 MB)");
+        check(tvbridge::MbToTopaPow2(8) == 11, "MbToTopaPow2(8) == 11 (8 MB)");
+        check(tvbridge::MbToTopaPow2(16) == 12, "MbToTopaPow2(16) == 12 (16 MB)");
+        check(tvbridge::MbToTopaPow2(32) == 13, "MbToTopaPow2(32) == 13 (32 MB)");
+        check(tvbridge::MbToTopaPow2(64) == 14, "MbToTopaPow2(64) == 14 (64 MB)");
+        check(tvbridge::MbToTopaPow2(128) == 14, "MbToTopaPow2(128) clamped to 14 (64 MB)");
+
+        // 2. ComputeIptBufferPlan (including 170-thread BSOD regression check)
+        {
+            auto p1 = tvbridge::ComputeIptBufferPlan(13, true, 1);
+            check(p1.effectivePow2 == 13 && p1.bytesPerThread == 32ull * 1024 * 1024 && !p1.scaledDown,
+                "Auto 1 thread -> 32 MB/thr");
+
+            auto p8 = tvbridge::ComputeIptBufferPlan(13, true, 8);
+            check(p8.effectivePow2 == 13 && p8.estimatedTotalBytes == 256ull * 1024 * 1024 && !p8.scaledDown,
+                "Auto 8 threads -> 32 MB/thr (256 MB total)");
+
+            auto p16 = tvbridge::ComputeIptBufferPlan(13, true, 16);
+            check(p16.effectivePow2 == 12 && p16.estimatedTotalBytes == 256ull * 1024 * 1024 && p16.scaledDown,
+                "Auto 16 threads -> 16 MB/thr (256 MB total)");
+
+            auto p170Auto = tvbridge::ComputeIptBufferPlan(13, true, 170);
+            check(p170Auto.effectivePow2 == 8 && p170Auto.estimatedTotalBytes == 170ull * 1024 * 1024 &&
+                  p170Auto.estimatedTotalBytes <= tvbridge::kIptAutoTotalBudgetBytes && p170Auto.scaledDown,
+                "Auto 170 threads -> 1 MB/thr (170 MB total, safe vs 680 MB BSOD)");
+
+            auto p170Manual = tvbridge::ComputeIptBufferPlan(14, false, 170);
+            check(p170Manual.effectivePow2 == 9 && p170Manual.estimatedTotalBytes == 340ull * 1024 * 1024 &&
+                  p170Manual.estimatedTotalBytes <= tvbridge::kIptHardMaxTotalBudgetBytes && p170Manual.clampedByHardCap,
+                "Manual 64 MB x 170 threads clamped to 2 MB/thr (340 MB <= 512 MB hard cap)");
+
+            auto p1Manual64 = tvbridge::ComputeIptBufferPlan(14, false, 4);
+            check(p1Manual64.effectivePow2 == 14 && p1Manual64.estimatedTotalBytes == 256ull * 1024 * 1024 &&
+                  !p1Manual64.clampedByHardCap,
+                "Manual 64 MB x 4 threads allowed (256 MB <= 512 MB hard cap)");
+        }
+
+        // 3. ParseIptIpFilterMode
+        {
+            tvbridge::IptIpFilterMode m{};
+            check(tvbridge::ParseIptIpFilterMode("auto", m) && m == tvbridge::IptIpFilterMode::AutoUserModules, "parse auto");
+            check(tvbridge::ParseIptIpFilterMode("target", m) && m == tvbridge::IptIpFilterMode::TargetModules, "parse target");
+            check(tvbridge::ParseIptIpFilterMode("MAIN", m) && m == tvbridge::IptIpFilterMode::TargetModules, "parse MAIN");
+            check(tvbridge::ParseIptIpFilterMode("off", m) && m == tvbridge::IptIpFilterMode::Off, "parse off");
+            check(tvbridge::ParseIptIpFilterMode("all", m) && m == tvbridge::IptIpFilterMode::Off, "parse all");
+            check(tvbridge::ParseIptIpFilterMode("0", m) && m == tvbridge::IptIpFilterMode::Off, "parse 0");
+            check(tvbridge::ParseIptIpFilterMode("1", m) && m == tvbridge::IptIpFilterMode::TargetModules, "parse 1");
+            check(tvbridge::ParseIptIpFilterMode("2", m) && m == tvbridge::IptIpFilterMode::AutoUserModules, "parse 2");
+            check(!tvbridge::ParseIptIpFilterMode("bogus", m), "reject invalid filter mode");
+        }
+
+        // 4. BuildIptFilterPlan - AutoUserModules gap-safe coalescing & fallback
+        {
+            std::vector<tvbridge::IptModuleSpan> mods = {
+                { 0x100000, 0x120000, false, "app.exe" },
+                { 0x130000, 0x150000, false, "plugin_a.dll" },
+                { 0x7FF80000, 0x7FF90000, true, "ntdll.dll" },
+                { 0x7FFA0000, 0x7FFB0000, false, "plugin_b.dll" },
+            };
+
+            // plugin_a and app can merge safely (no system DLL between 0x120000 and 0x130000);
+            // plugin_b cannot merge with plugin_a (ntdll is in between).
+            auto plan = tvbridge::BuildIptFilterPlan(mods, 0x105000, 0x100000,
+                tvbridge::IptIpFilterMode::AutoUserModules, 2);
+            check(plan.useHardwareFilter && !plan.fellBackUnfiltered && plan.ranges.size() == 2,
+                "AutoUserModules merges gap-free user modules into 2 HW ranges (excluding ntdll)");
+            check(plan.ranges.size() == 2 &&
+                  plan.ranges[0].start == 0x100000 && plan.ranges[0].end == 0x150000 &&
+                  plan.ranges[0].moduleNames.size() == 2 &&
+                  plan.ranges[1].start == 0x7FFA0000 && plan.ranges[1].end == 0x7FFB0000,
+                "AutoUserModules exact coalesced bounds");
+
+            // If only 1 HW range is available, AutoUserModules must NOT drop plugin_b -> fallback unfiltered.
+            auto fb = tvbridge::BuildIptFilterPlan(mods, 0x105000, 0x100000,
+                tvbridge::IptIpFilterMode::AutoUserModules, 1);
+            check(!fb.useHardwareFilter && fb.fellBackUnfiltered && fb.ranges.empty(),
+                "AutoUserModules falls back to unfiltered when ranges exceed HW limit");
+
+            // Zero HW ranges -> fallback unfiltered.
+            auto zero = tvbridge::BuildIptFilterPlan(mods, 0x105000, 0x100000,
+                tvbridge::IptIpFilterMode::AutoUserModules, 0);
+            check(!zero.useHardwareFilter && zero.fellBackUnfiltered,
+                "AutoUserModules falls back when CPU reports 0 HW ranges");
+        }
+
+        // 5. BuildIptFilterPlan - TargetModules priority ordering + ASLR shift
+        {
+            std::vector<tvbridge::IptModuleSpan> mods = {
+                { 0x20000000, 0x20050000, false, "app.exe" },
+                { 0x30000000, 0x30020000, false, "helper.dll" },
+                { 0x40000000, 0x40030000, false, "active.dll" },
+                { 0x7FF80000, 0x7FF90000, true, "kernel32.dll" },
+            };
+
+            auto plan = tvbridge::BuildIptFilterPlan(mods, 0x40001234, 0x20000000,
+                tvbridge::IptIpFilterMode::TargetModules, 2);
+            check(plan.useHardwareFilter && plan.ranges.size() == 2,
+                "TargetModules picks 2 priority ranges");
+            check(plan.ranges.size() == 2 &&
+                  plan.ranges[0].moduleNames[0] == "active.dll" &&
+                  plan.ranges[1].moduleNames[0] == "app.exe",
+                "TargetModules orders startRip module first, then main module");
+            check(plan.skippedUserModules.size() == 1 && plan.skippedUserModules[0] == "helper.dll",
+                "TargetModules reports skipped user module");
+
+            // ASLR re-base simulation (second run after process restart)
+            std::vector<tvbridge::IptModuleSpan> modsAslr = {
+                { 0x7FF6A0000000ull, 0x7FF6A0050000ull, false, "app.exe" },
+                { 0x7FF7B0000000ull, 0x7FF7B0030000ull, false, "active.dll" },
+                { 0x7FF9C0000000ull, 0x7FF9C0010000ull, true, "ntdll.dll" },
+            };
+            auto planAslr = tvbridge::BuildIptFilterPlan(modsAslr, 0x7FF7B0001234ull, 0x7FF6A0000000ull,
+                tvbridge::IptIpFilterMode::TargetModules, 2);
+            check(planAslr.useHardwareFilter && planAslr.ranges.size() == 2 &&
+                  planAslr.ranges[0].start == 0x7FF7B0000000ull && planAslr.ranges[1].start == 0x7FF6A0000000ull,
+                "TargetModules re-computes exact ASLR bases");
+        }
+
+        // 6. Off mode & wrap warning text
+        {
+            std::vector<tvbridge::IptModuleSpan> mods = {
+                { 0x100000, 0x120000, false, "app.exe" },
+            };
+            auto off = tvbridge::BuildIptFilterPlan(mods, 0x101000, 0x100000, tvbridge::IptIpFilterMode::Off, 4);
+            check(!off.useHardwareFilter && !off.fellBackUnfiltered, "Off mode disables HW filter cleanly");
+
+            auto wOff = tvbridge::FormatIptWrapWarning(false, tvbridge::IptIpFilterMode::Off, 4096, 128);
+            check(wOff.find("IP filter") != std::string::npos && wOff.find("tvipt 0 <MB>") != std::string::npos,
+                "Wrap warning hints IP filter and buffer when filter is off");
+            auto wAuto = tvbridge::FormatIptWrapWarning(true, tvbridge::IptIpFilterMode::AutoUserModules, 4096, 128);
+            check(wAuto.find("Target Module(s)") != std::string::npos && wAuto.find("tvipt 0 <MB>") != std::string::npos,
+                "Wrap warning hints Target Module(s) and buffer when in AutoUserModules");
+        }
+
+        std::printf("  [%s] IptHelpers (ToPA budgets, 170-thread BSOD cap, HW IP filter planning, ASLR rebase, wrap hints).\n",
+            ok ? "PASS" : "FAIL");
+        return ok;
+    }
 }
 
 int main(int argc, char** argv)
@@ -1623,6 +1778,10 @@ int main(int argc, char** argv)
 
     std::printf("[SELF-TEST 5] Cross-process multi-thread SleepConditionVariableCS blocking-API handoff...\n");
     if (!TestCrossProcessBlockingWaitHandoff())
+        ++failures;
+
+    std::printf("[SELF-TEST 6] Intel PT buffer planning & HW IP filter range selection...\n");
+    if (!TestIptHelpers())
         ++failures;
 
     std::printf("\nAGENT SELF-TEST FAILURES: %d\n", failures);

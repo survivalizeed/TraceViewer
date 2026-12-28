@@ -175,6 +175,62 @@ namespace
         return (regs[1] & (1 << 25)) != 0;
     }
 
+    uint32_t QueryMaxHwIpFilterRanges()
+    {
+        int maxLeaf[4]{};
+        __cpuidex(maxLeaf, 0, 0);
+        if (maxLeaf[0] < 0x14)
+            return 0;
+
+        int pt0[4]{};
+        __cpuidex(pt0, 0x14, 0);
+        // EBX[2] indicates IP filtering, TraceStop filtering, and MSR preservation
+        if ((pt0[1] & (1 << 2)) == 0)
+            return 0;
+        if (pt0[0] < 1)
+            return 0;
+
+        int pt1[4]{};
+        __cpuidex(pt1, 0x14, 1);
+        uint32_t numRanges = static_cast<uint32_t>(pt1[0] & 0x7);
+        return std::min<uint32_t>(numRanges, 4u);
+    }
+
+    bool IsRecoverableTopaStartError(DWORD err, uint8_t curPow2)
+    {
+        if (err == ERROR_INSUFFICIENT_BUFFER ||
+            err == ERROR_NO_SYSTEM_RESOURCES ||
+            err == ERROR_NOT_ENOUGH_MEMORY ||
+            err == ERROR_COMMITMENT_LIMIT)
+        {
+            return curPow2 > 6; // step down to at least 256 KB/thread on memory pressure
+        }
+        if (err == ERROR_INVALID_PARAMETER)
+        {
+            return curPow2 > 10; // older ipt.sys builds may reject > 4 MB/thread
+        }
+        return false;
+    }
+
+    void DisableThreadIpFilterRanges(HANDLE hIpt, HANDLE hThread, uint32_t count)
+    {
+        if (!hIpt || hIpt == INVALID_HANDLE_VALUE || !hThread || count == 0)
+            return;
+        IPT_INPUT_BUFFER in{};
+        IPT_OUTPUT_BUFFER out{};
+        DWORD returned = 0;
+        for (uint32_t i = 0; i < count; ++i)
+        {
+            InitIptBuf(in, IptConfigureThreadAddressFilterRange);
+            in.ConfigureThreadAddressFilterRange.ThreadHandle = reinterpret_cast<ULONG64>(hThread);
+            in.ConfigureThreadAddressFilterRange.RangeIndex = i;
+            in.ConfigureThreadAddressFilterRange.RangeConfig = IptFilterRangeDisable;
+            in.ConfigureThreadAddressFilterRange.StartAddress = 0;
+            in.ConfigureThreadAddressFilterRange.EndAddress = 0;
+            DeviceIoControl(hIpt, kIoctlIptRequest, &in, sizeof(in), &out, sizeof(out), &returned, nullptr);
+        }
+    }
+
     bool IsProcessElevated()
     {
         BOOL isAdmin = FALSE;
@@ -568,48 +624,75 @@ namespace tvbridge
         uint16_t traceVer = out.GetTraceVersion.TraceVersion;
 
         uint32_t threadCount = CountProcessThreads(pid);
-        uint8_t requestedPow2 = std::clamp<uint8_t>(config.topaPagesPow2, 0, 12); // max 16 MB/thread
-        uint8_t pow2 = requestedPow2;
+        IptBufferPlan bufPlan = ComputeIptBufferPlan(config.topaPagesPow2, config.autoScaleBuffer, threadCount);
+        uint8_t pow2 = bufPlan.effectivePow2;
 
-        // Hard safety caps against ipt.sys kernel locked-memory exhaustion / BSOD on high-thread-count processes
-        constexpr uint64_t kAutoTotalBudget = 128ull * 1024 * 1024;
-        constexpr uint64_t kHardMaxTotalBudget = 768ull * 1024 * 1024;
-        uint64_t budget = config.autoScaleBuffer ? kAutoTotalBudget : kHardMaxTotalBudget;
+        std::string reqBufLabel = config.autoScaleBuffer
+            ? ("Auto(max " + FormatIptSize(TopaPow2ToBytes(bufPlan.requestedPow2)) + "/thr)")
+            : (FormatIptSize(TopaPow2ToBytes(bufPlan.requestedPow2)) + "/thr");
 
-        while (pow2 > 0 && (4096ull << pow2) * threadCount > budget)
-            --pow2;
-
-        // Always enforce hard cap even when autoScaleBuffer is false
-        while (pow2 > 0 && (4096ull << pow2) * threadCount > kHardMaxTotalBudget)
-            --pow2;
-
-        uint64_t estTotalMb = ((4096ull << pow2) * threadCount) / (1024ull * 1024ull);
-        if (pow2 < requestedPow2 && !config.autoScaleBuffer)
+        if (bufPlan.clampedByHardCap)
         {
-            _plugin_logprintf("[TraceViewerPlugin] [WARN] Requested %llu KB/thread across %u threads exceeds 768 MB ipt.sys safety cap (BSOD protection). Clamped to %llu KB/thread (~%llu MB total).\n",
-                static_cast<unsigned long long>((4096ull << requestedPow2) / 1024ull),
+            _plugin_logprintf("[TraceViewerPlugin] [WARN] Requested %s across %u threads exceeds %s ipt.sys hard safety cap (non-paged kernel pool BSOD protection). Clamped to %s/thr (est %s total).\n",
+                reqBufLabel.c_str(),
                 threadCount,
-                static_cast<unsigned long long>((4096ull << pow2) / 1024ull),
-                static_cast<unsigned long long>(estTotalMb));
+                FormatIptSize(kIptHardMaxTotalBudgetBytes).c_str(),
+                FormatIptSize(bufPlan.bytesPerThread).c_str(),
+                FormatIptSize(bufPlan.estimatedTotalBytes).c_str());
+        }
+        else if (config.autoScaleBuffer && bufPlan.scaledDown)
+        {
+            uint8_t stepDrop = bufPlan.requestedPow2 - bufPlan.effectivePow2;
+            const char* level = (stepDrop >= 2) ? "[WARN]" : "[INFO]";
+            _plugin_logprintf("[TraceViewerPlugin] %s Auto ToPA buffer scaled down for %u threads: %s -> %s/thr (est %s total, budget %s).\n",
+                level,
+                threadCount,
+                FormatIptSize(TopaPow2ToBytes(bufPlan.requestedPow2)).c_str(),
+                FormatIptSize(bufPlan.bytesPerThread).c_str(),
+                FormatIptSize(bufPlan.estimatedTotalBytes).c_str(),
+                FormatIptSize(bufPlan.budgetBytes).c_str());
         }
 
-        IPT_OPTIONS opts{};
-        opts.OptionVersion = 1;
-        opts.TimingSettings = IptNoTimingPackets;
-        opts.TopaPagesPow2 = pow2;
-        opts.ModeSettings = IptCtlUserModeOnly;
-
-        InitIptBuf(in, IptStartProcessTrace);
-        in.StartProcessIptTrace.ProcessHandle = reinterpret_cast<ULONG64>(hProc);
-        in.StartProcessIptTrace.Options = opts;
-
-        if (!DeviceIoControl(hIpt, kIoctlIptRequest, &in, sizeof(in), &out, sizeof(out), &returned, nullptr))
+        bool started = false;
+        DWORD lastStartErr = 0;
+        while (true)
         {
-            DWORD err = GetLastError();
+            IPT_OPTIONS opts{};
+            opts.OptionVersion = 1;
+            opts.TimingSettings = IptNoTimingPackets;
+            opts.TopaPagesPow2 = pow2;
+            opts.ModeSettings = IptCtlUserModeOnly;
+
+            InitIptBuf(in, IptStartProcessTrace);
+            in.StartProcessIptTrace.ProcessHandle = reinterpret_cast<ULONG64>(hProc);
+            in.StartProcessIptTrace.Options = opts;
+
+            if (DeviceIoControl(hIpt, kIoctlIptRequest, &in, sizeof(in), &out, sizeof(out), &returned, nullptr))
+            {
+                started = true;
+                break;
+            }
+
+            lastStartErr = GetLastError();
+            if (IsRecoverableTopaStartError(lastStartErr, pow2))
+            {
+                uint8_t nextPow2 = pow2 - 1;
+                _plugin_logprintf("[TraceViewerPlugin] [WARN] IptStartProcessTrace rejected %s/thr (err=%lu, 0x%lX); retrying with %s/thr.\n",
+                    FormatIptSize(TopaPow2ToBytes(pow2)).c_str(),
+                    lastStartErr, lastStartErr,
+                    FormatIptSize(TopaPow2ToBytes(nextPow2)).c_str());
+                pow2 = nextPow2;
+                continue;
+            }
+            break;
+        }
+
+        if (!started)
+        {
             char msg[256]{};
             std::snprintf(msg, sizeof(msg),
                 "[TraceViewerPlugin] IptStartProcessTrace failed (err=%lu, 0x%lX). Check VBS/HVCI or existing PT session.",
-                err, err);
+                lastStartErr, lastStartErr);
             _plugin_logputs(msg);
             SendStatusLog(msg);
             if (ownsThread && hThread) CloseHandle(hThread);
@@ -618,9 +701,102 @@ namespace tvbridge
             return false;
         }
 
-        // Intentionally do NOT set a single-module hardware IP range filter:
-        // always trace across ALL user modules (IptCtlUserModeOnly).
-        // System DLL filtering is handled during decode emission when skipSystemDlls is enabled.
+        uint64_t effBytesPerThread = TopaPow2ToBytes(pow2);
+        uint64_t estTotalBytes = effBytesPerThread * threadCount;
+        uint64_t estTotalMb = estTotalBytes / (1024ull * 1024ull);
+
+        // Configure optional hardware IP address filter ranges on the target thread (m_hThread).
+        // Failures (e.g., ERROR_NOT_SUPPORTED or range limits) fall back cleanly to unfiltered user-mode.
+        uint32_t maxHwRanges = QueryMaxHwIpFilterRanges();
+        std::vector<IptModuleSpan> modSpans;
+        modSpans.reserve(allModules.size());
+        for (const auto& m : allModules)
+            modSpans.push_back(IptModuleSpan{ m.base, m.end, m.isSystem, m.name });
+
+        IptFilterPlan filterPlan = BuildIptFilterPlan(modSpans, startRip, mainBase, config.ipFilterMode, maxHwRanges);
+        bool hwFilterActive = false;
+        std::vector<IptFilterRange> appliedRanges;
+        std::vector<std::string> skippedModules = filterPlan.skippedUserModules;
+
+        if (filterPlan.useHardwareFilter)
+        {
+            for (size_t i = 0; i < filterPlan.ranges.size(); ++i)
+            {
+                const auto& r = filterPlan.ranges[i];
+                InitIptBuf(in, IptConfigureThreadAddressFilterRange);
+                in.ConfigureThreadAddressFilterRange.ThreadHandle = reinterpret_cast<ULONG64>(hThread);
+                in.ConfigureThreadAddressFilterRange.RangeIndex = static_cast<ULONG>(i);
+                in.ConfigureThreadAddressFilterRange.RangeConfig = IptFilterRangeIp;
+                in.ConfigureThreadAddressFilterRange.StartAddress = r.start;
+                in.ConfigureThreadAddressFilterRange.EndAddress = r.end;
+
+                if (DeviceIoControl(hIpt, kIoctlIptRequest, &in, sizeof(in), &out, sizeof(out), &returned, nullptr))
+                {
+                    appliedRanges.push_back(r);
+                    continue;
+                }
+
+                DWORD ferr = GetLastError();
+                if (config.ipFilterMode == IptIpFilterMode::AutoUserModules)
+                {
+                    // Never leave a partial filter active in AutoUserModules mode (would drop user DLLs).
+                    if (!appliedRanges.empty())
+                        DisableThreadIpFilterRanges(hIpt, hThread, static_cast<uint32_t>(appliedRanges.size()));
+                    appliedRanges.clear();
+                    _plugin_logprintf("[TraceViewerPlugin] [WARN] IptConfigureThreadAddressFilterRange[%zu] failed (err=%lu, 0x%lX); falling back to unfiltered user-mode so no user DLL is dropped.\n",
+                        i, ferr, ferr);
+                    break;
+                }
+
+                if (i == 0)
+                {
+                    _plugin_logprintf("[TraceViewerPlugin] [WARN] Hardware IP filter unsupported/failed on range 0 (err=%lu, 0x%lX); falling back to unfiltered user-mode.\n",
+                        ferr, ferr);
+                }
+                else
+                {
+                    _plugin_logprintf("[TraceViewerPlugin] [WARN] Hardware IP filter range limit hit at index %zu (err=%lu, 0x%lX); keeping %zu active range(s).\n",
+                        i, ferr, ferr, appliedRanges.size());
+                    for (size_t k = i; k < filterPlan.ranges.size(); ++k)
+                    {
+                        for (const auto& name : filterPlan.ranges[k].moduleNames)
+                            skippedModules.push_back(name);
+                    }
+                }
+                break;
+            }
+            hwFilterActive = !appliedRanges.empty();
+        }
+        else if (filterPlan.fellBackUnfiltered)
+        {
+            _plugin_logprintf("[TraceViewerPlugin] [INFO] Hardware IP filter inactive (%s): %s.\n",
+                IptIpFilterModeName(config.ipFilterMode), filterPlan.reason.c_str());
+        }
+        else
+        {
+            _plugin_logprintf("[TraceViewerPlugin] [INFO] Hardware IP filter disabled (%s).\n",
+                IptIpFilterModeName(config.ipFilterMode));
+        }
+
+        if (hwFilterActive)
+        {
+            _plugin_logprintf("[TraceViewerPlugin] [INFO] Hardware IP filter ACTIVE (%s, %zu/%u range(s)): %s\n",
+                IptIpFilterModeName(config.ipFilterMode),
+                appliedRanges.size(),
+                maxHwRanges,
+                FormatIptFilterRanges(appliedRanges).c_str());
+            if (!skippedModules.empty())
+            {
+                std::string skippedList;
+                for (size_t i = 0; i < skippedModules.size(); ++i)
+                {
+                    if (i > 0) skippedList += ", ";
+                    skippedList += skippedModules[i];
+                }
+                _plugin_logprintf("[TraceViewerPlugin] [WARN] Target module filter excluded %zu user module(s): %s\n",
+                    skippedModules.size(), skippedList.c_str());
+            }
+        }
 
         uint32_t sessionId = m_sessionId.fetch_add(1, std::memory_order_acq_rel) + 1;
 
@@ -636,6 +812,9 @@ namespace tvbridge
         m_startRip = startRip;
         m_stopAddress = config.stopAddress;
         m_skipSystemDlls = config.skipSystemDlls;
+        m_ipFilterMode = config.ipFilterMode;
+        m_hwFilterActive = hwFilterActive;
+        m_activeFilterRanges = std::move(appliedRanges);
         m_sampleMode = config.sampleMode;
         m_lastWrapped = false;
         m_onSampleDone = config.onSampleDone;
@@ -676,19 +855,22 @@ namespace tvbridge
 
         m_tracing.store(true, std::memory_order_release);
 
-        uint64_t bufKb = (4096ull << pow2) / 1024ull;
-        _plugin_logprintf("[TraceViewerPlugin] Intel PT trace started (pid=%u, tid=%u, threads=%u, startRip=0x%llX [%s], scope=ALL-USER-MODULES, skipSys=%d, snapMods=%zu, snapSegs=%zu, snapMB=%.1f, buf=%llu KB/thr [est %llu MB], stop=0x%llX, ver=%u, pipe=%s). Target running in realtime...\n",
+        _plugin_logprintf("[TraceViewerPlugin] Intel PT trace started (pid=%u, tid=%u, threads=%u, startRip=0x%llX [%s], filterMode=%s, hwFilter=%s, skipSys=%d, snapMods=%zu, snapSegs=%zu, snapMB=%.1f, requested=%s, effective=%s/thr [est %llu MB / %llu MB cap], stop=0x%llX, ver=%u, pipe=%s). Target running in realtime...\n",
             pid,
             tid,
             threadCount,
             static_cast<unsigned long long>(startRip),
             ripModName.c_str(),
+            IptIpFilterModeShort(config.ipFilterMode),
+            hwFilterActive ? "ON" : "OFF",
             config.skipSystemDlls ? 1 : 0,
             userModSnapCount,
             m_activeSnapshot.segments.size(),
             static_cast<double>(m_activeSnapshot.totalBytes) / (1024.0 * 1024.0),
-            static_cast<unsigned long long>(bufKb),
+            reqBufLabel.c_str(),
+            FormatIptSize(effBytesPerThread).c_str(),
             static_cast<unsigned long long>(estTotalMb),
+            static_cast<unsigned long long>(bufPlan.budgetBytes / (1024ull * 1024ull)),
             static_cast<unsigned long long>(config.stopAddress),
             static_cast<unsigned>(traceVer),
             m_pipeClient.IsConnected() ? "connected" : "disconnected");
@@ -905,9 +1087,9 @@ namespace tvbridge
                                         if (wrapped)
                                         {
                                             m_lastWrapped = true;
-                                            _plugin_logprintf("[TraceViewerPlugin] [WARN] Intel PT ring buffer WRAPPED (chunkSize=%zu, ringOff=%u): oldest start instructions were overwritten! Increase buffer in plugin menu or use 'tvipt 0 <MB>'.\n",
-                                                chunkSize, ringOff);
-                                            SendStatusLog("[WARN] Intel PT ring buffer wrapped: oldest instructions were overwritten. Increase buffer size.");
+                                            std::string wrapMsg = FormatIptWrapWarning(m_hwFilterActive, m_ipFilterMode, chunkSize, ringOff);
+                                            _plugin_logprintf("[TraceViewerPlugin] %s\n", wrapMsg.c_str());
+                                            SendStatusLog(wrapMsg);
                                             size_t prevSize = rawThreadPt.size();
                                             rawThreadPt.resize(prevSize + chunkSize);
                                             std::memcpy(rawThreadPt.data() + prevSize, tail, tailLen);
@@ -955,6 +1137,14 @@ namespace tvbridge
             {
                 _plugin_logprintf("[TraceViewerPlugin] IptGetProcessTraceSize failed (err=%lu).\n", GetLastError());
             }
+
+            // Clear any thread hardware IP filter ranges we configured
+            if (m_hwFilterActive && m_hThread && !m_activeFilterRanges.empty())
+            {
+                DisableThreadIpFilterRanges(m_hIpt, m_hThread, static_cast<uint32_t>(m_activeFilterRanges.size()));
+            }
+            m_hwFilterActive = false;
+            m_activeFilterRanges.clear();
 
             // Stop process trace
             InitIptBuf(in, IptStopProcessTrace);

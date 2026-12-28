@@ -1,6 +1,7 @@
 #pragma once
 
 #include "BridgeProtocol.h"
+#include "IptHelpers.h"
 #include "ModuleCache.h"
 #include "PipeClient.h"
 #include "_plugins.h"
@@ -35,8 +36,9 @@ namespace tvbridge
     {
         uint64_t stopAddress = 0;
         bool skipSystemDlls = true;
-        uint8_t topaPagesPow2 = 10; // 4 MB max per thread (auto-scaled down on high thread counts)
+        uint8_t topaPagesPow2 = kIptDefaultAutoMaxPow2; // 32 MB ceiling for Auto (budget-scaled across threads)
         bool autoScaleBuffer = true;
+        IptIpFilterMode ipFilterMode = IptIpFilterMode::AutoUserModules;
         bool sampleMode = false; // If true, skips streaming TraceStart/BranchBatch and invokes onSampleDone
         std::function<void(IptSampleResult&&)> onSampleDone;
     };
@@ -137,6 +139,9 @@ namespace tvbridge
         uint64_t m_startRip = 0;
         uint64_t m_stopAddress = 0;
         bool m_skipSystemDlls = true;
+        IptIpFilterMode m_ipFilterMode = IptIpFilterMode::AutoUserModules;
+        bool m_hwFilterActive = false;
+        std::vector<IptFilterRange> m_activeFilterRanges;
         bool m_sampleMode = false;
         bool m_lastWrapped = false;
         std::function<void(IptSampleResult&&)> m_onSampleDone;
