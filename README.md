@@ -13,8 +13,11 @@ Trace Viewer is a modern C# WPF reverse-engineering environment paired with a na
 
 ## Highlights & Features
 
-### 1. Live Tracing from x64dbg (Fast Debugger, Intel PT & Legacy JIT)
+### 1. Live Tracing from x64dbg (Fast Debugger, Frida Stalker, Intel PT & Legacy JIT)
 - **Fast Debugger Trace (`tvtrace`, Default):** Safe TitanEngine/GleeBug callback stepping with full register & memory deltas, smart system-DLL skipping (logs API calls, string previews, and `RAX` return values), and unlimited streaming over `\\.\pipe\TraceViewerBridge`.
+- **Frida Stalker Single-Thread Trace (`tvfs`, No Admin / No BSOD):** Runs an isolated static native host (`TraceStalkerHost.exe`, built against `frida-core-devkit`) that attaches `Stalker.follow(tid)` to **only the paused target thread** — safe even on 170+ thread processes with zero kernel-driver involvement and zero ring-buffer wrap. Streams compact `(srcRip, dstRip)` edges and executable snapshots over `\\.\pipe\TraceViewerBridge` (`FS LIVE:` badge, `[LIVE FS]` tab). Respects `Skip System DLLs` via `Stalker.exclude`.
+  - Modes: **`block`** (default for `tvfs`, full dynamic execution order & hit counts) and **`compile`** (fast unique basic-block coverage, toggled via `Plugins → TraceViewer Bridge → Frida Stalker Mode: ...` or optional CLI arg).
+- **Multi-Sample Frida Stalker Set Diff (`tvfsset`, `.ptset`):** Same A/B auto-restart workflow and `.ptset` output as `tviptset`, using `<<FSSTART>>` and `<<FSEND>>` x64dbg comments (default **`compile`** mode for sub-second samples; pass `block` optionally for hit counts).
 - **Intel PT Branch-Only Realtime Trace (`tvipt`, Admin):** Hardware-assisted control-flow tracing via Windows `ipt.sys` + statically linked `libipt` across all user modules. Streams compact `(srcRip, dstRip)` edges and executable code snapshots (`BranchBatch` / `ModuleSnapshot`), reconstructing basic blocks lazily in Trace Viewer without fabricating register/memory values.
   - Per-thread ToPA buffer sizing is configurable (`0` = Auto, `1..16` MB) with safety caps against kernel-pool exhaustion and explicit ring-buffer wrap warnings.
 - **Multi-Sample Intel PT Set Diff (`tviptset`, `.ptset`):** Records two groups of ASLR-normalized samples (`A` vs `B`) with automatic process restarts between `<<PTSTART>>` and `<<PTEND>>` x64dbg comments. Temporarily disables existing breakpoints during capture and restores them afterward. Saves a compact `.ptset` file (auto-opened in Trace Viewer's `DIFF` tab via `PtSetReady`).
@@ -96,9 +99,9 @@ Trace Viewer is a modern C# WPF reverse-engineering environment paired with a na
    ```
 3. Launch **TraceViewer.exe** and **x64dbg** (the status badge in TraceViewer will switch from `x64dbg: waiting` to `x64dbg: connected (no target)` and update live on attach, pause, resume, step, and detach).
 4. Pause your target in x64dbg and start tracing via:
-   - Menu: `Plugins → TraceViewer Bridge → Start Fast Trace (Safe Debugger)` (default) or `Start Intel PT Trace (Branch-Only, Realtime)` (requires Admin)
-   - Multi-sample PT diff: place `<<PTSTART>>` and `<<PTEND>>` comments in disassembly, then run `Start Intel PT Set Diff (A/B Auto-Restart)...` or `tviptset [count]`
-   - Command bar: `tvtrace [maxSteps] [skipSystemDlls] [stopAddress]`, `tvipt [stopAddr] [bufferMb]`, `tviptset [count]`, `tvto <addr>`, `tvsafe`, `tvjit` (legacy), `tvstop`, `tvstatus`.
+   - Menu: `Plugins → TraceViewer Bridge → Start Fast Trace (Safe Debugger)` (default), `Start Frida Stalker Trace (Single-Thread)` (no Admin/no BSOD), or `Start Intel PT Trace (Branch-Only, Realtime)` (requires Admin)
+   - Multi-sample Set Diff: place `<<FSSTART>>` / `<<FSEND>>` comments for Frida Stalker (`Start Frida Stalker Set Diff (A/B Auto-Restart)...` or `tvfsset [count] [compile|block]`), or `<<PTSTART>>` / `<<PTEND>>` comments for Intel PT (`Start Intel PT Set Diff (A/B Auto-Restart)...` or `tviptset [count]`)
+   - Command bar: `tvtrace [maxSteps] [skipSystemDlls] [stopAddress]`, `tvfs [stopAddr] [block|compile]`, `tvfsset [count] [compile|block]`, `tvipt [stopAddr] [bufferMb]`, `tviptset [count]`, `tvto <addr>`, `tvsafe`, `tvjit` (legacy), `tvstop`, `tvstatus`.
 
 ---
 
@@ -123,7 +126,7 @@ cmake -S TraceViewerPlugin -B TraceViewerPlugin/build -A x64 `
 
 cmake --build TraceViewerPlugin/build --config Release
 ```
-Note: `libipt` is fetched and linked statically via CMake `FetchContent` (`/MT`).
+Note: `libipt` is fetched and linked statically via CMake `FetchContent` (`/MT`). For `TraceStalkerHost.exe`, place the extracted official `frida-core-devkit-<ver>-windows-x86_64` package at `TraceViewerPlugin/build/_deps/frida-core-devkit` (or pass `-DFRIDA_CORE_DEVKIT_DIR=...`).
 ---
 
 ## Contributing

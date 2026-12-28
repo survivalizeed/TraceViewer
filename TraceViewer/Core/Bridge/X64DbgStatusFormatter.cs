@@ -33,7 +33,8 @@ namespace TraceViewer.Core.Bridge
         DateTimeOffset? LastStateUpdateUtc,
         string? ToastText,
         bool ToastIsError,
-        DateTimeOffset? ToastExpiresUtc);
+        DateTimeOffset? ToastExpiresUtc,
+        bool IsFridaStalker = false);
 
     public sealed record X64DbgBadgeView(
         string Text,
@@ -89,9 +90,10 @@ namespace TraceViewer.Core.Bridge
             }
             else if (snap.IsSessionTracing || snap.State?.IsTracing == true)
             {
-                bool isPt = snap.IsIntelPt || snap.State?.IsIntelPtActive == true;
-                string prefix = isPt ? "PT LIVE" : "LIVE";
-                string unit = isPt ? "edges" : "rows";
+                bool isFs = snap.IsFridaStalker || snap.State?.IsFridaStalkerActive == true;
+                bool isPt = !isFs && (snap.IsIntelPt || snap.State?.IsIntelPtActive == true);
+                string prefix = isFs ? "FS LIVE" : (isPt ? "PT LIVE" : "LIVE");
+                string unit = (isFs || isPt) ? "edges" : "rows";
                 double rateK = snap.LiveStepsPerSec / 1000.0;
                 baseText = rateK > 0.1
                     ? string.Format(CultureInfo.InvariantCulture, "{0}: {1:N0} {2} ({3:0.0}k/s)", prefix, snap.LiveRows, unit, rateK)

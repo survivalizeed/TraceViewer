@@ -1,5 +1,6 @@
 #pragma once
 
+#include "FridaStalkerTracer.h"
 #include "IptTracer.h"
 #include "ModuleCache.h"
 #include "PipeClient.h"
@@ -20,7 +21,7 @@ namespace tvbridge
     class PtSetRecorder
     {
     public:
-        PtSetRecorder(IptTracer& iptTracer, ModuleCache& moduleCache, PipeClient& pipeClient);
+        PtSetRecorder(IptTracer& iptTracer, FridaStalkerTracer& stalkerTracer, ModuleCache& moduleCache, PipeClient& pipeClient);
         ~PtSetRecorder();
 
         PtSetRecorder(const PtSetRecorder&) = delete;
@@ -28,6 +29,8 @@ namespace tvbridge
 
         bool StartSession(uint32_t countPerGroup,
             uint8_t topaPow2, bool autoScale, bool skipSystemDlls);
+        bool StartStalkerSession(uint32_t countPerGroup,
+            FridaStalkerMode mode, bool skipSystemDlls);
         void Cancel(const char* reason = "Cancelled by user");
 
         bool IsActive() const { return m_active.load(std::memory_order_acquire); }
@@ -37,6 +40,7 @@ namespace tvbridge
         bool OnBreakpoint(duint addr); // returns true if consumed by PtSetRecorder
 
     private:
+        enum class SetBackend : uint8_t { IntelPt = 0, FridaStalker = 1 };
         enum class Phase { Idle, GroupA, GroupB };
 
         enum class EventType
@@ -108,7 +112,14 @@ namespace tvbridge
         void CleanupTempStartBp();
         void SendPtSetProgress(bool active, uint8_t group, uint32_t current, uint32_t total);
 
+        const char* StartMarker() const { return (m_backend == SetBackend::FridaStalker) ? "<<FSSTART>>" : "<<PTSTART>>"; }
+        const char* EndMarker() const { return (m_backend == SetBackend::FridaStalker) ? "<<FSEND>>" : "<<PTEND>>"; }
+        const char* LogTag() const { return (m_backend == SetBackend::FridaStalker) ? "[FSSET]" : "[PTSET]"; }
+        const char* SetLabel() const { return (m_backend == SetBackend::FridaStalker) ? "FS-Set" : "PT-Set"; }
+        const char* BackendName() const { return (m_backend == SetBackend::FridaStalker) ? "Frida Stalker" : "Intel PT"; }
+
         IptTracer& m_iptTracer;
+        FridaStalkerTracer& m_stalkerTracer;
         ModuleCache& m_moduleCache;
         PipeClient& m_pipeClient;
 
@@ -116,6 +127,7 @@ namespace tvbridge
         std::atomic<bool> m_active{ false };
         std::atomic<bool> m_shutdown{ false };
         std::atomic<bool> m_cancelRequested{ false };
+        SetBackend m_backend = SetBackend::IntelPt;
         Phase m_phase = Phase::Idle;
 
         uint32_t m_targetCount = 10;
@@ -123,6 +135,7 @@ namespace tvbridge
         uint8_t m_topaPow2 = 10;
         bool m_autoScale = true;
         bool m_skipSystemDlls = true;
+        FridaStalkerMode m_stalkerMode = FridaStalkerMode::Compile;
 
         std::string m_targetName;
         std::string m_targetPath;

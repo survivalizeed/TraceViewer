@@ -46,6 +46,7 @@ namespace TraceViewer.Core.Bridge
         public string BaseTargetName { get; }
         public bool IsBranchOnly { get; }
         public bool IsIntelPt { get; }
+        public bool IsFridaStalker { get; }
         public ulong StartRip { get; }
         public TraceDocument Document { get; }
         public bool IsFinished { get; private set; }
@@ -67,6 +68,7 @@ namespace TraceViewer.Core.Bridge
             string targetName,
             bool isBranchOnly,
             bool isIntelPt,
+            bool isFridaStalker,
             ulong startRip,
             TraceDocument doc,
             TraceRegisterStore regStore)
@@ -75,6 +77,7 @@ namespace TraceViewer.Core.Bridge
             BaseTargetName = string.IsNullOrWhiteSpace(targetName) ? "x64dbg_live" : targetName;
             IsBranchOnly = isBranchOnly;
             IsIntelPt = isIntelPt;
+            IsFridaStalker = isFridaStalker;
             StartRip = startRip;
             _currentBlockStartIp = startRip;
             Document = doc;
@@ -101,7 +104,7 @@ namespace TraceViewer.Core.Bridge
                 Trace = new List<TraceRow>(8192)
             };
 
-            string prefix = info.IsIntelPt ? "[LIVE PT]" : (info.IsBranchOnly ? "[LIVE BRANCH]" : "[LIVE]");
+            string prefix = info.IsFridaStalker ? "[LIVE FS]" : (info.IsIntelPt ? "[LIVE PT]" : (info.IsBranchOnly ? "[LIVE BRANCH]" : "[LIVE]"));
             var doc = new TraceDocument
             {
                 DisplayName = $"{prefix} {baseName}",
@@ -117,6 +120,7 @@ namespace TraceViewer.Core.Bridge
                 baseName,
                 info.IsBranchOnly,
                 info.IsIntelPt,
+                info.IsFridaStalker,
                 info.StartRip,
                 doc,
                 regStore);

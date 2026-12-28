@@ -60,8 +60,10 @@ namespace tvbridge
         }
     }
 
-    PtSetRecorder::PtSetRecorder(IptTracer& iptTracer, ModuleCache& moduleCache, PipeClient& pipeClient)
+    PtSetRecorder::PtSetRecorder(IptTracer& iptTracer, FridaStalkerTracer& stalkerTracer,
+                                 ModuleCache& moduleCache, PipeClient& pipeClient)
         : m_iptTracer(iptTracer)
+        , m_stalkerTracer(stalkerTracer)
         , m_moduleCache(moduleCache)
         , m_pipeClient(pipeClient)
     {
@@ -154,9 +156,9 @@ namespace tvbridge
                         break;
                     if (!WaitUntilPaused(5000))
                         break;
-                    // Ensure previous sample's decode worker has fully exited before starting next trace
+                    // Ensure previous sample's decode/finalize worker has fully exited before starting next trace
                     uint64_t decDeadline = GetTickCount64() + 10000;
-                    while (m_iptTracer.IsDecoding() &&
+                    while ((m_iptTracer.IsDecoding() || m_stalkerTracer.IsFinalizing()) &&
                            !m_shutdown.load(std::memory_order_acquire) &&
                            !m_cancelRequested.load(std::memory_order_acquire) &&
                            GetTickCount64() < decDeadline)
@@ -177,7 +179,8 @@ namespace tvbridge
                     if (stopAddr == 0)
                     {
                         std::lock_guard lock(m_mutex);
-                        FinishSessionLocked(false, "[PTSET] Could not resolve <<PTEND>> module+RVA after restart.");
+                        std::string errMsg = std::string(LogTag()) + " Could not resolve " + EndMarker() + " module+RVA after restart.";
+                        FinishSessionLocked(false, errMsg.c_str());
                         break;
                     }
                     LaunchSampleOnCurrentPause(stopAddr);
@@ -195,7 +198,7 @@ namespace tvbridge
                     std::lock_guard lock(m_mutex);
                     if (m_active.load(std::memory_order_acquire))
                     {
-                        std::string msg = std::string("[PTSET] Cancelled: ") + ev.reason;
+                        std::string msg = std::string(LogTag()) + " Cancelled: " + ev.reason;
                         FinishSessionLocked(false, msg.c_str());
                     }
                     break;
@@ -268,10 +271,12 @@ namespace tvbridge
         BridgeList<Script::Comment::CommentInfo> list;
         if (!Script::Comment::GetList(&list))
         {
-            _plugin_logputs("[PTSET] Failed to enumerate x64dbg comments.");
+            _plugin_logprintf("%s Failed to enumerate x64dbg comments.\n", LogTag());
             return false;
         }
 
+        const char* startMarker = StartMarker();
+        const char* endMarker = EndMarker();
         bool foundStart = false;
         bool foundEnd = false;
         int count = list.Count();
@@ -280,13 +285,13 @@ namespace tvbridge
             const auto& c = list[i];
             if (!c.text[0])
                 continue;
-            if (std::strstr(c.text, "<<PTSTART>>") != nullptr)
+            if (std::strstr(c.text, startMarker) != nullptr)
             {
                 m_startMod = c.mod;
                 m_startRva = static_cast<uint32_t>(c.rva);
                 foundStart = true;
             }
-            if (std::strstr(c.text, "<<PTEND>>") != nullptr)
+            if (std::strstr(c.text, endMarker) != nullptr)
             {
                 m_stopMod = c.mod;
                 m_stopRva = static_cast<uint32_t>(c.rva);
@@ -296,9 +301,10 @@ namespace tvbridge
 
         if (!foundStart || !foundEnd)
         {
-            _plugin_logprintf("[PTSET] Missing comment marker(s): <<PTSTART>>=%s, <<PTEND>>=%s. Add both comments in x64dbg disassembly first.\n",
-                foundStart ? "OK" : "MISSING",
-                foundEnd ? "OK" : "MISSING");
+            _plugin_logprintf("%s Missing comment marker(s): %s=%s, %s=%s. Add both comments in x64dbg disassembly first.\n",
+                LogTag(),
+                startMarker, foundStart ? "OK" : "MISSING",
+                endMarker, foundEnd ? "OK" : "MISSING");
             return false;
         }
         return true;
@@ -392,7 +398,7 @@ namespace tvbridge
     {
         if (m_active.load(std::memory_order_acquire))
         {
-            _plugin_logputs("[PTSET] A PT-Set session is already active.");
+            _plugin_logputs("[PTSET] A Set-Diff session is already active.");
             return false;
         }
         if (!DbgIsDebugging() || DbgIsRunning())
@@ -410,6 +416,7 @@ namespace tvbridge
         bool atStartNow = false;
         {
             std::lock_guard lock(m_mutex);
+            m_backend = SetBackend::IntelPt;
             if (!FindCommentMarkersLocked())
                 return false;
 
@@ -468,6 +475,88 @@ namespace tvbridge
         return true;
     }
 
+    bool PtSetRecorder::StartStalkerSession(uint32_t countPerGroup,
+        FridaStalkerMode mode, bool skipSystemDlls)
+    {
+        if (m_active.load(std::memory_order_acquire))
+        {
+            _plugin_logputs("[FSSET] A Set-Diff session is already active.");
+            return false;
+        }
+        if (!DbgIsDebugging() || DbgIsRunning())
+        {
+            _plugin_logputs("[FSSET] Pause the debuggee before running tvfsset.");
+            return false;
+        }
+
+        EnsureWorkerStarted();
+        m_moduleCache.Refresh();
+        m_cancelRequested.store(false, std::memory_order_release);
+
+        duint startAddr = 0;
+        duint stopAddr = 0;
+        bool atStartNow = false;
+        {
+            std::lock_guard lock(m_mutex);
+            m_backend = SetBackend::FridaStalker;
+            if (!FindCommentMarkersLocked())
+                return false;
+
+            m_phase = Phase::GroupA;
+            m_targetCount = std::clamp<uint32_t>(countPerGroup, 1, 100);
+            m_groupCount = 0;
+            m_stalkerMode = mode;
+            m_skipSystemDlls = skipSystemDlls;
+            m_targetName = m_moduleCache.MainName();
+            if (m_targetName.empty())
+                m_targetName = "target";
+
+            char pathBuf[MAX_PATH]{};
+            if (Script::Module::GetMainModulePath(pathBuf) && pathBuf[0])
+                m_targetPath = pathBuf;
+            else
+                m_targetPath.clear();
+
+            SaveAndDisableAllBreakpointsLocked();
+
+            m_waitingForStartBp = false;
+            m_needArmStartBp = false;
+            m_tempStartBpAddr = 0;
+            m_modules.clear();
+            m_moduleToIdx.clear();
+            m_samples.clear();
+            m_opcodes.clear();
+
+            startAddr = ResolveModRva(m_startMod, m_startRva);
+            stopAddr = ResolveModRva(m_stopMod, m_stopRva);
+            duint curRip = static_cast<duint>(DbgValFromString("cip"));
+            atStartNow = (startAddr != 0 && stopAddr != 0 && curRip == startAddr);
+
+            if (!atStartNow)
+            {
+                m_waitingForStartBp = true;
+                m_needArmStartBp = true;
+            }
+            m_active.store(true, std::memory_order_release);
+        }
+
+        _plugin_logprintf("[FSSET] Starting 2x%u session (mode=%s): <<FSSTART>>=%s+0x%X, <<FSEND>>=%s+0x%X\n",
+            countPerGroup, FridaStalkerModeCli(mode),
+            m_startMod.c_str(), m_startRva, m_stopMod.c_str(), m_stopRva);
+        SendPtSetProgress(true, 0, 0, m_targetCount);
+
+        if (atStartNow)
+        {
+            LaunchSampleOnCurrentPause(stopAddr);
+        }
+        else
+        {
+            TryArmStartBreakpoint();
+            DbgCmdExec("run");
+        }
+        return true;
+    }
+
     void PtSetRecorder::RestartDebuggee()
     {
         if (!m_targetPath.empty())
@@ -483,6 +572,28 @@ namespace tvbridge
 
     void PtSetRecorder::LaunchSampleOnCurrentPause(duint stopAddr)
     {
+        if (m_backend == SetBackend::FridaStalker)
+        {
+            FridaStalkerConfig scfg{};
+            scfg.stopAddress = static_cast<uint64_t>(stopAddr);
+            scfg.skipSystemDlls = m_skipSystemDlls;
+            scfg.mode = m_stalkerMode;
+            scfg.sampleMode = true;
+            scfg.onSampleDone = [this](IptSampleResult&& res) {
+                WorkerEvent ev{};
+                ev.type = EventType::SampleDone;
+                ev.sample = std::move(res);
+                EnqueueEvent(std::move(ev));
+            };
+
+            if (!m_stalkerTracer.StartTrace(scfg))
+            {
+                std::lock_guard lock(m_mutex);
+                FinishSessionLocked(false, "[FSSET] Failed to start Frida Stalker for sample; session aborted.");
+            }
+            return;
+        }
+
         IptTraceConfig cfg{};
         cfg.stopAddress = static_cast<uint64_t>(stopAddr);
         cfg.skipSystemDlls = m_skipSystemDlls;
@@ -622,8 +733,8 @@ namespace tvbridge
             groupLabel = (m_phase == Phase::GroupA) ? "A" : "B";
 
             std::snprintf(logBuf, sizeof(logBuf),
-                "[PTSET] Sample %s %u/%u captured (%zu unique ASLR-normalized edges%s).",
-                groupLabel, doneCount, targetCount, edgeCount, res.wrapped ? ", WRAPPED!" : "");
+                "%s Sample %s %u/%u captured (%zu unique ASLR-normalized edges%s).",
+                LogTag(), groupLabel, doneCount, targetCount, edgeCount, res.wrapped ? ", WRAPPED!" : "");
 
             if (m_groupCount < m_targetCount)
             {
@@ -653,12 +764,14 @@ namespace tvbridge
         if (action == NextAction::PromptB)
         {
             char msg[256]{};
+            char title[64]{};
+            std::snprintf(title, sizeof(title), "TraceViewer %s", SetLabel());
             std::snprintf(msg, sizeof(msg),
                 "Group A done (%u/%u).\n"
                 "Change target state now.\n\n"
                 "OK = Start Group B (%u runs)  |  Cancel = Save & finish",
                 doneCount, targetCount, targetCount);
-            int choice = MessageBoxA(nullptr, msg, "TraceViewer PT-Set", MB_OKCANCEL | MB_ICONINFORMATION | MB_TOPMOST);
+            int choice = MessageBoxA(nullptr, msg, title, MB_OKCANCEL | MB_ICONINFORMATION | MB_TOPMOST);
             if (choice == IDOK && !m_cancelRequested.load(std::memory_order_acquire))
             {
                 {
@@ -670,14 +783,15 @@ namespace tvbridge
                     m_waitingForStartBp = true;
                     m_needArmStartBp = true;
                 }
-                _plugin_logputs("[PTSET] Starting Group B...");
+                _plugin_logprintf("%s Starting Group B...\n", LogTag());
                 SendPtSetProgress(true, 1, 0, m_targetCount);
                 RestartDebuggee();
             }
             else
             {
                 std::lock_guard lock(m_mutex);
-                FinishSessionLocked(true, "[PTSET] Session stopped after Group A.");
+                std::string doneMsg = std::string(LogTag()) + " Session stopped after Group A.";
+                FinishSessionLocked(true, doneMsg.c_str());
             }
             return;
         }
@@ -685,7 +799,8 @@ namespace tvbridge
         if (action == NextAction::SaveAndFinish)
         {
             std::lock_guard lock(m_mutex);
-            FinishSessionLocked(true, "[PTSET] 2-group capture complete!");
+            std::string doneMsg = std::string(LogTag()) + " 2-group capture complete!";
+            FinishSessionLocked(true, doneMsg.c_str());
         }
     }
 
@@ -704,9 +819,10 @@ namespace tvbridge
             if (c == ' ' || c == '\\' || c == '/' || c == ':')
                 c = '_';
         }
+        const char* prefix = (m_backend == SetBackend::FridaStalker) ? "fsset" : "ptset";
         char file[MAX_PATH]{};
-        std::snprintf(file, sizeof(file), "%s\\ptset_%s_%04u%02u%02u_%02u%02u%02u.ptset",
-            dir.c_str(), cleanName.c_str(),
+        std::snprintf(file, sizeof(file), "%s\\%s_%s_%04u%02u%02u_%02u%02u%02u.ptset",
+            dir.c_str(), prefix, cleanName.c_str(),
             st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond);
         return file;
     }
@@ -812,11 +928,13 @@ namespace tvbridge
                 }
 
                 char prompt[384]{};
+                char title[64]{};
+                std::snprintf(title, sizeof(title), "TraceViewer %s", SetLabel());
                 std::snprintf(prompt, sizeof(prompt),
-                    "PT-Set capture complete (%zu samples saved).\n\n"
+                    "%s capture complete (%zu samples saved).\n\n"
                     "Save an extra copy to a custom location?",
-                    sampleCount);
-                int choice = MessageBoxA(nullptr, prompt, "TraceViewer PT-Set",
+                    SetLabel(), sampleCount);
+                int choice = MessageBoxA(nullptr, prompt, title,
                     MB_YESNO | MB_ICONINFORMATION | MB_TOPMOST);
                 if (choice == IDYES)
                 {

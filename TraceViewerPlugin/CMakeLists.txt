@@ -32,6 +32,7 @@ FetchContent_MakeAvailable(libipt)
 
 set(X64DBG_SDK_DIR "" CACHE PATH "Path to x64dbg pluginsdk directory")
 set(X64DBG_PLUGIN_DEPLOY_DIR "" CACHE PATH "Optional target x64dbg plugins folder")
+set(FRIDA_CORE_DEVKIT_DIR "${CMAKE_BINARY_DIR}/_deps/frida-core-devkit" CACHE PATH "Path to frida-core-devkit (frida-core.h + frida-core.lib)")
 
 # ---------------------------------------------------------------------------
 # 1. TraceViewerPlugin.dp64 (x64dbg host plugin)
@@ -40,6 +41,7 @@ add_library(TraceViewerPlugin SHARED
     src/AgentShared.h
     src/BridgeProtocol.h
     src/CodePageCache.h
+    src/StalkerProtocol.h
     src/X64Decoder.h
     src/ModuleCache.h
     src/ModuleCache.cpp
@@ -49,6 +51,8 @@ add_library(TraceViewerPlugin SHARED
     src/FastTracer.cpp
     src/IptTracer.h
     src/IptTracer.cpp
+    src/FridaStalkerTracer.h
+    src/FridaStalkerTracer.cpp
     src/PtSetRecorder.h
     src/PtSetRecorder.cpp
     src/AgentHost.h
@@ -134,6 +138,7 @@ endif()
 add_executable(AgentSelfTest
     test/AgentSelfTest.cpp
     src/AgentShared.h
+    src/StalkerProtocol.h
     src/X64Decoder.h
 )
 
@@ -152,6 +157,61 @@ target_compile_definitions(AgentSelfTest PRIVATE
     NOMINMAX
     _CRT_SECURE_NO_WARNINGS
 )
+
+# ---------------------------------------------------------------------------
+# 4. TraceStalkerHost.exe (Isolated Frida Stalker host using static frida-core)
+# ---------------------------------------------------------------------------
+if(EXISTS "${FRIDA_CORE_DEVKIT_DIR}/frida-core.h" AND EXISTS "${FRIDA_CORE_DEVKIT_DIR}/frida-core.lib")
+    message(STATUS "Building TraceStalkerHost with frida-core-devkit: ${FRIDA_CORE_DEVKIT_DIR}")
+    add_executable(TraceStalkerHost
+        stalker/TraceStalkerHost.cpp
+        src/StalkerProtocol.h
+    )
+
+    target_include_directories(TraceStalkerHost PRIVATE
+        "${CMAKE_CURRENT_SOURCE_DIR}/src"
+        "${FRIDA_CORE_DEVKIT_DIR}"
+    )
+
+    target_link_libraries(TraceStalkerHost PRIVATE
+        "${FRIDA_CORE_DEVKIT_DIR}/frida-core.lib"
+        ws2_32
+        iphlpapi
+        dnsapi
+        secur32
+        crypt32
+        shlwapi
+        setupapi
+        psapi
+        winmm
+        advapi32
+        user32
+        ole32
+        shell32
+        kernel32
+    )
+
+    target_compile_definitions(TraceStalkerHost PRIVATE
+        WIN32_LEAN_AND_MEAN
+        NOMINMAX
+        _CRT_SECURE_NO_WARNINGS
+    )
+
+    if(MSVC)
+        target_compile_options(TraceStalkerHost PRIVATE /W3 /O2)
+    endif()
+
+    if(NOT "${X64DBG_PLUGIN_DEPLOY_DIR}" STREQUAL "" AND EXISTS "${X64DBG_PLUGIN_DEPLOY_DIR}")
+        add_custom_command(TARGET TraceStalkerHost POST_BUILD
+            COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                "$<TARGET_FILE:TraceStalkerHost>"
+                "${X64DBG_PLUGIN_DEPLOY_DIR}/TraceStalkerHost.exe"
+            COMMENT "Deploying TraceStalkerHost.exe to ${X64DBG_PLUGIN_DEPLOY_DIR}"
+        )
+    endif()
+else()
+    message(STATUS "frida-core-devkit not found at '${FRIDA_CORE_DEVKIT_DIR}'; TraceStalkerHost target skipped.")
+endif()
 
 if(NOT "${X64DBG_PLUGIN_DEPLOY_DIR}" STREQUAL "" AND EXISTS "${X64DBG_PLUGIN_DEPLOY_DIR}")
     add_custom_command(TARGET TraceViewerPlugin POST_BUILD

@@ -263,9 +263,11 @@ namespace TraceViewer
                         MemoryHandler.ActiveState = session.Document.MemoryState;
                         SyncLiveTraceView(forceScrollTail: true);
                         double rateK = end.ElapsedMs > 0 ? (double)displayRows / end.ElapsedMs : 0.0;
-                        Stats.Content = session.IsIntelPt
-                            ? $"IDs: {displayRows:N0}  -  Unique Addresses: {graph.UniqueIPAccesses?.Count ?? 0}  (Intel PT: {end.ElapsedMs} ms, {end.TotalRows:N0} edges, Sync errors: {end.SkippedApiCalls}, {end.Reason})"
-                            : $"IDs: {displayRows:N0}  -  Unique Addresses: {graph.UniqueIPAccesses?.Count ?? 0}  (Live: {end.ElapsedMs} ms, {rateK:0.0}k steps/s, Skipped APIs: {end.SkippedApiCalls}, {end.Reason})";
+                        Stats.Content = session.IsFridaStalker
+                            ? $"IDs: {displayRows:N0}  -  Unique Addresses: {graph.UniqueIPAccesses?.Count ?? 0}  (Frida Stalker: {end.ElapsedMs} ms, {end.TotalRows:N0} edges, {end.Reason})"
+                            : session.IsIntelPt
+                                ? $"IDs: {displayRows:N0}  -  Unique Addresses: {graph.UniqueIPAccesses?.Count ?? 0}  (Intel PT: {end.ElapsedMs} ms, {end.TotalRows:N0} edges, Sync errors: {end.SkippedApiCalls}, {end.Reason})"
+                                : $"IDs: {displayRows:N0}  -  Unique Addresses: {graph.UniqueIPAccesses?.Count ?? 0}  (Live: {end.ElapsedMs} ms, {rateK:0.0}k steps/s, Skipped APIs: {end.SkippedApiCalls}, {end.Reason})";
                         if (BlocksView.Visibility == Visibility.Visible)
                             BlocksHandler.FillBlocks();
                     }
@@ -434,7 +436,8 @@ namespace TraceViewer
                 LastStateUpdateUtc: _lastStateUpdateUtc,
                 ToastText: _toastText,
                 ToastIsError: _toastIsError,
-                ToastExpiresUtc: _toastExpiresUtc);
+                ToastExpiresUtc: _toastExpiresUtc,
+                IsFridaStalker: _activeLiveSession?.IsFridaStalker == true);
 
             var view = X64DbgStatusFormatter.FormatBadge(snapshot, DateTimeOffset.UtcNow);
             X64DbgStatusText.Text = view.Text;

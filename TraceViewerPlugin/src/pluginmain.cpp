@@ -3,6 +3,7 @@
 #include "AgentHost.h"
 #include "BridgeProtocol.h"
 #include "FastTracer.h"
+#include "FridaStalkerTracer.h"
 #include "IptTracer.h"
 #include "ModuleCache.h"
 #include "PipeClient.h"
@@ -46,11 +47,15 @@ namespace
         MENU_RECONNECT = 12,
         MENU_SET_IPT_BUF = 14,
         MENU_TRACE_START_PTSET = 15,
+        MENU_TRACE_START_FS = 16,
+        MENU_TRACE_START_FSSET = 17,
+        MENU_TOGGLE_FS_MODE = 18,
     };
 
     uint32_t g_cfgMaxSteps = 0; // 0 = Unlimited
     uint64_t g_cfgStopAddr = 0;
     uint32_t g_cfgIptBufMb = 0; // 0 = Auto (up to ~384 MB total across threads)
+    tvbridge::FridaStalkerMode g_cfgFsMode = tvbridge::FridaStalkerMode::Block;
     bool g_cfgSkipSystemDlls = true;
     bool g_cfgSkipNonMain = false;
     bool g_cfgCaptureStrings = true;
@@ -60,6 +65,7 @@ namespace
     tvbridge::PipeClient g_pipeClient;
     std::unique_ptr<tvbridge::FastTracer> g_fastTracer;
     std::unique_ptr<tvbridge::IptTracer> g_iptTracer;
+    std::unique_ptr<tvbridge::FridaStalkerTracer> g_stalkerTracer;
     std::unique_ptr<tvbridge::PtSetRecorder> g_ptSetRecorder;
     std::unique_ptr<tvbridge::AgentHost> g_agentHost;
 
@@ -265,6 +271,8 @@ namespace
             g_cfgCaptureXmm = (val != 0);
         if (BridgeSettingGetUint(SETTING_SECTION, "IptBufferMb", &val))
             g_cfgIptBufMb = static_cast<uint32_t>(val);
+        if (BridgeSettingGetUint(SETTING_SECTION, "FridaStalkerMode", &val))
+            g_cfgFsMode = (val == 1) ? tvbridge::FridaStalkerMode::Compile : tvbridge::FridaStalkerMode::Block;
     }
 
     void SaveSettings()
@@ -275,6 +283,7 @@ namespace
         BridgeSettingSetUint(SETTING_SECTION, "CaptureStrings", g_cfgCaptureStrings ? 1 : 0);
         BridgeSettingSetUint(SETTING_SECTION, "CaptureXmm", g_cfgCaptureXmm ? 1 : 0);
         BridgeSettingSetUint(SETTING_SECTION, "IptBufferMb", g_cfgIptBufMb);
+        BridgeSettingSetUint(SETTING_SECTION, "FridaStalkerMode", static_cast<duint>(g_cfgFsMode));
     }
 
     void RefreshMenuLabels()
@@ -298,6 +307,9 @@ namespace
             std::snprintf(buf, sizeof(buf), "Set Intel PT Buffer/Thread (Current: %u MB)...", g_cfgIptBufMb);
         _plugin_menuentrysetname(g_pluginHandle, MENU_SET_IPT_BUF, buf);
 
+        std::snprintf(buf, sizeof(buf), "Frida Stalker Mode: %s", tvbridge::FridaStalkerModeName(g_cfgFsMode));
+        _plugin_menuentrysetname(g_pluginHandle, MENU_TOGGLE_FS_MODE, buf);
+
         _plugin_menuentrysetchecked(g_pluginHandle, MENU_TOGGLE_SKIP_SYS, g_cfgSkipSystemDlls);
         _plugin_menuentrysetchecked(g_pluginHandle, MENU_TOGGLE_MAIN_ONLY, g_cfgSkipNonMain);
         _plugin_menuentrysetchecked(g_pluginHandle, MENU_TOGGLE_STRINGS, g_cfgCaptureStrings);
@@ -309,6 +321,7 @@ namespace
         return (g_agentHost && g_agentHost->IsTracing()) ||
                (g_fastTracer && g_fastTracer->IsTracing()) ||
                (g_iptTracer && g_iptTracer->IsTracing()) ||
+               (g_stalkerTracer && g_stalkerTracer->IsTracing()) ||
                (g_ptSetRecorder && g_ptSetRecorder->IsActive());
     }
 
@@ -322,6 +335,8 @@ namespace
         uint8_t stateFlags = 0;
         if (g_iptTracer && g_iptTracer->IsTracing())
             stateFlags |= tvbridge::kDebugStateFlagIntelPtActive;
+        if (g_stalkerTracer && g_stalkerTracer->IsTracing())
+            stateFlags |= tvbridge::kDebugStateFlagFridaStalkerActive;
         if (g_ptSetRecorder && g_ptSetRecorder->IsActive())
             stateFlags |= tvbridge::kDebugStateFlagPtSetActive;
         uint32_t pid = debugging ? DbgGetProcessId() : 0;
@@ -497,9 +512,47 @@ namespace
             SendDebugStatePacket();
     }
 
+    void StartFridaStalkerTrace(uint64_t stopAddr, tvbridge::FridaStalkerMode mode)
+    {
+        if (IsAnyTraceActive())
+        {
+            _plugin_logputs("[TraceViewerPlugin] A trace is already running.");
+            return;
+        }
+
+        tvbridge::FridaStalkerConfig fcfg{};
+        fcfg.stopAddress = stopAddr;
+        fcfg.skipSystemDlls = g_cfgSkipSystemDlls;
+        fcfg.mode = mode;
+
+        if (g_stalkerTracer && g_stalkerTracer->StartTrace(fcfg))
+            SendDebugStatePacket();
+    }
+
+    bool ParseFridaStalkerModeArg(const char* raw, tvbridge::FridaStalkerMode& outMode)
+    {
+        if (!raw || raw[0] == '\0')
+            return false;
+        std::string s(raw);
+        for (char& c : s)
+            c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        if (s == "block" || s == "full" || s == "0")
+        {
+            outMode = tvbridge::FridaStalkerMode::Block;
+            return true;
+        }
+        if (s == "compile" || s == "cov" || s == "coverage" || s == "1")
+        {
+            outMode = tvbridge::FridaStalkerMode::Compile;
+            return true;
+        }
+        return false;
+    }
+
     void StopAllTraces()
     {
         if (g_ptSetRecorder && g_ptSetRecorder->IsActive()) g_ptSetRecorder->Cancel("Stopped by user");
+        if (g_stalkerTracer) g_stalkerTracer->RequestStopFromUser();
         if (g_iptTracer) g_iptTracer->RequestStopFromUser();
         if (g_agentHost) g_agentHost->RequestStopFromUser();
         if (g_fastTracer) g_fastTracer->RequestStopFromUser();
@@ -519,6 +572,8 @@ namespace
 
     void cbStopDebug(CBTYPE, void*)
     {
+        if (g_stalkerTracer && g_stalkerTracer->IsTracing())
+            g_stalkerTracer->OnExternalPauseOrStop("Debug stopped");
         if (g_iptTracer && g_iptTracer->IsTracing())
             g_iptTracer->OnExternalPauseOrStop("Debug stopped");
         if (g_agentHost && g_agentHost->IsTracing())
@@ -560,6 +615,8 @@ namespace
 
     void cbExitProcess(CBTYPE, void*)
     {
+        if (g_stalkerTracer && g_stalkerTracer->IsTracing())
+            g_stalkerTracer->OnExternalPauseOrStop("Process exited");
         if (g_iptTracer && g_iptTracer->IsTracing())
             g_iptTracer->OnExternalPauseOrStop("Process exited");
         if (g_agentHost && g_agentHost->IsTracing())
@@ -574,6 +631,8 @@ namespace
 
     void cbPauseDebug(CBTYPE, void*)
     {
+        if (g_stalkerTracer && g_stalkerTracer->IsTracing())
+            g_stalkerTracer->OnExternalPauseOrStop("Paused by debugger/exception");
         if (g_iptTracer && g_iptTracer->IsTracing())
             g_iptTracer->OnExternalPauseOrStop("Paused by debugger/exception");
         if (g_fastTracer && g_fastTracer->IsTitanActive())
@@ -590,6 +649,10 @@ namespace
         duint addr = (info && info->breakpoint) ? info->breakpoint->addr : 0;
         if (g_ptSetRecorder && g_ptSetRecorder->IsActive() && g_ptSetRecorder->OnBreakpoint(addr))
             return;
+        if (g_stalkerTracer && g_stalkerTracer->IsTracing())
+        {
+            g_stalkerTracer->OnBreakpoint(addr);
+        }
         if (g_iptTracer && g_iptTracer->IsTracing())
         {
             g_iptTracer->OnBreakpoint(addr);
@@ -651,6 +714,36 @@ namespace
                     g_cfgStopAddr,
                     g_cfgIptBufMb > 0 ? MbToTopaPow2(g_cfgIptBufMb) : 10,
                     g_cfgIptBufMb == 0);
+                break;
+            case MENU_TRACE_START_FS:
+                StartFridaStalkerTrace(g_cfgStopAddr, g_cfgFsMode);
+                break;
+            case MENU_TRACE_START_FSSET:
+            {
+                char line[GUI_MAX_LINE_SIZE]{};
+                std::snprintf(line, sizeof(line), "10");
+                if (GuiGetLineWindow("Frida Stalker Set Samples per Group (uses <<FSSTART>> / <<FSEND>> comments)", line))
+                {
+                    uint32_t count = static_cast<uint32_t>(std::strtoul(line, nullptr, 0));
+                    if (count == 0) count = 10;
+                    if (g_ptSetRecorder)
+                    {
+                        g_ptSetRecorder->StartStalkerSession(
+                            count,
+                            tvbridge::FridaStalkerMode::Compile,
+                            g_cfgSkipSystemDlls);
+                    }
+                }
+                break;
+            }
+            case MENU_TOGGLE_FS_MODE:
+                g_cfgFsMode = (g_cfgFsMode == tvbridge::FridaStalkerMode::Block)
+                    ? tvbridge::FridaStalkerMode::Compile
+                    : tvbridge::FridaStalkerMode::Block;
+                SaveSettings();
+                RefreshMenuLabels();
+                _plugin_logprintf("[TraceViewerPlugin] Frida Stalker Mode set to: %s\n",
+                    tvbridge::FridaStalkerModeName(g_cfgFsMode));
                 break;
             case MENU_TRACE_START_PTSET:
             {
@@ -836,6 +929,49 @@ namespace
             g_cfgSkipSystemDlls);
     }
 
+    bool cmdTvFs(int argc, char** argv)
+    {
+        uint64_t stopAddr = g_cfgStopAddr;
+        tvbridge::FridaStalkerMode mode = g_cfgFsMode;
+
+        if (argc >= 2 && argv[1][0] != '\0' && std::strcmp(argv[1], "0") != 0)
+        {
+            bool ok = false;
+            duint val = DbgEval(argv[1], &ok);
+            stopAddr = ok ? static_cast<uint64_t>(val) : std::strtoull(argv[1], nullptr, 16);
+        }
+        if (argc >= 3)
+        {
+            if (!ParseFridaStalkerModeArg(argv[2], mode))
+            {
+                _plugin_logputs("[TraceViewerPlugin] Usage: tvfs [stopAddr] [block|compile]");
+                return false;
+            }
+        }
+
+        StartFridaStalkerTrace(stopAddr, mode);
+        return true;
+    }
+
+    bool cmdTvFsSet(int argc, char** argv)
+    {
+        uint32_t count = 10;
+        tvbridge::FridaStalkerMode mode = tvbridge::FridaStalkerMode::Compile; // Fast default for A/B diff
+        if (argc >= 2)
+            count = static_cast<uint32_t>(std::strtoul(argv[1], nullptr, 0));
+        if (count == 0) count = 10;
+        if (argc >= 3)
+        {
+            if (!ParseFridaStalkerModeArg(argv[2], mode))
+            {
+                _plugin_logputs("[TraceViewerPlugin] Usage: tvfsset [count] [compile|block]");
+                return false;
+            }
+        }
+        return g_ptSetRecorder && g_ptSetRecorder->StartStalkerSession(
+            count, mode, g_cfgSkipSystemDlls);
+    }
+
     bool cmdTvSafe(int argc, char** argv)
     {
         uint32_t maxSteps = g_cfgMaxSteps;
@@ -872,7 +1008,17 @@ namespace
     {
         const char* mode = "Idle";
         uint64_t count = 0;
-        if (g_iptTracer && g_iptTracer->IsTracing())
+        if (g_stalkerTracer && g_stalkerTracer->IsTracing())
+        {
+            mode = "FridaStalker";
+            count = g_stalkerTracer->CurrentEdgeCount();
+        }
+        else if (g_stalkerTracer && g_stalkerTracer->IsFinalizing())
+        {
+            mode = "FridaStalker-Finalizing";
+            count = g_stalkerTracer->CurrentEdgeCount();
+        }
+        else if (g_iptTracer && g_iptTracer->IsTracing())
         {
             mode = "IntelPT";
             count = g_iptTracer->CurrentEdgeCount();
@@ -931,7 +1077,8 @@ extern "C" __declspec(dllexport) bool pluginit(PLUG_INITSTRUCT* initStruct)
     LoadSettings();
     g_fastTracer = std::make_unique<tvbridge::FastTracer>(g_moduleCache, g_pipeClient);
     g_iptTracer = std::make_unique<tvbridge::IptTracer>(g_moduleCache, g_pipeClient);
-    g_ptSetRecorder = std::make_unique<tvbridge::PtSetRecorder>(*g_iptTracer, g_moduleCache, g_pipeClient);
+    g_stalkerTracer = std::make_unique<tvbridge::FridaStalkerTracer>(g_moduleCache, g_pipeClient);
+    g_ptSetRecorder = std::make_unique<tvbridge::PtSetRecorder>(*g_iptTracer, *g_stalkerTracer, g_moduleCache, g_pipeClient);
     g_agentHost = std::make_unique<tvbridge::AgentHost>(g_moduleCache, g_pipeClient);
 
     _plugin_registercallback(g_pluginHandle, CB_TRACEEXECUTE, cbTraceExecute);
@@ -954,6 +1101,8 @@ extern "C" __declspec(dllexport) bool pluginit(PLUG_INITSTRUCT* initStruct)
     _plugin_registercommand(g_pluginHandle, "tvtrace", cmdTvTrace, true);
     _plugin_registercommand(g_pluginHandle, "tvipt", cmdTvIpt, true);
     _plugin_registercommand(g_pluginHandle, "tviptset", cmdTvIptSet, true);
+    _plugin_registercommand(g_pluginHandle, "tvfs", cmdTvFs, true);
+    _plugin_registercommand(g_pluginHandle, "tvfsset", cmdTvFsSet, true);
     _plugin_registercommand(g_pluginHandle, "tvsafe", cmdTvSafe, true);
     _plugin_registercommand(g_pluginHandle, "tvto", cmdTvTo, true);
     _plugin_registercommand(g_pluginHandle, "tvjit", cmdTvJit, true);
@@ -977,6 +1126,8 @@ extern "C" __declspec(dllexport) bool plugstop()
     _plugin_unregistercommand(g_pluginHandle, "tvtrace");
     _plugin_unregistercommand(g_pluginHandle, "tvipt");
     _plugin_unregistercommand(g_pluginHandle, "tviptset");
+    _plugin_unregistercommand(g_pluginHandle, "tvfs");
+    _plugin_unregistercommand(g_pluginHandle, "tvfsset");
     _plugin_unregistercommand(g_pluginHandle, "tvsafe");
     _plugin_unregistercommand(g_pluginHandle, "tvto");
     _plugin_unregistercommand(g_pluginHandle, "tvjit");
@@ -986,6 +1137,7 @@ extern "C" __declspec(dllexport) bool plugstop()
 
     StopAllTraces();
     g_ptSetRecorder.reset();
+    g_stalkerTracer.reset();
     g_iptTracer.reset();
     g_agentHost.reset();
     g_fastTracer.reset();
@@ -1000,6 +1152,8 @@ extern "C" __declspec(dllexport) void plugsetup(PLUG_SETUPSTRUCT* setupStruct)
     g_hMenuDisasm = setupStruct->hMenuDisasm;
 
     _plugin_menuaddentry(g_hMenu, MENU_TRACE_START_SAFE, "Start Fast Trace (Safe Debugger)");
+    _plugin_menuaddentry(g_hMenu, MENU_TRACE_START_FS, "Start Frida Stalker Trace (Single-Thread)");
+    _plugin_menuaddentry(g_hMenu, MENU_TRACE_START_FSSET, "Start Frida Stalker Set Diff (A/B Auto-Restart)...");
     _plugin_menuaddentry(g_hMenu, MENU_TRACE_START_IPT, "Start Intel PT Trace (Branch-Only, Realtime)");
     _plugin_menuaddentry(g_hMenu, MENU_TRACE_START_PTSET, "Start Intel PT Set Diff (A/B Auto-Restart)...");
     _plugin_menuaddentry(g_hMenu, MENU_TRACE_STOP, "Stop Live Trace");
@@ -1007,6 +1161,7 @@ extern "C" __declspec(dllexport) void plugsetup(PLUG_SETUPSTRUCT* setupStruct)
     _plugin_menuaddentry(g_hMenu, MENU_SET_MAX_STEPS, "Set Max Steps (Current: Unlimited)...");
     _plugin_menuaddentry(g_hMenu, MENU_SET_STOP_ADDR, "Set Stop Address (Current: None)...");
     _plugin_menuaddentry(g_hMenu, MENU_SET_IPT_BUF, "Set Intel PT Buffer/Thread (Current: Auto)...");
+    _plugin_menuaddentry(g_hMenu, MENU_TOGGLE_FS_MODE, "Frida Stalker Mode: Block (Full Order)");
     _plugin_menuaddseparator(g_hMenu);
     _plugin_menuaddentry(g_hMenu, MENU_TOGGLE_SKIP_SYS, "Skip System DLLs (log API + args)");
     _plugin_menuaddentry(g_hMenu, MENU_TOGGLE_MAIN_ONLY, "Trace Main Module Only");
@@ -1020,6 +1175,7 @@ extern "C" __declspec(dllexport) void plugsetup(PLUG_SETUPSTRUCT* setupStruct)
     if (g_hMenuDisasm >= 0)
     {
         _plugin_menuaddentry(g_hMenuDisasm, MENU_TRACE_START_SAFE, "TraceViewer: Fast Trace (Safe Debugger)");
+        _plugin_menuaddentry(g_hMenuDisasm, MENU_TRACE_START_FS, "TraceViewer: Frida Stalker Trace (Single-Thread)");
         _plugin_menuaddentry(g_hMenuDisasm, MENU_TRACE_START_IPT, "TraceViewer: Intel PT Trace (Realtime)");
         _plugin_menuaddentry(g_hMenuDisasm, MENU_TRACE_TO_SELECTION, "TraceViewer: Trace Until Here");
         _plugin_menuaddentry(g_hMenuDisasm, MENU_TRACE_STOP, "TraceViewer: Stop Live Trace");

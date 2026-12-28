@@ -13,12 +13,14 @@ namespace tvbridge
     constexpr wchar_t kPipeName[] = L"\\\\.\\pipe\\TraceViewerBridge";
     constexpr wchar_t kCmdPipeName[] = L"\\\\.\\pipe\\TraceViewerCmd";
 
-    constexpr uint16_t kTraceStartFlagBranchOnly = 0x0001u;
-    constexpr uint16_t kTraceStartFlagIntelPt    = 0x0002u;
+    constexpr uint16_t kTraceStartFlagBranchOnly    = 0x0001u;
+    constexpr uint16_t kTraceStartFlagIntelPt       = 0x0002u;
+    constexpr uint16_t kTraceStartFlagFridaStalker  = 0x0004u;
 
     // Optional flags stored in DebugState/Hello reserved byte (backward-compatible)
-    constexpr uint8_t kDebugStateFlagIntelPtActive = 0x01u;
-    constexpr uint8_t kDebugStateFlagPtSetActive   = 0x02u;
+    constexpr uint8_t kDebugStateFlagIntelPtActive        = 0x01u;
+    constexpr uint8_t kDebugStateFlagPtSetActive          = 0x02u;
+    constexpr uint8_t kDebugStateFlagFridaStalkerActive   = 0x04u;
 
     enum class MsgType : uint16_t
     {

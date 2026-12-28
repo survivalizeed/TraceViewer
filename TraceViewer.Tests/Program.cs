@@ -1819,10 +1819,61 @@ namespace TraceViewer.Tests
 
             byte extFlags = (byte)(DebugStateFlags.IntelPtActive | DebugStateFlags.PtSetActive);
             var dsExt = X64DbgBridgeProtocol.ParseDebugState(BuildDebugStatePayload(100, 200, true, false, true, extFlags, 0x140001234UL, "app.exe"));
-            if (!dsExt.IsIntelPtActive || !dsExt.IsPtSetActive)
+            if (!dsExt.IsIntelPtActive || !dsExt.IsPtSetActive || dsExt.IsFridaStalkerActive)
             {
                 Console.WriteLine("  [FAIL] Extended DebugState flags parse mismatch");
                 return false;
+            }
+
+            byte fsFlags = (byte)DebugStateFlags.FridaStalkerActive;
+            var dsFs = X64DbgBridgeProtocol.ParseDebugState(BuildDebugStatePayload(100, 200, true, false, true, fsFlags, 0x140005678UL, "app.exe"));
+            if (!dsFs.IsFridaStalkerActive || dsFs.IsIntelPtActive || dsFs.IsPtSetActive)
+            {
+                Console.WriteLine("  [FAIL] FridaStalker DebugState flag parse mismatch");
+                return false;
+            }
+
+            // TraceStart compatibility: legacy Intel PT vs Frida Stalker flag
+            static byte[] BuildTraceStartPayload(ushort flags, string target)
+            {
+                using var ms = new MemoryStream();
+                using var bw = new BinaryWriter(ms, Encoding.UTF8, true);
+                bw.Write(42u);                 // sessionId
+                bw.Write(100u);                // pid
+                bw.Write(200u);                // tid
+                bw.Write(0x140001000UL);       // startRip
+                bw.Write(0x140000000UL);       // mainBase
+                bw.Write(0x10000UL);           // mainSize
+                bw.Write((byte)1);             // skipSys
+                bw.Write((byte)0);             // skipNonMain
+                bw.Write(flags);
+                byte[] tb = Encoding.UTF8.GetBytes(target);
+                bw.Write((ushort)tb.Length);
+                bw.Write(tb);
+                return ms.ToArray();
+            }
+
+            var tsPt = X64DbgBridgeProtocol.ParseTraceStart(BuildTraceStartPayload((ushort)(TraceStartFlags.BranchOnly | TraceStartFlags.IntelPt), "app.exe"));
+            if (!tsPt.IsBranchOnly || !tsPt.IsIntelPt || tsPt.IsFridaStalker)
+            {
+                Console.WriteLine("  [FAIL] TraceStart IntelPT flag parse mismatch");
+                return false;
+            }
+
+            var tsFs = X64DbgBridgeProtocol.ParseTraceStart(BuildTraceStartPayload((ushort)(TraceStartFlags.BranchOnly | TraceStartFlags.FridaStalker), "app.exe"));
+            if (!tsFs.IsBranchOnly || !tsFs.IsFridaStalker || tsFs.IsIntelPt)
+            {
+                Console.WriteLine("  [FAIL] TraceStart FridaStalker flag parse mismatch");
+                return false;
+            }
+            using (var fsSession = LiveTraceSession.Create(tsFs))
+            {
+                if (!fsSession.IsFridaStalker || !fsSession.IsBranchOnly || fsSession.IsIntelPt ||
+                    !fsSession.Document.DisplayName.StartsWith("[LIVE FS]", StringComparison.Ordinal))
+                {
+                    Console.WriteLine($"  [FAIL] LiveTraceSession FridaStalker metadata mismatch: {fsSession.Document.DisplayName}");
+                    return false;
+                }
             }
 
             // 2. Named pipe roundtrip for PtSetProgress
@@ -1909,6 +1960,14 @@ namespace TraceViewer.Tests
             if (!livePt.Text.StartsWith("PT LIVE:", StringComparison.Ordinal) || !livePt.Text.Contains("edges"))
             {
                 Console.WriteLine($"  [FAIL] Live PT badge mismatch: {livePt.Text}");
+                return false;
+            }
+
+            var liveFs = X64DbgStatusFormatter.FormatBadge(new X64DbgBadgeSnapshot(
+                true, dsFs, true, false, 88000, 42100, null, null, null, null, "", now, null, false, null, IsFridaStalker: true), now);
+            if (!liveFs.Text.StartsWith("FS LIVE:", StringComparison.Ordinal) || !liveFs.Text.Contains("edges") || !liveFs.Text.Contains("42.1k/s"))
+            {
+                Console.WriteLine($"  [FAIL] Live Frida Stalker badge mismatch: {liveFs.Text}");
                 return false;
             }
 

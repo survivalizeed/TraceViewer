@@ -1,0 +1,639 @@
+#include "StalkerProtocol.h"
+#include "frida-core.h"
+
+#include <Windows.h>
+#include <algorithm>
+#include <atomic>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <mutex>
+#include <string>
+#include <thread>
+#include <vector>
+
+using namespace tvbridge;
+
+namespace
+{
+    struct HostState
+    {
+        HANDLE hDataPipe = INVALID_HANDLE_VALUE; // Host -> Plugin (write-only)
+        HANDLE hCtlPipe = INVALID_HANDLE_VALUE;  // Plugin -> Host (read-only)
+        std::mutex pipeWriteMutex;
+
+        GMainLoop* loop = nullptr;
+        FridaScript* script = nullptr;
+        std::atomic<bool> stopRequested{ false };
+        std::atomic<bool> stoppedSent{ false };
+        std::atomic<bool> isCompileMode{ false };
+        std::atomic<uint64_t> totalEvents{ 0 };
+        std::atomic<uint32_t> eventTypeMask{ 0 };
+        uint64_t startTick = 0;
+        std::string stopReason = "Stopped";
+        std::mutex reasonMutex;
+
+        void SetStopReason(const std::string& reason)
+        {
+            std::lock_guard lock(reasonMutex);
+            if (stopReason == "Stopped" && !reason.empty())
+                stopReason = reason;
+        }
+
+        std::string GetStopReason()
+        {
+            std::lock_guard lock(reasonMutex);
+            return stopReason;
+        }
+
+        bool WriteFrame(StalkerMsgType type, uint16_t flags, const void* payload, uint32_t payloadLen)
+        {
+            std::lock_guard lock(pipeWriteMutex);
+            if (hDataPipe == INVALID_HANDLE_VALUE)
+                return false;
+
+            StalkerFrameHeader hdr{};
+            hdr.magic = kStalkerMagic;
+            hdr.type = static_cast<uint16_t>(type);
+            hdr.flags = flags;
+            hdr.payloadLen = payloadLen;
+
+            DWORD written = 0;
+            if (!WriteFile(hDataPipe, &hdr, sizeof(hdr), &written, nullptr) || written != sizeof(hdr))
+                return false;
+
+            if (payloadLen > 0 && payload)
+            {
+                const auto* p = static_cast<const uint8_t*>(payload);
+                uint32_t remaining = payloadLen;
+                while (remaining > 0)
+                {
+                    DWORD toWrite = remaining;
+                    if (!WriteFile(hDataPipe, p, toWrite, &written, nullptr) || written == 0)
+                        return false;
+                    p += written;
+                    remaining -= written;
+                }
+            }
+            return true;
+        }
+
+        void SendLog(const std::string& text)
+        {
+            uint16_t len = static_cast<uint16_t>((text.size() > 65535) ? 65535 : text.size());
+            std::vector<uint8_t> buf(2 + len);
+            std::memcpy(buf.data(), &len, 2);
+            if (len > 0)
+                std::memcpy(buf.data() + 2, text.data(), len);
+            WriteFrame(StalkerMsgType::Log, 0, buf.data(), static_cast<uint32_t>(buf.size()));
+        }
+
+        void SendReady(uint64_t mainBase, uint64_t mainSize, uint32_t excludedCount, uint32_t userModCount)
+        {
+            uint8_t buf[24]{};
+            std::memcpy(buf + 0, &mainBase, 8);
+            std::memcpy(buf + 8, &mainSize, 8);
+            std::memcpy(buf + 16, &excludedCount, 4);
+            std::memcpy(buf + 20, &userModCount, 4);
+            WriteFrame(StalkerMsgType::Ready, 0, buf, sizeof(buf));
+        }
+
+        void SendStoppedOnce(const std::string& reason)
+        {
+            bool expected = false;
+            if (!stoppedSent.compare_exchange_strong(expected, true, std::memory_order_acq_rel))
+                return;
+
+            uint32_t total = static_cast<uint32_t>(
+                (totalEvents.load(std::memory_order_acquire) > 0xFFFFFFFFull)
+                    ? 0xFFFFFFFFull
+                    : totalEvents.load(std::memory_order_acquire));
+            uint32_t elapsed = (startTick > 0) ? static_cast<uint32_t>(GetTickCount64() - startTick) : 0;
+            uint16_t rlen = static_cast<uint16_t>((reason.size() > 65535) ? 65535 : reason.size());
+
+            std::vector<uint8_t> buf(10 + rlen);
+            std::memcpy(buf.data() + 0, &total, 4);
+            std::memcpy(buf.data() + 4, &elapsed, 4);
+            std::memcpy(buf.data() + 8, &rlen, 2);
+            if (rlen > 0)
+                std::memcpy(buf.data() + 10, reason.data(), rlen);
+            WriteFrame(StalkerMsgType::Stopped, 0, buf.data(), static_cast<uint32_t>(buf.size()));
+        }
+    };
+
+    gboolean QuitLoopIdle(gpointer userData)
+    {
+        auto* st = static_cast<HostState*>(userData);
+        if (st && st->loop && g_main_loop_is_running(st->loop))
+            g_main_loop_quit(st->loop);
+        return G_SOURCE_REMOVE;
+    }
+
+    gboolean RequestScriptStopIdle(gpointer userData)
+    {
+        auto* st = static_cast<HostState*>(userData);
+        if (st && st->script)
+        {
+            frida_script_post(st->script, "{\"type\":\"stop\"}", nullptr);
+        }
+        return G_SOURCE_REMOVE;
+    }
+
+    void OnDetached(FridaSession*, FridaSessionDetachReason reason, FridaCrash* crash, gpointer userData)
+    {
+        auto* st = static_cast<HostState*>(userData);
+        if (!st)
+            return;
+
+        gchar* reasonStr = g_enum_to_string(FRIDA_TYPE_SESSION_DETACH_REASON, reason);
+        std::string msg = std::string("Frida detached: ") + (reasonStr ? reasonStr : "unknown");
+        if (crash)
+            msg += " (target crashed)";
+        if (reasonStr)
+            g_free(reasonStr);
+
+        st->SetStopReason(msg);
+        st->stopRequested.store(true, std::memory_order_release);
+        g_idle_add(QuitLoopIdle, st);
+    }
+
+    uint64_t ParseJsonU64(const char* json, const char* key)
+    {
+        if (!json || !key)
+            return 0;
+        std::string needle = std::string("\"") + key + "\":";
+        const char* p = std::strstr(json, needle.c_str());
+        if (!p)
+            return 0;
+        p += needle.size();
+        while (*p == ' ' || *p == '\t')
+            ++p;
+        if (*p == '"')
+        {
+            ++p;
+            return std::strtoull(p, nullptr, 0);
+        }
+        return std::strtoull(p, nullptr, 10);
+    }
+
+    std::string ParseJsonString(const char* json, const char* key)
+    {
+        if (!json || !key)
+            return {};
+        std::string needle = std::string("\"") + key + "\":\"";
+        const char* p = std::strstr(json, needle.c_str());
+        if (!p)
+            return {};
+        p += needle.size();
+        const char* end = std::strchr(p, '"');
+        if (!end)
+            return {};
+        return std::string(p, end);
+    }
+
+    void ProcessBinaryGumEvents(HostState* st, GBytes* data)
+    {
+        gsize byteLen = 0;
+        const auto* raw = static_cast<const uint8_t*>(g_bytes_get_data(data, &byteLen));
+        if (!raw || byteLen < 32)
+            return;
+
+        // GumEvent x64 union size is 32 bytes:
+        //   offset 0:  uint32 type (GUM_BLOCK = 8, GUM_COMPILE = 16)
+        //   offset 4:  padding
+        //   offset 8:  uint64 start
+        //   offset 16: uint64 end
+        //   offset 24: reserved
+        constexpr size_t kGumEventSize = 32;
+        constexpr size_t kMaxBatchSpans = 8192;
+
+        const size_t eventCount = byteLen / kGumEventSize;
+        const uint32_t expectedMask = st->eventTypeMask.load(std::memory_order_relaxed);
+        const uint16_t flags = st->isCompileMode.load(std::memory_order_relaxed) ? kStalkerEventFlagCompile : 0;
+
+        std::vector<uint8_t> pkt;
+        pkt.resize(4 + std::min(eventCount, kMaxBatchSpans) * sizeof(StalkerBlockSpan));
+        uint32_t outCount = 0;
+
+        auto flush = [&]() {
+            if (outCount == 0)
+                return;
+            std::memcpy(pkt.data(), &outCount, 4);
+            st->WriteFrame(StalkerMsgType::Events, flags, pkt.data(),
+                static_cast<uint32_t>(4 + outCount * sizeof(StalkerBlockSpan)));
+            st->totalEvents.fetch_add(outCount, std::memory_order_relaxed);
+            outCount = 0;
+        };
+
+        for (size_t i = 0; i < eventCount; ++i)
+        {
+            const uint8_t* ev = raw + i * kGumEventSize;
+            uint32_t evType = 0;
+            uint64_t startIp = 0;
+            uint64_t endIp = 0;
+            std::memcpy(&evType, ev, 4);
+            if (expectedMask != 0)
+            {
+                if (evType != expectedMask)
+                    continue;
+            }
+            else if (evType != 8u && evType != 16u)
+            {
+                continue;
+            }
+            std::memcpy(&startIp, ev + 8, 8);
+            std::memcpy(&endIp, ev + 16, 8);
+            if (startIp == 0)
+                continue;
+
+            StalkerBlockSpan span{ startIp, endIp };
+            std::memcpy(pkt.data() + 4 + outCount * sizeof(StalkerBlockSpan), &span, sizeof(span));
+            ++outCount;
+            if (outCount >= kMaxBatchSpans)
+                flush();
+        }
+        flush();
+    }
+
+    void OnMessage(FridaScript*, const gchar* message, GBytes* data, gpointer userData)
+    {
+        auto* st = static_cast<HostState*>(userData);
+        if (!st || !message)
+            return;
+
+        if (data != nullptr && std::strstr(message, "\"ev\"") != nullptr)
+        {
+            ProcessBinaryGumEvents(st, data);
+            return;
+        }
+
+        if (std::strstr(message, "\"ready\"") != nullptr)
+        {
+            uint64_t mainBase = ParseJsonU64(message, "mainBase");
+            uint64_t mainSize = ParseJsonU64(message, "mainSize");
+            uint32_t excl = static_cast<uint32_t>(ParseJsonU64(message, "excluded"));
+            uint32_t umods = static_cast<uint32_t>(ParseJsonU64(message, "userMods"));
+            st->startTick = GetTickCount64();
+            st->SendReady(mainBase, mainSize, excl, umods);
+            return;
+        }
+
+        if (std::strstr(message, "\"stopped\"") != nullptr)
+        {
+            std::string reason = ParseJsonString(message, "reason");
+            st->SetStopReason(reason.empty() ? "Completed" : reason);
+            st->stopRequested.store(true, std::memory_order_release);
+            g_idle_add(QuitLoopIdle, st);
+            return;
+        }
+
+        if (std::strstr(message, "\"error\"") != nullptr || std::strstr(message, "\"log\"") != nullptr)
+        {
+            std::string msg = ParseJsonString(message, "msg");
+            if (msg.empty())
+                msg = message;
+            st->SendLog(msg);
+            return;
+        }
+    }
+
+    std::string BuildAgentScript(uint32_t tid, FridaStalkerMode mode, bool skipSys, uint64_t stopAddr)
+    {
+        char hdr[512]{};
+        std::snprintf(hdr, sizeof(hdr),
+            "const CFG = { tid: %u, compile: %s, skipSys: %s, stopAddr: ptr('0x%llX') };\n",
+            tid,
+            (mode == FridaStalkerMode::Compile) ? "true" : "false",
+            skipSys ? "true" : "false",
+            static_cast<unsigned long long>(stopAddr));
+
+        static const char* kBody = R"JS(
+'use strict';
+
+let g_stopped = false;
+let g_hasStop = !CFG.stopAddr.isNull();
+
+function isSystemPath(p) {
+    if (!p) return false;
+    const low = p.toLowerCase();
+    return low.indexOf('\\windows\\system32\\') !== -1 ||
+           low.indexOf('\\windows\\syswow64\\') !== -1 ||
+           low.indexOf('\\windows\\winsxs\\') !== -1;
+}
+
+function containsAddr(mod, addr) {
+    if (addr.isNull()) return false;
+    return addr.compare(mod.base) >= 0 && addr.compare(mod.base.add(mod.size)) < 0;
+}
+
+function finishTrace(reason) {
+    if (g_stopped) return;
+    g_stopped = true;
+    try {
+        Stalker.unfollow(CFG.tid);
+        Stalker.flush();
+    } catch (e) {
+        send({ t: 'log', msg: '[WARN] Stalker cleanup error: ' + e.message });
+    }
+    send({ t: 'stopped', reason: reason || 'Stopped' });
+}
+
+function waitStopMessage() {
+    recv('stop', () => {
+        finishTrace('Stopped by user');
+    });
+}
+
+(function init() {
+    const mainMod = Process.mainModule;
+    let excluded = 0;
+    let userMods = 0;
+
+    for (const m of Process.enumerateModules()) {
+        const isMain = m.base.equals(mainMod.base);
+        const keepForStop = g_hasStop && containsAddr(m, CFG.stopAddr);
+        if (!isMain && !keepForStop && CFG.skipSys && isSystemPath(m.path)) {
+            try {
+                Stalker.exclude({ base: m.base, size: m.size });
+                excluded++;
+            } catch (e) {
+            }
+        } else {
+            userMods++;
+        }
+    }
+
+    Stalker.trustThreshold = 0;
+    Stalker.queueCapacity = 262144;
+    Stalker.queueDrainInterval = 33;
+
+    const eventsOpt = CFG.compile
+        ? { call: false, ret: false, exec: false, block: false, compile: true }
+        : { call: false, ret: false, exec: false, block: true, compile: false };
+
+    const followOpts = {
+        events: eventsOpt,
+        onReceive(events) {
+            if (events && events.byteLength > 0) {
+                send({ t: 'ev' }, events);
+            }
+        }
+    };
+
+    if (g_hasStop) {
+        followOpts.transform = function (iterator) {
+            let insn;
+            while ((insn = iterator.next()) !== null) {
+                if (!g_stopped && insn.address.equals(CFG.stopAddr)) {
+                    iterator.putCallout(function () {
+                        if (!g_stopped) {
+                            finishTrace('Hit stop address');
+                        }
+                    });
+                }
+                iterator.keep();
+            }
+        };
+    }
+
+    waitStopMessage();
+
+    try {
+        Stalker.follow(CFG.tid, followOpts);
+    } catch (e) {
+        send({ t: 'log', msg: '[ERROR] Stalker.follow(' + CFG.tid + ') failed: ' + e.message });
+        send({ t: 'stopped', reason: 'Stalker.follow failed' });
+        return;
+    }
+
+    send({
+        t: 'ready',
+        mainBase: mainMod.base.toString(),
+        mainSize: mainMod.size,
+        excluded: excluded,
+        userMods: userMods
+    });
+})();
+)JS";
+        return std::string(hdr) + kBody;
+    }
+
+    void PipeReaderThreadProc(HostState* st)
+    {
+        while (!st->stopRequested.load(std::memory_order_acquire))
+        {
+            StalkerFrameHeader hdr{};
+            DWORD got = 0;
+            if (!ReadFile(st->hCtlPipe, &hdr, sizeof(hdr), &got, nullptr) || got != sizeof(hdr))
+            {
+                st->SetStopReason("Control pipe closed");
+                st->stopRequested.store(true, std::memory_order_release);
+                g_idle_add(RequestScriptStopIdle, st);
+                g_idle_add(QuitLoopIdle, st);
+                break;
+            }
+            if (hdr.magic != kStalkerMagic)
+                continue;
+            if (hdr.payloadLen > 0)
+            {
+                std::vector<uint8_t> discard(hdr.payloadLen);
+                DWORD readTotal = 0;
+                while (readTotal < hdr.payloadLen)
+                {
+                    DWORD chunk = 0;
+                    if (!ReadFile(st->hCtlPipe, discard.data() + readTotal, hdr.payloadLen - readTotal, &chunk, nullptr) || chunk == 0)
+                        break;
+                    readTotal += chunk;
+                }
+            }
+            if (hdr.type == static_cast<uint16_t>(StalkerMsgType::Stop))
+            {
+                st->SetStopReason("Stopped by user");
+                st->stopRequested.store(true, std::memory_order_release);
+                g_idle_add(RequestScriptStopIdle, st);
+                // Give JS agent up to 1.5s on the GLib loop to flush remaining Stalker events before forcing quit.
+                g_timeout_add(1500, QuitLoopIdle, st);
+                break;
+            }
+        }
+    }
+}
+
+int main(int argc, char** argv)
+{
+    std::string pipeName;
+    uint32_t targetPid = 0;
+    uint32_t targetTid = 0;
+    FridaStalkerMode mode = FridaStalkerMode::Block;
+    bool skipSys = true;
+    uint64_t stopAddr = 0;
+
+    for (int i = 1; i < argc; ++i)
+    {
+        std::string arg = argv[i];
+        if (arg == "--pipe" && i + 1 < argc)
+            pipeName = argv[++i];
+        else if (arg == "--pid" && i + 1 < argc)
+            targetPid = static_cast<uint32_t>(std::strtoul(argv[++i], nullptr, 0));
+        else if (arg == "--tid" && i + 1 < argc)
+            targetTid = static_cast<uint32_t>(std::strtoul(argv[++i], nullptr, 0));
+        else if (arg == "--mode" && i + 1 < argc)
+        {
+            std::string m = argv[++i];
+            if (m == "compile")
+                mode = FridaStalkerMode::Compile;
+            else
+                mode = FridaStalkerMode::Block;
+        }
+        else if (arg == "--skip-sys" && i + 1 < argc)
+            skipSys = std::atoi(argv[++i]) != 0;
+        else if (arg == "--stop-addr" && i + 1 < argc)
+            stopAddr = std::strtoull(argv[++i], nullptr, 0);
+    }
+
+    if (pipeName.empty() || targetPid == 0 || targetTid == 0)
+    {
+        std::fprintf(stderr, "Usage: TraceStalkerHost --pipe <name> --pid <pid> --tid <tid> [--mode block|compile] [--skip-sys 0|1] [--stop-addr 0x...]\n");
+        return 2;
+    }
+
+    // Separate unidirectional pipes prevent Win32 synchronous ReadFile/WriteFile serialization deadlocks
+    std::string ctlPipeName = pipeName + "_ctl";
+    HANDLE hDataPipe = CreateFileA(
+        pipeName.c_str(),
+        GENERIC_WRITE,
+        0,
+        nullptr,
+        OPEN_EXISTING,
+        FILE_ATTRIBUTE_NORMAL,
+        nullptr);
+    if (hDataPipe == INVALID_HANDLE_VALUE)
+    {
+        std::fprintf(stderr, "Failed to open data pipe '%s' (err=%lu)\n", pipeName.c_str(), GetLastError());
+        return 3;
+    }
+
+    HANDLE hCtlPipe = CreateFileA(
+        ctlPipeName.c_str(),
+        GENERIC_READ,
+        0,
+        nullptr,
+        OPEN_EXISTING,
+        FILE_ATTRIBUTE_NORMAL,
+        nullptr);
+    if (hCtlPipe == INVALID_HANDLE_VALUE)
+    {
+        std::fprintf(stderr, "Failed to open control pipe '%s' (err=%lu)\n", ctlPipeName.c_str(), GetLastError());
+        CloseHandle(hDataPipe);
+        return 3;
+    }
+
+    frida_init();
+
+    HostState st{};
+    st.hDataPipe = hDataPipe;
+    st.hCtlPipe = hCtlPipe;
+    st.isCompileMode.store(mode == FridaStalkerMode::Compile, std::memory_order_relaxed);
+    st.eventTypeMask.store(mode == FridaStalkerMode::Compile ? 16u : 8u, std::memory_order_relaxed);
+    st.loop = g_main_loop_new(nullptr, TRUE);
+
+    std::thread readerThread(PipeReaderThreadProc, &st);
+
+    FridaDeviceManager* manager = frida_device_manager_new();
+    GError* error = nullptr;
+    FridaDevice* localDevice = frida_device_manager_get_device_by_type_sync(
+        manager, FRIDA_DEVICE_TYPE_LOCAL, 5000, nullptr, &error);
+
+    if (error || !localDevice)
+    {
+        std::string msg = std::string("[ERROR] Frida local device unavailable: ") + (error ? error->message : "null");
+        if (error) { g_error_free(error); error = nullptr; }
+        st.SendLog(msg);
+        st.SendStoppedOnce(msg);
+    }
+    else
+    {
+        FridaSession* session = frida_device_attach_sync(localDevice, targetPid, nullptr, nullptr, &error);
+        if (error || !session)
+        {
+            std::string msg = std::string("[ERROR] Frida attach failed: ") + (error ? error->message : "null");
+            if (error) { g_error_free(error); error = nullptr; }
+            st.SendLog(msg);
+            st.SendStoppedOnce(msg);
+        }
+        else
+        {
+            g_signal_connect(session, "detached", G_CALLBACK(OnDetached), &st);
+            if (!frida_session_is_detached(session))
+            {
+                std::string scriptSrc = BuildAgentScript(targetTid, mode, skipSys, stopAddr);
+                FridaScriptOptions* opts = frida_script_options_new();
+                frida_script_options_set_name(opts, "tv_stalker");
+                frida_script_options_set_runtime(opts, FRIDA_SCRIPT_RUNTIME_QJS);
+
+                FridaScript* script = frida_session_create_script_sync(session, scriptSrc.c_str(), opts, nullptr, &error);
+                g_clear_object(&opts);
+
+                if (error || !script)
+                {
+                    std::string msg = std::string("[ERROR] Frida create_script failed: ") + (error ? error->message : "null");
+                    if (error) { g_error_free(error); error = nullptr; }
+                    st.SendLog(msg);
+                    st.SendStoppedOnce(msg);
+                }
+                else
+                {
+                    st.script = script;
+                    g_signal_connect(script, "message", G_CALLBACK(OnMessage), &st);
+
+                    frida_script_load_sync(script, nullptr, &error);
+                    if (error)
+                    {
+                        std::string msg = std::string("[ERROR] Frida script load failed: ") + error->message;
+                        g_error_free(error);
+                        error = nullptr;
+                        st.SendLog(msg);
+                        st.SendStoppedOnce(msg);
+                    }
+                    else
+                    {
+                        if (g_main_loop_is_running(st.loop))
+                            g_main_loop_run(st.loop);
+                    }
+
+                    st.script = nullptr;
+                    if (!frida_session_is_detached(session))
+                        frida_script_unload_sync(script, nullptr, nullptr);
+                    frida_unref(script);
+                }
+            }
+            if (!frida_session_is_detached(session))
+                frida_session_detach_sync(session, nullptr, nullptr);
+            frida_unref(session);
+        }
+        frida_unref(localDevice);
+    }
+
+    st.SendStoppedOnce(st.GetStopReason());
+    st.stopRequested.store(true, std::memory_order_release);
+
+    frida_device_manager_close_sync(manager, nullptr, nullptr);
+    frida_unref(manager);
+
+    // Unblock reader thread cleanly before joining
+    CancelSynchronousIo(readerThread.native_handle());
+    CloseHandle(hCtlPipe);
+    st.hCtlPipe = INVALID_HANDLE_VALUE;
+    if (readerThread.joinable())
+        readerThread.join();
+
+    {
+        std::lock_guard lock(st.pipeWriteMutex);
+        CloseHandle(hDataPipe);
+        st.hDataPipe = INVALID_HANDLE_VALUE;
+    }
+
+    g_main_loop_unref(st.loop);
+    return 0;
+}
