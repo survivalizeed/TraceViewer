@@ -27,6 +27,7 @@ namespace tvbridge
         bool skipSystemDlls = true;
         FridaStalkerMode mode = FridaStalkerMode::Block;
         bool sampleMode = false; // If true, skips TraceStart/BranchBatch streaming and invokes onSampleDone
+        bool manageBreakpoints = true; // Temporarily disables x64dbg BPs and converts them to Stalker stop triggers
         std::function<void(IptSampleResult&&)> onSampleDone;
     };
 
@@ -69,6 +70,15 @@ namespace tvbridge
             }
         };
 
+        struct SavedBp
+        {
+            BPXTYPE type = bp_normal;
+            std::string mod;
+            uint32_t rva = 0;
+            bool hasMod = false;
+            duint fallbackAddr = 0;
+        };
+
         struct SessionState
         {
             uint32_t sessionId = 0;
@@ -81,6 +91,8 @@ namespace tvbridge
             bool sampleMode = false;
             FridaStalkerMode mode = FridaStalkerMode::Block;
             std::function<void(IptSampleResult&&)> onSampleDone;
+            std::vector<SavedBp> savedBps;
+            std::vector<uint64_t> stopAddresses;
 
             HANDLE hDataPipe = INVALID_HANDLE_VALUE; // Host -> Plugin (inbound)
             HANDLE hCtlPipe = INVALID_HANDLE_VALUE;  // Plugin -> Host (outbound)
@@ -114,6 +126,8 @@ namespace tvbridge
         void SendStatusLog(const std::string& text);
         bool SendHostStop(SessionState& st);
         void ResumeTargetThreadIfSuspended(SessionState& st);
+        void SaveAndDisableBreakpoints(SessionState& st, const std::vector<CachedModule>& mods, uint64_t startRip, uint64_t explicitStopAddr);
+        void RestoreSavedBreakpoints(SessionState& st);
         void CleanupSessionHandles(SessionState& st);
         size_t ReadMemoryCached(SessionState& st, uint64_t ip, uint8_t* dst, size_t maxLen);
         uint64_t FindLastInstructionIp(SessionState& st, uint64_t startIp, uint64_t endIp);

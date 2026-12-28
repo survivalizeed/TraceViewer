@@ -1571,6 +1571,12 @@ namespace
         return ok;
     }
 
+    __declspec(noinline) static void ChildStalkerStopMarker()
+    {
+        volatile uint32_t touch = 0x5A5AA5A5u;
+        (void)touch;
+    }
+
     int RunChildStalkerWorkload()
     {
         // Signal readiness after Windows loader (ntdll/kernel32) is fully initialized
@@ -1595,13 +1601,15 @@ namespace
                 sink ^= static_cast<uint64_t>(i + 13);
             else
                 sink += (sink >> 3) + 1;
+            if (i == 20000)
+                ChildStalkerStopMarker();
             if ((i & 4095) == 0)
                 Sleep(1);
         }
         return (sink != 0) ? 0 : 1;
     }
 
-    bool TestFridaStalkerHostE2E()
+    bool TestFridaStalkerHostE2E(bool useStopTrigger = false)
     {
         std::wstring exeDir = GetExeDirW();
         std::wstring hostExe = exeDir + L"TraceStalkerHost.exe";
@@ -1639,10 +1647,16 @@ namespace
         // Suspend after loader initialization (mirrors x64dbg paused on a real target thread!)
         SuspendThread(cpi.hThread);
 
+        // Same image RVA because AgentSelfTest spawns itself; compute ASLR-safe stop address from remote main base?
+        // Actually in Windows same-boot sessions exe base matches our own module handle; verify against Ready mainBase too.
+        uint64_t selfBase = reinterpret_cast<uint64_t>(GetModuleHandleW(nullptr));
+        uint64_t stopRva = reinterpret_cast<uint64_t>(&ChildStalkerStopMarker) - selfBase;
+        uint64_t expectedStopAddr = useStopTrigger ? (selfBase + stopRva) : 0;
+
         wchar_t pipeName[128]{};
         wchar_t ctlPipeName[144]{};
         std::swprintf(pipeName, sizeof(pipeName) / sizeof(wchar_t),
-            L"\\\\.\\pipe\\TraceViewerStalkerSelfTest_%lu", GetCurrentProcessId());
+            L"\\\\.\\pipe\\TraceViewerStalkerSelfTest_%lu_%d", GetCurrentProcessId(), useStopTrigger ? 2 : 1);
         std::swprintf(ctlPipeName, sizeof(ctlPipeName) / sizeof(wchar_t),
             L"%s_ctl", pipeName);
         HANDLE hDataPipe = CreateNamedPipeW(pipeName, PIPE_ACCESS_INBOUND,
@@ -1661,9 +1675,19 @@ namespace
         }
 
         wchar_t hostCmd[1024]{};
-        std::swprintf(hostCmd, sizeof(hostCmd) / sizeof(wchar_t),
-            L"\"%s\" --pipe \"%s\" --pid %lu --tid %lu --mode compile --skip-sys 1 --stop-addr 0x0",
-            hostExe.c_str(), pipeName, cpi.dwProcessId, cpi.dwThreadId);
+        if (useStopTrigger)
+        {
+            std::swprintf(hostCmd, sizeof(hostCmd) / sizeof(wchar_t),
+                L"\"%s\" --pipe \"%s\" --pid %lu --tid %lu --mode block --skip-sys 1 --stop-addrs \"0x%llX\"",
+                hostExe.c_str(), pipeName, cpi.dwProcessId, cpi.dwThreadId,
+                static_cast<unsigned long long>(expectedStopAddr));
+        }
+        else
+        {
+            std::swprintf(hostCmd, sizeof(hostCmd) / sizeof(wchar_t),
+                L"\"%s\" --pipe \"%s\" --pid %lu --tid %lu --mode compile --skip-sys 1 --stop-addr 0x0",
+                hostExe.c_str(), pipeName, cpi.dwProcessId, cpi.dwThreadId);
+        }
 
         STARTUPINFOW hsi{};
         hsi.cb = sizeof(hsi);
@@ -1706,6 +1730,7 @@ namespace
         bool connected = dataConn && ctlConn;
         bool gotReady = false;
         bool gotStopped = false;
+        std::string stopReason;
         uint32_t excludedDlls = 0;
         uint64_t eventsSeen = 0;
         uint64_t validUserSpans = 0;
@@ -1773,6 +1798,13 @@ namespace
             }
             else if (type == tvbridge::StalkerMsgType::Stopped)
             {
+                if (payload.size() >= 10)
+                {
+                    uint16_t rlen = 0;
+                    std::memcpy(&rlen, payload.data() + 8, 2);
+                    if (10u + rlen <= payload.size() && rlen > 0)
+                        stopReason.assign(reinterpret_cast<const char*>(payload.data() + 10), rlen);
+                }
                 gotStopped = true;
                 break;
             }
@@ -1798,11 +1830,14 @@ namespace
         CloseHandle(cpi.hThread);
         CloseHandle(cpi.hProcess);
 
-        bool ok = connected && gotReady && gotStopped && eventsSeen > 0 && validUserSpans > 0 && excludedDlls > 0 && childExit == 0;
-        std::printf("  [%s] TraceStalkerHost.exe E2E (compile, FSH1 pipe): ready=%d, stopped=%d, events=%llu, userSpans=%llu, excludedSysDlls=%u, childExit=%lu\n",
+        bool reasonOk = !useStopTrigger || (stopReason.rfind("Hit stop address", 0) == 0);
+        bool ok = connected && gotReady && gotStopped && reasonOk && eventsSeen > 0 && validUserSpans > 0 && excludedDlls > 0 && childExit == 0;
+        std::printf("  [%s] TraceStalkerHost.exe E2E (%s): ready=%d, stopped=%d, reason='%s', events=%llu, userSpans=%llu, excludedSysDlls=%u, childExit=%lu\n",
             ok ? "PASS" : "FAIL",
+            useStopTrigger ? "block + --stop-addrs" : "compile, FSH1 pipe",
             gotReady ? 1 : 0,
             gotStopped ? 1 : 0,
+            stopReason.c_str(),
             static_cast<unsigned long long>(eventsSeen),
             static_cast<unsigned long long>(validUserSpans),
             excludedDlls,
@@ -1868,7 +1903,11 @@ int main(int argc, char** argv)
         ++failures;
 
     std::printf("[SELF-TEST 6] TraceStalkerHost.exe live Frida Stalker E2E (FSH1 pipe)...\n");
-    if (!TestFridaStalkerHostE2E())
+    if (!TestFridaStalkerHostE2E(false))
+        ++failures;
+
+    std::printf("[SELF-TEST 7] TraceStalkerHost.exe block mode + --stop-addrs trigger E2E...\n");
+    if (!TestFridaStalkerHostE2E(true))
         ++failures;
 
     std::printf("\nAGENT SELF-TEST FAILURES: %d\n", failures);

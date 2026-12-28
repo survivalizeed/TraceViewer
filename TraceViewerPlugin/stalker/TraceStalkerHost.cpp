@@ -298,21 +298,37 @@ namespace
         }
     }
 
-    std::string BuildAgentScript(uint32_t tid, FridaStalkerMode mode, bool skipSys, uint64_t stopAddr)
+    std::string BuildAgentScript(uint32_t tid, FridaStalkerMode mode, bool skipSys, const std::vector<uint64_t>& stopAddrs)
     {
-        char hdr[512]{};
+        std::string stopListJs = "[";
+        for (size_t i = 0; i < stopAddrs.size(); ++i)
+        {
+            if (stopAddrs[i] == 0)
+                continue;
+            if (stopListJs.size() > 1)
+                stopListJs += ", ";
+            char addrBuf[32]{};
+            std::snprintf(addrBuf, sizeof(addrBuf), "'0x%llX'", static_cast<unsigned long long>(stopAddrs[i]));
+            stopListJs += addrBuf;
+        }
+        stopListJs += "]";
+
+        char hdr[128]{};
         std::snprintf(hdr, sizeof(hdr),
-            "const CFG = { tid: %u, compile: %s, skipSys: %s, stopAddr: ptr('0x%llX') };\n",
+            "const CFG = { tid: %u, compile: %s, skipSys: %s, stopAddrs: ",
             tid,
             (mode == FridaStalkerMode::Compile) ? "true" : "false",
-            skipSys ? "true" : "false",
-            static_cast<unsigned long long>(stopAddr));
+            skipSys ? "true" : "false");
+
+        std::string prefix = std::string(hdr) + stopListJs + " };\n";
 
         static const char* kBody = R"JS(
 'use strict';
 
 let g_stopped = false;
-let g_hasStop = !CFG.stopAddr.isNull();
+const g_stopPtrs = CFG.stopAddrs.map(a => ptr(a)).filter(p => !p.isNull());
+const g_stopSet = new Set(g_stopPtrs.map(p => p.toString()));
+const g_hasStop = g_stopSet.size > 0;
 
 function isSystemPath(p) {
     if (!p) return false;
@@ -322,9 +338,14 @@ function isSystemPath(p) {
            low.indexOf('\\windows\\winsxs\\') !== -1;
 }
 
-function containsAddr(mod, addr) {
-    if (addr.isNull()) return false;
-    return addr.compare(mod.base) >= 0 && addr.compare(mod.base.add(mod.size)) < 0;
+function containsAnyStop(mod) {
+    if (!g_hasStop) return false;
+    const modEnd = mod.base.add(mod.size);
+    for (const p of g_stopPtrs) {
+        if (p.compare(mod.base) >= 0 && p.compare(modEnd) < 0)
+            return true;
+    }
+    return false;
 }
 
 function finishTrace(reason) {
@@ -352,7 +373,7 @@ function waitStopMessage() {
 
     for (const m of Process.enumerateModules()) {
         const isMain = m.base.equals(mainMod.base);
-        const keepForStop = g_hasStop && containsAddr(m, CFG.stopAddr);
+        const keepForStop = g_hasStop && containsAnyStop(m);
         if (!isMain && !keepForStop && CFG.skipSys && isSystemPath(m.path)) {
             try {
                 Stalker.exclude({ base: m.base, size: m.size });
@@ -385,12 +406,15 @@ function waitStopMessage() {
         followOpts.transform = function (iterator) {
             let insn;
             while ((insn = iterator.next()) !== null) {
-                if (!g_stopped && insn.address.equals(CFG.stopAddr)) {
-                    iterator.putCallout(function () {
-                        if (!g_stopped) {
-                            finishTrace('Hit stop address');
-                        }
-                    });
+                if (!g_stopped) {
+                    const addrStr = insn.address.toString();
+                    if (g_stopSet.has(addrStr)) {
+                        iterator.putCallout(function () {
+                            if (!g_stopped) {
+                                finishTrace('Hit stop address ' + addrStr);
+                            }
+                        });
+                    }
                 }
                 iterator.keep();
             }
@@ -416,7 +440,7 @@ function waitStopMessage() {
     });
 })();
 )JS";
-        return std::string(hdr) + kBody;
+        return prefix + kBody;
     }
 
     void PipeReaderThreadProc(HostState* st)
@@ -467,7 +491,18 @@ int main(int argc, char** argv)
     uint32_t targetTid = 0;
     FridaStalkerMode mode = FridaStalkerMode::Block;
     bool skipSys = true;
-    uint64_t stopAddr = 0;
+    std::vector<uint64_t> stopAddrs;
+
+    auto addStopAddr = [&](uint64_t addr) {
+        if (addr == 0)
+            return;
+        for (uint64_t existing : stopAddrs)
+        {
+            if (existing == addr)
+                return;
+        }
+        stopAddrs.push_back(addr);
+    };
 
     for (int i = 1; i < argc; ++i)
     {
@@ -489,7 +524,22 @@ int main(int argc, char** argv)
         else if (arg == "--skip-sys" && i + 1 < argc)
             skipSys = std::atoi(argv[++i]) != 0;
         else if (arg == "--stop-addr" && i + 1 < argc)
-            stopAddr = std::strtoull(argv[++i], nullptr, 0);
+            addStopAddr(std::strtoull(argv[++i], nullptr, 0));
+        else if (arg == "--stop-addrs" && i + 1 < argc)
+        {
+            std::string csv = argv[++i];
+            size_t pos = 0;
+            while (pos < csv.size())
+            {
+                size_t comma = csv.find(',', pos);
+                std::string tok = (comma == std::string::npos) ? csv.substr(pos) : csv.substr(pos, comma - pos);
+                if (!tok.empty())
+                    addStopAddr(std::strtoull(tok.c_str(), nullptr, 0));
+                if (comma == std::string::npos)
+                    break;
+                pos = comma + 1;
+            }
+        }
     }
 
     if (pipeName.empty() || targetPid == 0 || targetTid == 0)
@@ -567,7 +617,7 @@ int main(int argc, char** argv)
             g_signal_connect(session, "detached", G_CALLBACK(OnDetached), &st);
             if (!frida_session_is_detached(session))
             {
-                std::string scriptSrc = BuildAgentScript(targetTid, mode, skipSys, stopAddr);
+                std::string scriptSrc = BuildAgentScript(targetTid, mode, skipSys, stopAddrs);
                 FridaScriptOptions* opts = frida_script_options_new();
                 frida_script_options_set_name(opts, "tv_stalker");
                 frida_script_options_set_runtime(opts, FRIDA_SCRIPT_RUNTIME_QJS);

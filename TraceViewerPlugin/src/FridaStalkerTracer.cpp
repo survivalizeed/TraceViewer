@@ -4,6 +4,7 @@
 #include "_scriptapi_debug.h"
 
 #include <algorithm>
+#include <cctype>
 #include <cstdio>
 #include <cstring>
 
@@ -277,6 +278,142 @@ namespace tvbridge
         return WriteAll(st.hCtlPipe, &hdr, sizeof(hdr));
     }
 
+    void FridaStalkerTracer::SaveAndDisableBreakpoints(
+        SessionState& st,
+        const std::vector<CachedModule>& mods,
+        uint64_t startRip,
+        uint64_t explicitStopAddr)
+    {
+        st.savedBps.clear();
+        st.stopAddresses.clear();
+
+        auto addStopAddr = [&](uint64_t addr) {
+            if (addr == 0)
+                return;
+            for (uint64_t existing : st.stopAddresses)
+            {
+                if (existing == addr)
+                    return;
+            }
+            st.stopAddresses.push_back(addr);
+        };
+
+        addStopAddr(explicitStopAddr);
+
+        auto findMod = [&](duint addr) -> const CachedModule* {
+            if (mods.empty())
+                return nullptr;
+            auto it = std::upper_bound(mods.begin(), mods.end(), addr,
+                [](duint a, const CachedModule& m) { return a < m.base; });
+            if (it == mods.begin())
+                return nullptr;
+            --it;
+            return (addr >= it->base && addr < it->end) ? &(*it) : nullptr;
+        };
+
+        const BPXTYPE types[] = { bp_normal, bp_hardware, bp_memory };
+        for (BPXTYPE t : types)
+        {
+            BPMAP bpmap{};
+            if (DbgGetBpList(t, &bpmap) > 0 && bpmap.bp)
+            {
+                for (int i = 0; i < bpmap.count; ++i)
+                {
+                    if (!bpmap.bp[i].enabled)
+                        continue;
+
+                    duint bpAddr = bpmap.bp[i].addr;
+                    SavedBp sb{};
+                    sb.type = t;
+                    sb.fallbackAddr = bpAddr;
+                    if (const CachedModule* mod = findMod(bpAddr))
+                    {
+                        sb.hasMod = true;
+                        sb.mod = mod->name;
+                        sb.rva = static_cast<uint32_t>(bpAddr - mod->base);
+                    }
+                    st.savedBps.push_back(sb);
+
+                    // Convert non-start execution breakpoints into Stalker transform stop triggers
+                    // so Frida never copies INT3 (0xCC) into its JIT cache or triggers x64dbg trap-flag conflicts.
+                    if ((t == bp_normal || t == bp_hardware) && bpAddr != static_cast<duint>(startRip))
+                        addStopAddr(static_cast<uint64_t>(bpAddr));
+
+                    char cmd[64]{};
+                    if (t == bp_normal)
+                        std::snprintf(cmd, sizeof(cmd), "bd 0x%llX", static_cast<unsigned long long>(bpAddr));
+                    else if (t == bp_hardware)
+                        std::snprintf(cmd, sizeof(cmd), "bphd 0x%llX", static_cast<unsigned long long>(bpAddr));
+                    else
+                        std::snprintf(cmd, sizeof(cmd), "bpmd 0x%llX", static_cast<unsigned long long>(bpAddr));
+                    DbgCmdExecDirect(cmd);
+                }
+                BridgeFree(bpmap.bp);
+            }
+        }
+
+        if (!st.savedBps.empty())
+        {
+            _plugin_logprintf("[TraceViewerPlugin] Frida Stalker: temporarily disabled %zu x64dbg breakpoint(s) (%zu stop trigger(s) moved to Stalker).\n",
+                st.savedBps.size(), st.stopAddresses.size());
+        }
+    }
+
+    void FridaStalkerTracer::RestoreSavedBreakpoints(SessionState& st)
+    {
+        if (st.savedBps.empty() || !DbgIsDebugging())
+            return;
+
+        m_moduleCache.Refresh();
+        auto mods = m_moduleCache.GetAllModules();
+        auto resolveModRva = [&](const std::string& name, uint32_t rva) -> duint {
+            std::string want = name;
+            for (char& c : want) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+            for (const auto& m : mods)
+            {
+                std::string have = m.name;
+                for (char& c : have) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+                if (have == want)
+                    return m.base + rva;
+            }
+            return 0;
+        };
+
+        size_t restored = 0;
+        for (const auto& sb : st.savedBps)
+        {
+            duint addr = sb.hasMod ? resolveModRva(sb.mod, sb.rva) : sb.fallbackAddr;
+            if (addr == 0)
+                continue;
+
+            char cmd[64]{};
+            if (sb.type == bp_normal)
+            {
+                if ((DbgGetBpxTypeAt(addr) & bp_normal) == 0)
+                    std::snprintf(cmd, sizeof(cmd), "bp 0x%llX", static_cast<unsigned long long>(addr));
+                else
+                    std::snprintf(cmd, sizeof(cmd), "be 0x%llX", static_cast<unsigned long long>(addr));
+            }
+            else if (sb.type == bp_hardware)
+            {
+                if ((DbgGetBpxTypeAt(addr) & bp_hardware) == 0)
+                    std::snprintf(cmd, sizeof(cmd), "bph 0x%llX, x", static_cast<unsigned long long>(addr));
+                else
+                    std::snprintf(cmd, sizeof(cmd), "bphe 0x%llX", static_cast<unsigned long long>(addr));
+            }
+            else
+            {
+                std::snprintf(cmd, sizeof(cmd), "bpme 0x%llX", static_cast<unsigned long long>(addr));
+            }
+            if (DbgCmdExecDirect(cmd))
+                ++restored;
+        }
+
+        _plugin_logprintf("[TraceViewerPlugin] Frida Stalker: restored %zu/%zu x64dbg breakpoint(s).\n",
+            restored, st.savedBps.size());
+        st.savedBps.clear();
+    }
+
     void FridaStalkerTracer::CleanupSessionHandles(SessionState& st)
     {
         ResumeTargetThreadIfSuspended(st);
@@ -391,7 +528,72 @@ namespace tvbridge
             return false;
         }
 
-        // Snapshot executable pages of all user modules (same strategy as IptTracer)
+        // Create separate unidirectional pipes (prevents Win32 synchronous ReadFile/WriteFile deadlock)
+        wchar_t pipeNameW[128]{};
+        wchar_t ctlPipeNameW[144]{};
+        std::swprintf(pipeNameW, sizeof(pipeNameW) / sizeof(wchar_t),
+            L"\\\\.\\pipe\\TraceViewerStalker_%u_%u", pid, sessionId);
+        std::swprintf(ctlPipeNameW, sizeof(ctlPipeNameW) / sizeof(wchar_t),
+            L"%s_ctl", pipeNameW);
+        HANDLE hDataPipe = CreateNamedPipeW(
+            pipeNameW,
+            PIPE_ACCESS_INBOUND,
+            PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT,
+            1,
+            0,
+            512 * 1024,
+            10000,
+            nullptr);
+        HANDLE hCtlPipe = CreateNamedPipeW(
+            ctlPipeNameW,
+            PIPE_ACCESS_OUTBOUND,
+            PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT,
+            1,
+            16 * 1024,
+            0,
+            10000,
+            nullptr);
+        if (hDataPipe == INVALID_HANDLE_VALUE || hCtlPipe == INVALID_HANDLE_VALUE)
+        {
+            _plugin_logprintf("[TraceViewerPlugin] Frida Stalker: failed to create host pipes (err=%lu).\n", GetLastError());
+            if (hDataPipe != INVALID_HANDLE_VALUE) CloseHandle(hDataPipe);
+            if (hCtlPipe != INVALID_HANDLE_VALUE) CloseHandle(hCtlPipe);
+            if (ownsThread && hTargetThread) CloseHandle(hTargetThread);
+            if (ownsProc && hTargetProc) CloseHandle(hTargetProc);
+            return false;
+        }
+
+        auto st = std::make_shared<SessionState>();
+        st->sessionId = sessionId;
+        st->targetPid = pid;
+        st->targetTid = tid;
+        st->startRip = startRip;
+        st->stopAddress = config.stopAddress;
+        st->traceStartTick = GetTickCount64();
+        st->skipSystemDlls = config.skipSystemDlls;
+        st->sampleMode = config.sampleMode;
+        st->mode = config.mode;
+        st->onSampleDone = config.onSampleDone;
+        st->hDataPipe = hDataPipe;
+        st->hCtlPipe = hCtlPipe;
+        st->hTargetProc = hTargetProc;
+        st->ownsTargetProc = ownsProc;
+        st->hTargetThread = hTargetThread;
+        st->ownsTargetThread = ownsThread;
+        st->modules = allModules;
+
+        // Disable x64dbg software/hardware BPs BEFORE snapshotting code bytes and launching Frida Stalker
+        // so Stalker never copies INT3 (0xCC) into its RWX code cache or collides with startRip step-over.
+        if (config.manageBreakpoints)
+        {
+            SaveAndDisableBreakpoints(*st, allModules, startRip, config.stopAddress);
+        }
+        else if (config.stopAddress != 0)
+        {
+            st->stopAddresses.push_back(config.stopAddress);
+        }
+
+        // Snapshot executable pages of all user modules (clean bytes, zero INT3 patches!)
         MemorySnapshot snap{};
         std::vector<const CachedModule*> snapOrder;
         for (const auto& m : allModules)
@@ -470,62 +672,35 @@ namespace tvbridge
         }
         std::sort(snap.segments.begin(), snap.segments.end(),
             [](const SnapshotSegment& a, const SnapshotSegment& b) { return a.baseAddress < b.baseAddress; });
+        st->snapshot = std::move(snap);
 
-        // Create separate unidirectional pipes (prevents Win32 synchronous ReadFile/WriteFile deadlock)
-        wchar_t pipeNameW[128]{};
-        wchar_t ctlPipeNameW[144]{};
-        std::swprintf(pipeNameW, sizeof(pipeNameW) / sizeof(wchar_t),
-            L"\\\\.\\pipe\\TraceViewerStalker_%u_%u", pid, sessionId);
-        std::swprintf(ctlPipeNameW, sizeof(ctlPipeNameW) / sizeof(wchar_t),
-            L"%s_ctl", pipeNameW);
-        HANDLE hDataPipe = CreateNamedPipeW(
-            pipeNameW,
-            PIPE_ACCESS_INBOUND,
-            PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT,
-            1,
-            0,
-            512 * 1024,
-            10000,
-            nullptr);
-        HANDLE hCtlPipe = CreateNamedPipeW(
-            ctlPipeNameW,
-            PIPE_ACCESS_OUTBOUND,
-            PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT,
-            1,
-            16 * 1024,
-            0,
-            10000,
-            nullptr);
-        if (hDataPipe == INVALID_HANDLE_VALUE || hCtlPipe == INVALID_HANDLE_VALUE)
+        // Build comma-separated stop-address list for TraceStalkerHost.exe
+        std::wstring stopAddrsCsv;
+        for (size_t i = 0; i < st->stopAddresses.size(); ++i)
         {
-            _plugin_logprintf("[TraceViewerPlugin] Frida Stalker: failed to create host pipes (err=%lu).\n", GetLastError());
-            if (hDataPipe != INVALID_HANDLE_VALUE) CloseHandle(hDataPipe);
-            if (hCtlPipe != INVALID_HANDLE_VALUE) CloseHandle(hCtlPipe);
-            if (ownsThread && hTargetThread) CloseHandle(hTargetThread);
-            if (ownsProc && hTargetProc) CloseHandle(hTargetProc);
-            return false;
+            if (i > 0) stopAddrsCsv += L",";
+            wchar_t ab[32]{};
+            std::swprintf(ab, sizeof(ab) / sizeof(wchar_t), L"0x%llX", static_cast<unsigned long long>(st->stopAddresses[i]));
+            stopAddrsCsv += ab;
         }
 
         // Launch TraceStalkerHost.exe hidden
-        wchar_t cmdLine[1024]{};
-        std::swprintf(cmdLine, sizeof(cmdLine) / sizeof(wchar_t),
-            L"\"%s\" --pipe \"%s\" --pid %u --tid %u --mode %hs --skip-sys %d --stop-addr 0x%llX",
-            hostExe.c_str(),
-            pipeNameW,
-            pid,
-            tid,
-            FridaStalkerModeCli(config.mode),
-            config.skipSystemDlls ? 1 : 0,
-            static_cast<unsigned long long>(config.stopAddress));
+        std::wstring cmdLine = L"\"" + hostExe + L"\" --pipe \"" + pipeNameW + L"\" --pid " +
+            std::to_wstring(pid) + L" --tid " + std::to_wstring(tid) +
+            L" --mode " + ((config.mode == FridaStalkerMode::Compile) ? L"compile" : L"block") +
+            L" --skip-sys " + (config.skipSystemDlls ? L"1" : L"0");
+        if (!stopAddrsCsv.empty())
+            cmdLine += L" --stop-addrs \"" + stopAddrsCsv + L"\"";
 
         STARTUPINFOW si{};
         si.cb = sizeof(si);
         PROCESS_INFORMATION pi{};
-        if (!CreateProcessW(hostExe.c_str(), cmdLine, nullptr, nullptr, FALSE,
+        if (!CreateProcessW(hostExe.c_str(), cmdLine.data(), nullptr, nullptr, FALSE,
                 CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi))
         {
             DWORD err = GetLastError();
             _plugin_logprintf("[TraceViewerPlugin] Frida Stalker: failed to launch TraceStalkerHost.exe (err=%lu).\n", err);
+            RestoreSavedBreakpoints(*st);
             CloseHandle(hDataPipe);
             CloseHandle(hCtlPipe);
             if (ownsThread && hTargetThread) CloseHandle(hTargetThread);
@@ -533,27 +708,7 @@ namespace tvbridge
             return false;
         }
         CloseHandle(pi.hThread);
-
-        auto st = std::make_shared<SessionState>();
-        st->sessionId = sessionId;
-        st->targetPid = pid;
-        st->targetTid = tid;
-        st->startRip = startRip;
-        st->stopAddress = config.stopAddress;
-        st->traceStartTick = GetTickCount64();
-        st->skipSystemDlls = config.skipSystemDlls;
-        st->sampleMode = config.sampleMode;
-        st->mode = config.mode;
-        st->onSampleDone = config.onSampleDone;
-        st->hDataPipe = hDataPipe;
-        st->hCtlPipe = hCtlPipe;
         st->hHostProc = pi.hProcess;
-        st->hTargetProc = hTargetProc;
-        st->ownsTargetProc = ownsProc;
-        st->hTargetThread = hTargetThread;
-        st->ownsTargetThread = ownsThread;
-        st->snapshot = std::move(snap);
-        st->modules = std::move(allModules);
 
         // Hold target thread at startRip while x64dbg runs so Frida's injector thread can attach cleanly
         // without missing a single instruction of targetTid.
@@ -867,10 +1022,29 @@ namespace tvbridge
                 m_activeSession.reset();
         }
 
-        // If Stalker stopped itself on Hit stop address, pause debuggee cleanly so user / tvfsset lands paused.
-        if (wasStillTracing && DbgIsDebugging() && DbgIsRunning() && stopReason == "Hit stop address")
+        // If Stalker stopped itself on a stop address, pause debuggee cleanly so user / tvfsset lands paused.
+        bool hitStopAddr = (stopReason.rfind("Hit stop address", 0) == 0);
+        uint64_t hitAddr = 0;
+        if (hitStopAddr && stopReason.size() > 17)
+        {
+            hitAddr = std::strtoull(stopReason.c_str() + 17, nullptr, 0);
+        }
+
+        if (wasStillTracing && DbgIsDebugging() && DbgIsRunning() && hitStopAddr)
         {
             Script::Debug::Pause();
+            uint64_t deadline = GetTickCount64() + 1500;
+            while (DbgIsDebugging() && DbgIsRunning() && GetTickCount64() < deadline)
+                Sleep(10);
+        }
+
+        if (!st->savedBps.empty())
+            RestoreSavedBreakpoints(*st);
+
+        if (hitStopAddr && hitAddr != 0 && DbgIsDebugging() && !DbgIsRunning() && !st->sampleMode)
+        {
+            duint cip = DbgValFromString("cip");
+            GuiDisasmAt(static_cast<duint>(hitAddr), cip);
         }
 
         CleanupSessionHandles(*st);
