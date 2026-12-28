@@ -47,7 +47,6 @@ add_library(TraceViewerPlugin SHARED
     src/PipeClient.cpp
     src/FastTracer.h
     src/FastTracer.cpp
-    src/IptHelpers.h
     src/IptTracer.h
     src/IptTracer.cpp
     src/PtSetRecorder.h
@@ -135,7 +134,6 @@ endif()
 add_executable(AgentSelfTest
     test/AgentSelfTest.cpp
     src/AgentShared.h
-    src/IptHelpers.h
     src/X64Decoder.h
 )
 

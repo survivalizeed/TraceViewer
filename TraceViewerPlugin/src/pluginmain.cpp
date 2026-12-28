@@ -3,7 +3,6 @@
 #include "AgentHost.h"
 #include "BridgeProtocol.h"
 #include "FastTracer.h"
-#include "IptHelpers.h"
 #include "IptTracer.h"
 #include "ModuleCache.h"
 #include "PipeClient.h"
@@ -47,13 +46,11 @@ namespace
         MENU_RECONNECT = 12,
         MENU_SET_IPT_BUF = 14,
         MENU_TRACE_START_PTSET = 15,
-        MENU_CYCLE_IPT_FILTER = 16,
     };
 
     uint32_t g_cfgMaxSteps = 0; // 0 = Unlimited
     uint64_t g_cfgStopAddr = 0;
-    uint32_t g_cfgIptBufMb = 0; // 0 = Auto (up to 256 MB total across threads; 512 MB hard cap)
-    tvbridge::IptIpFilterMode g_cfgIptIpFilterMode = tvbridge::IptIpFilterMode::AutoUserModules;
+    uint32_t g_cfgIptBufMb = 0; // 0 = Auto (up to ~384 MB total across threads)
     bool g_cfgSkipSystemDlls = true;
     bool g_cfgSkipNonMain = false;
     bool g_cfgCaptureStrings = true;
@@ -267,14 +264,7 @@ namespace
         if (BridgeSettingGetUint(SETTING_SECTION, "CaptureXmm", &val))
             g_cfgCaptureXmm = (val != 0);
         if (BridgeSettingGetUint(SETTING_SECTION, "IptBufferMb", &val))
-            g_cfgIptBufMb = static_cast<uint32_t>(std::min<duint>(val, tvbridge::kIptMaxManualBufferMb));
-        if (BridgeSettingGetUint(SETTING_SECTION, "IptIpFilterMode", &val))
-        {
-            if (val <= static_cast<duint>(tvbridge::IptIpFilterMode::Off))
-                g_cfgIptIpFilterMode = static_cast<tvbridge::IptIpFilterMode>(val);
-            else
-                g_cfgIptIpFilterMode = tvbridge::IptIpFilterMode::AutoUserModules;
-        }
+            g_cfgIptBufMb = static_cast<uint32_t>(val);
     }
 
     void SaveSettings()
@@ -285,7 +275,6 @@ namespace
         BridgeSettingSetUint(SETTING_SECTION, "CaptureStrings", g_cfgCaptureStrings ? 1 : 0);
         BridgeSettingSetUint(SETTING_SECTION, "CaptureXmm", g_cfgCaptureXmm ? 1 : 0);
         BridgeSettingSetUint(SETTING_SECTION, "IptBufferMb", g_cfgIptBufMb);
-        BridgeSettingSetUint(SETTING_SECTION, "IptIpFilterMode", static_cast<duint>(g_cfgIptIpFilterMode));
     }
 
     void RefreshMenuLabels()
@@ -308,9 +297,6 @@ namespace
         else
             std::snprintf(buf, sizeof(buf), "Set Intel PT Buffer/Thread (Current: %u MB)...", g_cfgIptBufMb);
         _plugin_menuentrysetname(g_pluginHandle, MENU_SET_IPT_BUF, buf);
-
-        std::snprintf(buf, sizeof(buf), "Intel PT IP Filter: %s", tvbridge::IptIpFilterModeName(g_cfgIptIpFilterMode));
-        _plugin_menuentrysetname(g_pluginHandle, MENU_CYCLE_IPT_FILTER, buf);
 
         _plugin_menuentrysetchecked(g_pluginHandle, MENU_TOGGLE_SKIP_SYS, g_cfgSkipSystemDlls);
         _plugin_menuentrysetchecked(g_pluginHandle, MENU_TOGGLE_MAIN_ONLY, g_cfgSkipNonMain);
@@ -483,9 +469,17 @@ namespace
         }
     }
 
-    void StartIntelPtTrace(uint64_t stopAddr, uint8_t topaPagesPow2 = tvbridge::kIptDefaultAutoMaxPow2,
-                           bool autoScaleBuffer = true,
-                           tvbridge::IptIpFilterMode ipFilterMode = tvbridge::IptIpFilterMode::AutoUserModules)
+    uint8_t MbToTopaPow2(uint32_t mb)
+    {
+        if (mb >= 16) return 12; // max 16 MB/thread (further clamped to <=256 MB total)
+        if (mb >= 8)  return 11;
+        if (mb >= 4)  return 10;
+        if (mb >= 2)  return 9;
+        if (mb >= 1)  return 8;
+        return 10; // default 4 MB ceiling for Auto
+    }
+
+    void StartIntelPtTrace(uint64_t stopAddr, uint8_t topaPagesPow2 = 10, bool autoScaleBuffer = true)
     {
         if (IsAnyTraceActive())
         {
@@ -498,7 +492,6 @@ namespace
         icfg.skipSystemDlls = g_cfgSkipSystemDlls;
         icfg.topaPagesPow2 = topaPagesPow2;
         icfg.autoScaleBuffer = autoScaleBuffer;
-        icfg.ipFilterMode = ipFilterMode;
 
         if (g_iptTracer && g_iptTracer->StartTrace(icfg))
             SendDebugStatePacket();
@@ -656,9 +649,8 @@ namespace
             case MENU_TRACE_START_IPT:
                 StartIntelPtTrace(
                     g_cfgStopAddr,
-                    g_cfgIptBufMb > 0 ? tvbridge::MbToTopaPow2(g_cfgIptBufMb) : tvbridge::kIptDefaultAutoMaxPow2,
-                    g_cfgIptBufMb == 0,
-                    g_cfgIptIpFilterMode);
+                    g_cfgIptBufMb > 0 ? MbToTopaPow2(g_cfgIptBufMb) : 10,
+                    g_cfgIptBufMb == 0);
                 break;
             case MENU_TRACE_START_PTSET:
             {
@@ -672,10 +664,9 @@ namespace
                     {
                         g_ptSetRecorder->StartSession(
                             count,
-                            g_cfgIptBufMb > 0 ? tvbridge::MbToTopaPow2(g_cfgIptBufMb) : tvbridge::kIptDefaultAutoMaxPow2,
+                            g_cfgIptBufMb > 0 ? MbToTopaPow2(g_cfgIptBufMb) : 10,
                             g_cfgIptBufMb == 0,
-                            g_cfgSkipSystemDlls,
-                            g_cfgIptIpFilterMode);
+                            g_cfgSkipSystemDlls);
                     }
                 }
                 break;
@@ -718,34 +709,16 @@ namespace
             {
                 char line[GUI_MAX_LINE_SIZE]{};
                 std::snprintf(line, sizeof(line), "%u", g_cfgIptBufMb);
-                if (GuiGetLineWindow("Intel PT Buffer/Thread MB (0=Auto [<=256 MB total], 1..64; hard cap <=512 MB total)", line))
+                if (GuiGetLineWindow("Intel PT Buffer/Thread MB (0=Auto, 1..16; clamped <=768 MB total)", line))
                 {
                     unsigned long mb = std::strtoul(line, nullptr, 0);
-                    if (mb > tvbridge::kIptMaxManualBufferMb) mb = tvbridge::kIptMaxManualBufferMb;
+                    if (mb > 16) mb = 16;
                     g_cfgIptBufMb = static_cast<uint32_t>(mb);
                     SaveSettings();
                     RefreshMenuLabels();
                 }
                 break;
             }
-            case MENU_CYCLE_IPT_FILTER:
-                switch (g_cfgIptIpFilterMode)
-                {
-                    case tvbridge::IptIpFilterMode::AutoUserModules:
-                        g_cfgIptIpFilterMode = tvbridge::IptIpFilterMode::TargetModules;
-                        break;
-                    case tvbridge::IptIpFilterMode::TargetModules:
-                        g_cfgIptIpFilterMode = tvbridge::IptIpFilterMode::Off;
-                        break;
-                    default:
-                        g_cfgIptIpFilterMode = tvbridge::IptIpFilterMode::AutoUserModules;
-                        break;
-                }
-                SaveSettings();
-                RefreshMenuLabels();
-                _plugin_logprintf("[TraceViewerPlugin] Intel PT IP Filter set to: %s\n",
-                    tvbridge::IptIpFilterModeName(g_cfgIptIpFilterMode));
-                break;
             case MENU_TOGGLE_SKIP_SYS:
                 g_cfgSkipSystemDlls = !g_cfgSkipSystemDlls;
                 SaveSettings();
@@ -830,9 +803,8 @@ namespace
     bool cmdTvIpt(int argc, char** argv)
     {
         uint64_t stopAddr = g_cfgStopAddr;
-        uint8_t topaPow2 = g_cfgIptBufMb > 0 ? tvbridge::MbToTopaPow2(g_cfgIptBufMb) : tvbridge::kIptDefaultAutoMaxPow2;
+        uint8_t topaPow2 = g_cfgIptBufMb > 0 ? MbToTopaPow2(g_cfgIptBufMb) : 10;
         bool autoScale = (g_cfgIptBufMb == 0);
-        tvbridge::IptIpFilterMode filterMode = g_cfgIptIpFilterMode;
 
         if (argc >= 2 && argv[1][0] != '\0' && std::strcmp(argv[1], "0") != 0)
         {
@@ -843,44 +815,25 @@ namespace
         if (argc >= 3)
         {
             unsigned long mb = std::strtoul(argv[2], nullptr, 0);
-            if (mb > tvbridge::kIptMaxManualBufferMb) mb = tvbridge::kIptMaxManualBufferMb;
-            topaPow2 = tvbridge::MbToTopaPow2(static_cast<uint32_t>(mb));
+            topaPow2 = MbToTopaPow2(static_cast<uint32_t>(mb));
             autoScale = (mb == 0);
         }
-        if (argc >= 4)
-        {
-            if (!tvbridge::ParseIptIpFilterMode(argv[3], filterMode))
-            {
-                _plugin_logputs("[TraceViewerPlugin] Usage: tvipt [stopAddr] [bufferMb 0..64] [filter: auto|target|off]");
-                return false;
-            }
-        }
 
-        StartIntelPtTrace(stopAddr, topaPow2, autoScale, filterMode);
+        StartIntelPtTrace(stopAddr, topaPow2, autoScale);
         return true;
     }
 
     bool cmdTvIptSet(int argc, char** argv)
     {
         uint32_t count = 10;
-        tvbridge::IptIpFilterMode filterMode = g_cfgIptIpFilterMode;
         if (argc >= 2)
             count = static_cast<uint32_t>(std::strtoul(argv[1], nullptr, 0));
         if (count == 0) count = 10;
-        if (argc >= 3)
-        {
-            if (!tvbridge::ParseIptIpFilterMode(argv[2], filterMode))
-            {
-                _plugin_logputs("[TraceViewerPlugin] Usage: tviptset [count] [filter: auto|target|off]");
-                return false;
-            }
-        }
         return g_ptSetRecorder && g_ptSetRecorder->StartSession(
             count,
-            g_cfgIptBufMb > 0 ? tvbridge::MbToTopaPow2(g_cfgIptBufMb) : tvbridge::kIptDefaultAutoMaxPow2,
+            g_cfgIptBufMb > 0 ? MbToTopaPow2(g_cfgIptBufMb) : 10,
             g_cfgIptBufMb == 0,
-            g_cfgSkipSystemDlls,
-            filterMode);
+            g_cfgSkipSystemDlls);
     }
 
     bool cmdTvSafe(int argc, char** argv)
@@ -1054,7 +1007,6 @@ extern "C" __declspec(dllexport) void plugsetup(PLUG_SETUPSTRUCT* setupStruct)
     _plugin_menuaddentry(g_hMenu, MENU_SET_MAX_STEPS, "Set Max Steps (Current: Unlimited)...");
     _plugin_menuaddentry(g_hMenu, MENU_SET_STOP_ADDR, "Set Stop Address (Current: None)...");
     _plugin_menuaddentry(g_hMenu, MENU_SET_IPT_BUF, "Set Intel PT Buffer/Thread (Current: Auto)...");
-    _plugin_menuaddentry(g_hMenu, MENU_CYCLE_IPT_FILTER, "Intel PT IP Filter: Auto User Modules");
     _plugin_menuaddseparator(g_hMenu);
     _plugin_menuaddentry(g_hMenu, MENU_TOGGLE_SKIP_SYS, "Skip System DLLs (log API + args)");
     _plugin_menuaddentry(g_hMenu, MENU_TOGGLE_MAIN_ONLY, "Trace Main Module Only");

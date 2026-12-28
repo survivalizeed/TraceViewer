@@ -15,9 +15,8 @@ Trace Viewer is a modern C# WPF reverse-engineering environment paired with a na
 
 ### 1. Live Tracing from x64dbg (Fast Debugger, Intel PT & Legacy JIT)
 - **Fast Debugger Trace (`tvtrace`, Default):** Safe TitanEngine/GleeBug callback stepping with full register & memory deltas, smart system-DLL skipping (logs API calls, string previews, and `RAX` return values), and unlimited streaming over `\\.\pipe\TraceViewerBridge`.
-- **Intel PT Branch-Only Realtime Trace (`tvipt`, Admin):** Hardware-assisted control-flow tracing via Windows `ipt.sys` + statically linked `libipt`. Streams compact `(srcRip, dstRip)` edges and executable code snapshots (`BranchBatch` / `ModuleSnapshot`), reconstructing basic blocks lazily in Trace Viewer without fabricating register/memory values.
-  - **Hardware IP Range Filter (`IptConfigureThreadAddressFilterRange`):** Persisted in x64dbg via `Plugins → TraceViewer Bridge → Intel PT IP Filter: ...` (or optional trailing CLI argument `auto` | `target` | `off`). Default **`Auto User Modules`** applies gap-safe hardware ranges covering **all** user modules while silencing system DLLs whenever they fit within the CPU's reported range limit (otherwise falls back cleanly to unfiltered user-mode so no user DLL is dropped). **`Target Module(s)`** forces priority filtering (`startRip` module → main module → remaining user modules), and **`Off (Unfiltered)`** disables hardware filtering. Re-applied automatically with fresh ASLR bases on every `tviptset` restart.
-  - **Safer & Larger ToPA Buffer Limits:** Auto mode scales up to **`32 MB/thread`** within a **`256 MB` total budget** across all threads (e.g., 170 threads → `1 MB/thread` ≈ `170 MB`, preventing kernel non-paged pool BSODs). Manual mode supports **`1..64 MB/thread`** with a **`512 MB` hard total safety cap** and automatic step-down retry if `ipt.sys` rejects a large allocation. Ring-buffer wrap warnings explicitly suggest IP filtering and buffer tuning.
+- **Intel PT Branch-Only Realtime Trace (`tvipt`, Admin):** Hardware-assisted control-flow tracing via Windows `ipt.sys` + statically linked `libipt` across all user modules. Streams compact `(srcRip, dstRip)` edges and executable code snapshots (`BranchBatch` / `ModuleSnapshot`), reconstructing basic blocks lazily in Trace Viewer without fabricating register/memory values.
+  - Per-thread ToPA buffer sizing is configurable (`0` = Auto, `1..16` MB) with safety caps against kernel-pool exhaustion and explicit ring-buffer wrap warnings.
 - **Multi-Sample Intel PT Set Diff (`tviptset`, `.ptset`):** Records two groups of ASLR-normalized samples (`A` vs `B`) with automatic process restarts between `<<PTSTART>>` and `<<PTEND>>` x64dbg comments. Temporarily disables existing breakpoints during capture and restores them afterward. Saves a compact `.ptset` file (auto-opened in Trace Viewer's `DIFF` tab via `PtSetReady`).
 - **Legacy In-Process JIT Agent (`tvjit`, Experimental):** Retained in the build via `TraceAgent64.dll` for opt-in experimental use.
 - **Standalone Export:** Export any live-streamed trace directly to standard `.trace64` via `FILE → Export Trace (.trace64)...` or save it inside a `.tvproj` archive.
@@ -99,7 +98,7 @@ Trace Viewer is a modern C# WPF reverse-engineering environment paired with a na
 4. Pause your target in x64dbg and start tracing via:
    - Menu: `Plugins → TraceViewer Bridge → Start Fast Trace (Safe Debugger)` (default) or `Start Intel PT Trace (Branch-Only, Realtime)` (requires Admin)
    - Multi-sample PT diff: place `<<PTSTART>>` and `<<PTEND>>` comments in disassembly, then run `Start Intel PT Set Diff (A/B Auto-Restart)...` or `tviptset [count]`
-   - Command bar: `tvtrace [maxSteps] [skipSystemDlls] [stopAddress]`, `tvipt [stopAddr] [bufferMb 0..64] [auto|target|off]`, `tviptset [count] [auto|target|off]`, `tvto <addr>`, `tvsafe`, `tvjit` (legacy), `tvstop`, `tvstatus`.
+   - Command bar: `tvtrace [maxSteps] [skipSystemDlls] [stopAddress]`, `tvipt [stopAddr] [bufferMb]`, `tviptset [count]`, `tvto <addr>`, `tvsafe`, `tvjit` (legacy), `tvstop`, `tvstatus`.
 
 ---
 
