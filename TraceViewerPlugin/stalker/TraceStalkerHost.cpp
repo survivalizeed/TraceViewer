@@ -51,6 +51,7 @@ namespace
         FridaScript* script = nullptr;
         std::atomic<bool> stopRequested{ false };
         std::atomic<bool> stoppedSent{ false };
+        std::atomic<bool> agentAckedStop{ false };
         std::atomic<bool> aggregateEdges{ false };
         std::atomic<uint64_t> totalEvents{ 0 };
         uint64_t startTick = 0;
@@ -404,6 +405,7 @@ namespace
             FlushAggregatedEdges(st);
             std::string reason = ParseJsonString(message, "reason");
             st->SetStopReason(reason.empty() ? "Completed" : reason);
+            st->agentAckedStop.store(true, std::memory_order_release);
             st->stopRequested.store(true, std::memory_order_release);
             g_idle_add(QuitLoopIdle, st);
             return;
@@ -1034,12 +1036,16 @@ int main(int argc, char** argv)
                     }
 
                     st.script = nullptr;
-                    if (!frida_session_is_detached(session))
+                    const bool skipSyncCleanup = st.stopRequested.load(std::memory_order_acquire) &&
+                                                 !st.agentAckedStop.load(std::memory_order_acquire);
+                    if (!skipSyncCleanup && !frida_session_is_detached(session))
                         frida_script_unload_sync(script, nullptr, nullptr);
                     frida_unref(script);
                 }
             }
-            if (!frida_session_is_detached(session))
+            const bool skipDetach = st.stopRequested.load(std::memory_order_acquire) &&
+                                    !st.agentAckedStop.load(std::memory_order_acquire);
+            if (!skipDetach && !frida_session_is_detached(session))
                 frida_session_detach_sync(session, nullptr, nullptr);
             frida_unref(session);
         }

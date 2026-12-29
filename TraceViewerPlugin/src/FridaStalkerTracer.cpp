@@ -1050,7 +1050,9 @@ namespace tvbridge
         }
         flushBatch();
 
-        ResumeTargetThreadIfSuspended(*st);
+        bool dr0Flush = st->dr0StopResumeForFlush.load(std::memory_order_acquire);
+        if (!dr0Flush)
+            ResumeTargetThreadIfSuspended(*st);
 
         bool wasStillTracing = m_tracing.exchange(false, std::memory_order_acq_rel);
         {
@@ -1064,7 +1066,8 @@ namespace tvbridge
                 m_activeSession.reset();
         }
 
-        // If Stalker stopped itself on a stop address, pause debuggee cleanly so user / tvfsset lands paused.
+        // If Stalker stopped itself on a stop address (or DR0 caught <<FSEND>> and briefly resumed for flush),
+        // pause debuggee cleanly so user / tvfsset lands paused.
         bool hitStopAddr = (stopReason.rfind("Hit stop address", 0) == 0);
         uint64_t hitAddr = 0;
         if (hitStopAddr && stopReason.size() > 17)
@@ -1072,13 +1075,17 @@ namespace tvbridge
             hitAddr = std::strtoull(stopReason.c_str() + 17, nullptr, 0);
         }
 
-        if (wasStillTracing && DbgIsDebugging() && DbgIsRunning() && hitStopAddr)
+        if ((wasStillTracing || dr0Flush) && DbgIsDebugging() && DbgIsRunning() && hitStopAddr)
         {
             Script::Debug::Pause();
             uint64_t deadline = GetTickCount64() + 1500;
             while (DbgIsDebugging() && DbgIsRunning() && GetTickCount64() < deadline)
                 Sleep(10);
         }
+
+        // Resume target thread only AFTER debuggee is paused (restores suspend count to 0 cleanly).
+        if (dr0Flush)
+            ResumeTargetThreadIfSuspended(*st);
 
         if (st->tempStopHwBpAddr != 0 && DbgIsDebugging())
         {
@@ -1178,10 +1185,46 @@ namespace tvbridge
         }
         if (!st)
             return;
-        const char* reason = (st->stopAddress != 0 && addr == static_cast<duint>(st->stopAddress))
-            ? "Hit stop address"
-            : "Hit breakpoint";
-        OnExternalPauseOrStop(reason);
+
+        // If our DR0 hardware execute BP caught <<FSEND>> (e.g. after a caught C++ exception
+        // escaped Stalker via RtlRestoreContext), pin targetTid right here, remove DR0, and
+        // briefly resume the debuggee so Frida's agent thread can flush agg.table cleanly
+        // instead of deadlocking inside frida_script_post / frida_script_unload_sync.
+        if (st->stopAddress != 0 && addr == static_cast<duint>(st->stopAddress))
+        {
+            if (st->stopSent.load(std::memory_order_acquire))
+                return;
+
+            char reasonBuf[64]{};
+            std::snprintf(reasonBuf, sizeof(reasonBuf), "Hit stop address 0x%llX",
+                static_cast<unsigned long long>(addr));
+            {
+                std::lock_guard lock(m_mutex);
+                m_overrideStopReason = reasonBuf;
+            }
+            m_tracing.store(false, std::memory_order_release);
+
+            if (st->hTargetThread && SuspendThread(st->hTargetThread) != static_cast<DWORD>(-1))
+                st->threadSuspendedByUs.store(true, std::memory_order_release);
+
+            if (st->tempStopHwBpAddr != 0)
+            {
+                char bphcCmd[64]{};
+                std::snprintf(bphcCmd, sizeof(bphcCmd), "bphc 0x%llX",
+                    static_cast<unsigned long long>(st->tempStopHwBpAddr));
+                DbgCmdExecDirect(bphcCmd);
+                st->tempStopHwBpAddr = 0;
+            }
+
+            st->dr0StopResumeForFlush.store(true, std::memory_order_release);
+            SendHostStop(*st);
+            _plugin_logprintf("[TraceViewerPlugin] [INFO] DR0 fallback caught stop address 0x%llX; resuming briefly to flush Frida Stalker buffer...\n",
+                static_cast<unsigned long long>(addr));
+            DbgCmdExec("run");
+            return;
+        }
+
+        OnExternalPauseOrStop("Hit breakpoint");
     }
 
     void FridaStalkerTracer::OnExternalPauseOrStop(const char* reason)

@@ -114,6 +114,7 @@ namespace tvbridge
             std::atomic<bool> threadSuspendedByUs{ false };
             std::atomic<bool> hostReady{ false };
             std::atomic<bool> stopSent{ false };
+            std::atomic<bool> dr0StopResumeForFlush{ false };
             std::mutex pipeWriteMutex;
 
             MemorySnapshot snapshot;
