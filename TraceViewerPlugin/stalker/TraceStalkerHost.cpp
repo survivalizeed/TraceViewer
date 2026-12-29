@@ -407,6 +407,9 @@ namespace
             st->SetStopReason(reason.empty() ? "Completed" : reason);
             st->agentAckedStop.store(true, std::memory_order_release);
             st->stopRequested.store(true, std::memory_order_release);
+            // Send Stopped BEFORE g_main_loop_quit / frida_script_unload_sync so the host never deadlocks
+            // when the plugin keeps targetTid suspended (e.g. DR0 stop fallback) until Stopped arrives.
+            st->SendStoppedOnce(st->GetStopReason());
             g_idle_add(QuitLoopIdle, st);
             return;
         }
@@ -1036,6 +1039,10 @@ int main(int argc, char** argv)
                     }
 
                     st.script = nullptr;
+                    // Guarantee Stopped is delivered before any blocking Frida teardown (unload/detach).
+                    FlushAggregatedEdges(&st);
+                    st.SendStoppedOnce(st.GetStopReason());
+
                     const bool skipSyncCleanup = st.stopRequested.load(std::memory_order_acquire) &&
                                                  !st.agentAckedStop.load(std::memory_order_acquire);
                     if (!skipSyncCleanup && !frida_session_is_detached(session))
@@ -1043,6 +1050,9 @@ int main(int argc, char** argv)
                     frida_unref(script);
                 }
             }
+            FlushAggregatedEdges(&st);
+            st.SendStoppedOnce(st.GetStopReason());
+
             const bool skipDetach = st.stopRequested.load(std::memory_order_acquire) &&
                                     !st.agentAckedStop.load(std::memory_order_acquire);
             if (!skipDetach && !frida_session_is_detached(session))

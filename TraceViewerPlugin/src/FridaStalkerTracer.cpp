@@ -435,7 +435,8 @@ namespace tvbridge
         }
         if (st.hHostProc)
         {
-            if (WaitForSingleObject(st.hHostProc, 3000) == WAIT_TIMEOUT)
+            DWORD hostWaitMs = st.dr0StopResumeForFlush.load(std::memory_order_acquire) ? 1500u : 3000u;
+            if (WaitForSingleObject(st.hHostProc, hostWaitMs) == WAIT_TIMEOUT)
                 TerminateProcess(st.hHostProc, 1);
             CloseHandle(st.hHostProc);
             st.hHostProc = nullptr;

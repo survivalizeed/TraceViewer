@@ -1764,6 +1764,228 @@ namespace
         return ok;
     }
 
+    int RunChildStalkerSuspendedWorkload()
+    {
+        constexpr size_t kBlocks = 15000;
+        uint8_t* code = static_cast<uint8_t*>(
+            VirtualAlloc(nullptr, (kBlocks + 1) * 16, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE));
+        if (!code)
+            return 2;
+        for (size_t i = 0; i < kBlocks; ++i)
+        {
+            uint8_t* b = code + i * 16;
+            b[0] = 0x48; b[1] = 0xFF; b[2] = 0xC0; // inc rax
+            b[3] = 0xE9;                           // jmp next block
+            int32_t rel = 8;
+            std::memcpy(b + 4, &rel, 4);
+        }
+        code[kBlocks * 16] = 0xC3;
+
+        wchar_t evReady[128]{}, evDone[128]{};
+        std::swprintf(evReady, 128, L"Local\\TvStalkerSuspReady_%lu", GetCurrentProcessId());
+        std::swprintf(evDone, 128, L"Local\\TvStalkerSuspDone_%lu", GetCurrentProcessId());
+        if (HANDLE h = OpenEventW(EVENT_MODIFY_STATE, FALSE, evReady))
+        {
+            SetEvent(h);
+            CloseHandle(h);
+        }
+        Sleep(300);
+
+        using Fn = uint64_t(*)();
+        volatile uint64_t r = reinterpret_cast<Fn>(code)();
+        (void)r;
+
+        if (HANDLE h = OpenEventW(EVENT_MODIFY_STATE, FALSE, evDone))
+        {
+            SetEvent(h);
+            CloseHandle(h);
+        }
+        wchar_t evWake[128]{};
+        std::swprintf(evWake, 128, L"Local\\TvStalkerSuspWake_%lu", GetCurrentProcessId());
+        if (HANDLE hWake = OpenEventW(SYNCHRONIZE, FALSE, evWake))
+        {
+            WaitForSingleObject(hWake, 10000);
+            CloseHandle(hWake);
+        }
+        return 0;
+    }
+
+    bool TestFridaStalkerSuspendedStopE2E()
+    {
+        std::wstring hostExe = GetExeDirW() + L"TraceStalkerHost.exe";
+        if (GetFileAttributesW(hostExe.c_str()) == INVALID_FILE_ATTRIBUTES)
+        {
+            std::printf("  [FAIL] TraceStalkerHost.exe not found next to AgentSelfTest.exe.\n");
+            return false;
+        }
+
+        wchar_t selfExe[MAX_PATH]{};
+        GetModuleFileNameW(nullptr, selfExe, MAX_PATH);
+        std::wstring childCmd = std::wstring(L"\"") + selfExe + L"\" --child-stalker-susp";
+
+        STARTUPINFOW csi{};
+        csi.cb = sizeof(csi);
+        PROCESS_INFORMATION cpi{};
+        if (!CreateProcessW(selfExe, childCmd.data(), nullptr, nullptr, FALSE,
+                CREATE_SUSPENDED | CREATE_NO_WINDOW, nullptr, nullptr, &csi, &cpi))
+        {
+            std::printf("  [FAIL] Failed to spawn --child-stalker-susp (err=%lu).\n", GetLastError());
+            return false;
+        }
+
+        wchar_t evReadyName[128]{}, evDoneName[128]{}, evWakeName[128]{};
+        std::swprintf(evReadyName, 128, L"Local\\TvStalkerSuspReady_%lu", cpi.dwProcessId);
+        std::swprintf(evDoneName, 128, L"Local\\TvStalkerSuspDone_%lu", cpi.dwProcessId);
+        std::swprintf(evWakeName, 128, L"Local\\TvStalkerSuspWake_%lu", cpi.dwProcessId);
+        HANDLE hReady = CreateEventW(nullptr, TRUE, FALSE, evReadyName);
+        HANDLE hDone = CreateEventW(nullptr, TRUE, FALSE, evDoneName);
+        HANDLE hWake = CreateEventW(nullptr, TRUE, FALSE, evWakeName);
+        ResumeThread(cpi.hThread);
+        if (hReady) { WaitForSingleObject(hReady, 5000); CloseHandle(hReady); }
+        SuspendThread(cpi.hThread);
+
+        wchar_t pipeName[128]{}, ctlPipeName[144]{};
+        std::swprintf(pipeName, 128, L"\\\\.\\pipe\\TraceViewerStalkerSusp_%lu", GetCurrentProcessId());
+        std::swprintf(ctlPipeName, 144, L"%s_ctl", pipeName);
+        HANDLE hDataPipe = CreateNamedPipeW(pipeName, PIPE_ACCESS_INBOUND,
+            PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT, 1, 0, 512 * 1024, 10000, nullptr);
+        HANDLE hCtlPipe = CreateNamedPipeW(ctlPipeName, PIPE_ACCESS_OUTBOUND,
+            PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT, 1, 16 * 1024, 0, 10000, nullptr);
+
+        wchar_t hostCmd[1024]{};
+        std::swprintf(hostCmd, 1024,
+            L"\"%s\" --pipe \"%s\" --pid %lu --tid %lu --skip-sys 1 --aggregate 1",
+            hostExe.c_str(), pipeName, cpi.dwProcessId, cpi.dwThreadId);
+
+        STARTUPINFOW hsi{};
+        hsi.cb = sizeof(hsi);
+        PROCESS_INFORMATION hpi{};
+        CreateProcessW(hostExe.c_str(), hostCmd, nullptr, nullptr, FALSE,
+            CREATE_NO_WINDOW, nullptr, nullptr, &hsi, &hpi);
+        CloseHandle(hpi.hThread);
+
+        HANDLE hMainThread = nullptr;
+        DuplicateHandle(GetCurrentProcess(), GetCurrentThread(), GetCurrentProcess(), &hMainThread,
+            0, FALSE, DUPLICATE_SAME_ACCESS);
+        std::atomic<bool> watchdogDone{ false };
+        std::thread watchdog([&]() {
+            for (int i = 0; i < 100 && !watchdogDone.load(std::memory_order_acquire); ++i)
+                Sleep(100);
+            if (!watchdogDone.load(std::memory_order_acquire))
+            {
+                std::printf("  [TIMEOUT] Suspended-thread stop test exceeded 10s (deadlock!).\n");
+                std::fflush(stdout);
+                TerminateProcess(hpi.hProcess, 99);
+                TerminateProcess(cpi.hProcess, 99);
+                if (hMainThread) CancelSynchronousIo(hMainThread);
+                CloseHandle(hCtlPipe);
+                CloseHandle(hDataPipe);
+            }
+        });
+
+        bool dataConn = ConnectNamedPipe(hDataPipe, nullptr) || (GetLastError() == ERROR_PIPE_CONNECTED);
+        bool ctlConn = dataConn && (ConnectNamedPipe(hCtlPipe, nullptr) || (GetLastError() == ERROR_PIPE_CONNECTED));
+        bool gotReady = false;
+        bool gotStopped = false;
+        uint64_t aggEdges = 0;
+        uint32_t aggChunks = 0;
+        uint64_t stopSendTick = 0;
+        uint64_t stoppedLatencyMs = 0;
+        std::string stopReason;
+        std::vector<uint8_t> payload;
+
+        auto readExact = [&](void* dst, size_t len) -> bool {
+            auto* p = static_cast<uint8_t*>(dst);
+            size_t total = 0;
+            while (total < len)
+            {
+                DWORD got = 0;
+                if (!ReadFile(hDataPipe, p + total, static_cast<DWORD>(len - total), &got, nullptr) || got == 0)
+                    return false;
+                total += got;
+            }
+            return true;
+        };
+
+        while (ctlConn)
+        {
+            tvbridge::StalkerFrameHeader hdr{};
+            if (!readExact(&hdr, sizeof(hdr))) break;
+            payload.resize(hdr.payloadLen);
+            if (hdr.payloadLen > 0 && !readExact(payload.data(), hdr.payloadLen)) break;
+            auto type = static_cast<tvbridge::StalkerMsgType>(hdr.type);
+            if (type == tvbridge::StalkerMsgType::Ready)
+            {
+                gotReady = true;
+                ResumeThread(cpi.hThread);
+                if (hDone) { WaitForSingleObject(hDone, 10000); CloseHandle(hDone); hDone = nullptr; }
+                Sleep(50);
+                // Simulate DR0 stop fallback: suspend targetTid, send Stop while targetTid remains suspended.
+                SuspendThread(cpi.hThread);
+                tvbridge::StalkerFrameHeader sh{};
+                sh.magic = tvbridge::kStalkerMagic;
+                sh.type = static_cast<uint16_t>(tvbridge::StalkerMsgType::Stop);
+                DWORD wr = 0;
+                WriteFile(hCtlPipe, &sh, sizeof(sh), &wr, nullptr);
+                stopSendTick = GetTickCount64();
+            }
+            else if (type == tvbridge::StalkerMsgType::AggregatedEdges && payload.size() >= 4)
+            {
+                uint32_t count = 0;
+                std::memcpy(&count, payload.data(), 4);
+                aggEdges += count;
+                ++aggChunks;
+            }
+            else if (type == tvbridge::StalkerMsgType::Stopped)
+            {
+                if (payload.size() >= 10)
+                {
+                    uint16_t rlen = 0;
+                    std::memcpy(&rlen, payload.data() + 8, 2);
+                    if (10u + rlen <= payload.size() && rlen > 0)
+                        stopReason.assign(reinterpret_cast<const char*>(payload.data() + 10), rlen);
+                }
+                stoppedLatencyMs = (stopSendTick > 0) ? (GetTickCount64() - stopSendTick) : 0;
+                gotStopped = true;
+                break;
+            }
+        }
+
+        watchdogDone.store(true, std::memory_order_release);
+        if (watchdog.joinable()) watchdog.join();
+        if (hMainThread) CloseHandle(hMainThread);
+        if (hDone) CloseHandle(hDone);
+
+        if (hWake) { SetEvent(hWake); CloseHandle(hWake); hWake = nullptr; }
+        ResumeThread(cpi.hThread);
+        bool hostExitedCleanly = (WaitForSingleObject(hpi.hProcess, 5000) == WAIT_OBJECT_0);
+        if (!hostExitedCleanly)
+            TerminateProcess(hpi.hProcess, 1);
+        DWORD childExit = 999;
+        if (WaitForSingleObject(cpi.hProcess, 3000) != WAIT_OBJECT_0)
+            TerminateProcess(cpi.hProcess, 0);
+        else
+            GetExitCodeProcess(cpi.hProcess, &childExit);
+        CloseHandle(hpi.hProcess);
+        CloseHandle(hCtlPipe);
+        CloseHandle(hDataPipe);
+        CloseHandle(cpi.hThread);
+        CloseHandle(cpi.hProcess);
+
+        bool ok = gotReady && gotStopped && hostExitedCleanly && childExit == 0 && aggChunks >= 4 && aggEdges >= 15000 && stoppedLatencyMs < 3000;
+        std::printf("  [%s] TraceStalkerHost.exe suspended-thread stop (DR0 fallback): ready=%d, stopped=%d, latency=%llums, chunks=%u, aggEdges=%llu, hostClean=%d, childExit=%lu, reason='%s'\n",
+            ok ? "PASS" : "FAIL",
+            gotReady ? 1 : 0,
+            gotStopped ? 1 : 0,
+            static_cast<unsigned long long>(stoppedLatencyMs),
+            aggChunks,
+            static_cast<unsigned long long>(aggEdges),
+            hostExitedCleanly ? 1 : 0,
+            childExit,
+            stopReason.c_str());
+        return ok;
+    }
+
     int RunChildStalkerWorkload()
     {
         // Signal readiness after Windows loader (ntdll/kernel32) is fully initialized
@@ -2070,6 +2292,8 @@ int main(int argc, char** argv)
         return RunChildStalkerWorkload();
     if (argc >= 2 && std::strcmp(argv[1], "--child-stalker-eh") == 0)
         return RunChildStalkerEhWorkload();
+    if (argc >= 2 && std::strcmp(argv[1], "--child-stalker-susp") == 0)
+        return RunChildStalkerSuspendedWorkload();
 
     int failures = 0;
 
@@ -2126,6 +2350,10 @@ int main(int argc, char** argv)
 
     std::printf("[SELF-TEST 8] TraceStalkerHost.exe C++ EH (0xE06D7363) + SEH survival (skipSys=1)...\n");
     if (!TestFridaStalkerExceptionSafetyE2E(false) || !TestFridaStalkerExceptionSafetyE2E(true))
+        ++failures;
+
+    std::printf("[SELF-TEST 9] TraceStalkerHost.exe suspended-thread stop flush (DR0 fallback, 15k blocks)...\n");
+    if (!TestFridaStalkerSuspendedStopE2E())
         ++failures;
 
     std::printf("\nAGENT SELF-TEST FAILURES: %d\n", failures);
