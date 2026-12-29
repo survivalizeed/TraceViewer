@@ -23,14 +23,6 @@ namespace TraceViewer.Core.Bridge
         // One-way / Req-Resp: TraceViewer -> x64dbg Plugin (on TraceViewerCmd pipe)
         GotoAddress = 100,
         ReadMemory = 101,
-        SetBreakpoints = 102,
-    }
-
-    [Flags]
-    public enum SetBreakpointFlags : ushort
-    {
-        None = 0,
-        SingleShot = 0x0001,
     }
 
     [Flags]

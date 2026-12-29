@@ -38,13 +38,9 @@ namespace tvbridge
         // One-way / Req-Resp: TraceViewer -> x64dbg Plugin (on kCmdPipeName)
         GotoAddress = 100,
         ReadMemory = 101,
-        SetBreakpoints = 102,
     };
 
     constexpr uint32_t kMaxReadMemoryLen = 256u;
-    constexpr uint32_t kMaxSetBreakpointsCount = 500u;
-    constexpr uint32_t kMaxCmdPayloadLen = 262144u; // 256 KiB (supports 500-entry SetBreakpoints batch)
-    constexpr uint16_t kSetBpFlagSingleShot = 0x0001u;
 
 #pragma pack(push, 1)
     struct FrameHeader

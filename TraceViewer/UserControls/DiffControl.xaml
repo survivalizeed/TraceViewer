@@ -83,9 +83,6 @@
                             <ComboBoxItem Content="ONLY B"/>
                             <ComboBoxItem Content="COUNT"/>
                         </ComboBox>
-                        <Border x:Name="Btn_SetFlipBps" Style="{StaticResource ToolbarButtonStyle}" Margin="8,0,0,0" MouseDown="Btn_SetFlipBps_MouseDown" ToolTip="Set one-shot software breakpoints in x64dbg on conditional jumps in the FLIPS set (max 500)">
-                            <TextBlock Text="SET FLIP BPS" Foreground="#CCCCCC" FontFamily="Consolas" FontWeight="Bold" FontSize="11" Margin="8,4"/>
-                        </Border>
                     </StackPanel>
                 </StackPanel>
             </DockPanel>

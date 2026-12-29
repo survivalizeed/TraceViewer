@@ -18,8 +18,6 @@
 #include <memory>
 #include <string>
 #include <thread>
-#include <unordered_map>
-#include <unordered_set>
 
 #define PLUGIN_NAME "TraceViewer Bridge"
 #define PLUGIN_VERSION 2
@@ -172,175 +170,6 @@ namespace
         FlushFileBuffers(hPipe);
     }
 
-    void SendSetBreakpointsResponse(HANDLE hPipe, bool accepted,
-                                    uint32_t setCount, uint32_t skippedExistingCount, uint32_t failedCount)
-    {
-        uint32_t payload[4] = { setCount, skippedExistingCount, failedCount, 0u };
-        tvbridge::FrameHeader resp{};
-        resp.magic = tvbridge::kBridgeMagic;
-        resp.type = static_cast<uint16_t>(tvbridge::MsgType::SetBreakpoints);
-        resp.flags = accepted ? 1u : 0u;
-        resp.payloadLen = sizeof(payload);
-
-        DWORD written = 0;
-        WriteFile(hPipe, &resp, sizeof(resp), &written, nullptr);
-        WriteFile(hPipe, payload, sizeof(payload), &written, nullptr);
-        FlushFileBuffers(hPipe);
-    }
-
-    void HandleSetBreakpointsCommand(HANDLE hPipe, uint16_t flags, const uint8_t* payload, uint32_t len)
-    {
-        if (!hPipe || hPipe == INVALID_HANDLE_VALUE)
-            return;
-
-        if (!payload || len < 4)
-        {
-            _plugin_logprintf("[TraceViewerPlugin] SetBreakpoints ignored: malformed payload (%u bytes).\n", len);
-            SendSetBreakpointsResponse(hPipe, false, 0, 0, 0);
-            return;
-        }
-
-        if (!DbgIsDebugging())
-        {
-            _plugin_logputs("[TraceViewerPlugin] SetBreakpoints ignored: no active debuggee.");
-            SendStatusLog("[WARN] SetBreakpoints ignored: no active debuggee in x64dbg.");
-            SendSetBreakpointsResponse(hPipe, false, 0, 0, 0);
-            return;
-        }
-
-        uint32_t count = 0;
-        std::memcpy(&count, payload, 4);
-        if (count > tvbridge::kMaxSetBreakpointsCount)
-            count = tvbridge::kMaxSetBreakpointsCount;
-
-        const bool singleShot = (flags & tvbridge::kSetBpFlagSingleShot) != 0;
-        const auto* funcs = DbgFunctions();
-        const bool hasBpRefApi = (funcs && funcs->BpRefVa && funcs->BpSetFieldNumber);
-        if (singleShot && !hasBpRefApi)
-            _plugin_logputs("[TraceViewerPlugin] SetBreakpoints: BpRefVa/BpSetFieldNumber unavailable, falling back to 'bp ..., , ss'.");
-
-        g_moduleCache.Refresh();
-        auto mods = g_moduleCache.GetAllModules();
-        std::unordered_map<std::string, duint> modBases;
-        modBases.reserve(mods.size());
-        for (const auto& m : mods)
-        {
-            std::string lower = m.name;
-            for (char& c : lower)
-                c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-            modBases.try_emplace(std::move(lower), m.base);
-        }
-
-        uint32_t setCount = 0;
-        uint32_t skippedExistingCount = 0;
-        uint32_t failedCount = 0;
-        std::unordered_set<duint> seenTargets;
-        seenTargets.reserve(count);
-
-        uint32_t off = 4;
-        for (uint32_t i = 0; i < count; ++i)
-        {
-            if (off + 10u > len)
-            {
-                failedCount += (count - i);
-                break;
-            }
-
-            uint64_t absAddr = 0;
-            uint16_t modLen = 0;
-            std::memcpy(&absAddr, payload + off, 8);
-            std::memcpy(&modLen, payload + off + 8, 2);
-            off += 10;
-
-            if (off + modLen + 4u > len)
-            {
-                failedCount += (count - i);
-                break;
-            }
-
-            std::string modName(reinterpret_cast<const char*>(payload + off), modLen);
-            off += modLen;
-            uint32_t rva = 0;
-            std::memcpy(&rva, payload + off, 4);
-            off += 4;
-
-            duint target = 0;
-            if (!modName.empty())
-            {
-                std::string want = modName;
-                for (char& c : want)
-                    c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-                auto it = modBases.find(want);
-                if (it != modBases.end())
-                    target = it->second + rva;
-            }
-            if (target == 0 && absAddr != 0)
-            {
-                if (DbgMemIsValidReadPtr(static_cast<duint>(absAddr)))
-                    target = static_cast<duint>(absAddr);
-            }
-
-            if (target == 0 || !DbgMemIsValidReadPtr(target))
-            {
-                ++failedCount;
-                continue;
-            }
-
-            if (!seenTargets.insert(target).second)
-                continue;
-
-            if ((DbgGetBpxTypeAt(target) & bp_normal) != 0)
-            {
-                ++skippedExistingCount;
-                continue;
-            }
-
-            if (singleShot && !hasBpRefApi)
-            {
-                char cmd[64]{};
-                std::snprintf(cmd, sizeof(cmd), "bp 0x%llX, , ss", static_cast<unsigned long long>(target));
-                if (DbgCmdExecDirect(cmd) && (DbgGetBpxTypeAt(target) & bp_normal) != 0)
-                    ++setCount;
-                else
-                    ++failedCount;
-                continue;
-            }
-
-            if (!Script::Debug::SetBreakpoint(target))
-            {
-                ++failedCount;
-                continue;
-            }
-
-            if (singleShot)
-            {
-                BP_REF ref{};
-                if (!funcs->BpRefVa(&ref, bp_normal, target) ||
-                    !funcs->BpSetFieldNumber(&ref, bpf_singleshoot, 1))
-                {
-                    Script::Debug::DeleteBreakpoint(target);
-                    ++failedCount;
-                    continue;
-                }
-            }
-
-            ++setCount;
-        }
-
-        if (setCount > 0)
-            GuiUpdateBreakpointsView();
-
-        char summary[192]{};
-        std::snprintf(summary, sizeof(summary),
-            "[INFO] SetBreakpoints (%s): set=%u, existing=%u, failed=%u.",
-            singleShot ? "oneshot" : "persistent",
-            setCount, skippedExistingCount, failedCount);
-        _plugin_logprintf("[TraceViewerPlugin] %s\n", summary);
-        SendStatusLog(summary);
-
-        SendSetBreakpointsResponse(hPipe, true, setCount, skippedExistingCount, failedCount);
-    }
-
     void CmdPipeThreadProc()
     {
         // Allow Medium-IL TraceViewer (non-admin) to connect to elevated (admin) x64dbg
@@ -379,7 +208,7 @@ namespace
                 if (ReadFile(hPipe, &hdr, sizeof(hdr), &read, nullptr) &&
                     read == sizeof(hdr) &&
                     hdr.magic == tvbridge::kBridgeMagic &&
-                    hdr.payloadLen <= tvbridge::kMaxCmdPayloadLen)
+                    hdr.payloadLen <= 65536)
                 {
                     std::vector<uint8_t> payload(hdr.payloadLen);
                     if (hdr.payloadLen == 0 ||
@@ -389,8 +218,6 @@ namespace
                             HandleGotoCommand(payload.data(), hdr.payloadLen);
                         else if (hdr.type == static_cast<uint16_t>(tvbridge::MsgType::ReadMemory))
                             HandleReadMemoryCommand(hPipe, payload.data(), hdr.payloadLen);
-                        else if (hdr.type == static_cast<uint16_t>(tvbridge::MsgType::SetBreakpoints))
-                            HandleSetBreakpointsCommand(hPipe, hdr.flags, payload.data(), hdr.payloadLen);
                     }
                 }
             }
