@@ -77,6 +77,7 @@ namespace tvbridge
             std::string mod;
             uint32_t rva = 0;
             bool hasMod = false;
+            bool singleShot = false;
             duint fallbackAddr = 0;
         };
 
@@ -95,7 +96,7 @@ namespace tvbridge
             uint16_t& outModIdx, uint32_t& outRva);
         duint ResolveModRva(const std::string& modName, uint32_t rva);
         bool FindCommentMarkersLocked();
-        void SaveAndDisableAllBreakpointsLocked();
+        void SaveAndDisableAllBreakpointsLocked(bool append = false);
         void RestoreSavedBreakpointsLocked();
         void TryArmStartBreakpoint();
         void RestartDebuggee();

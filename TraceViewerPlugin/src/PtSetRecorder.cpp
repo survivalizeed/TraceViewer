@@ -309,12 +309,37 @@ namespace tvbridge
         return true;
     }
 
-    void PtSetRecorder::SaveAndDisableAllBreakpointsLocked()
+    void PtSetRecorder::SaveAndDisableAllBreakpointsLocked(bool append)
     {
-        m_savedBps.clear();
+        if (!append)
+            m_savedBps.clear();
+
+        m_moduleCache.Refresh();
         auto mods = m_moduleCache.GetAllModules();
+        const auto* funcs = DbgFunctions();
+        const bool hasBpRefVa = (funcs && funcs->BpRefVa && funcs->BpSetFieldNumber);
+        const bool hasBpRefRva = (funcs && funcs->BpRefRva && funcs->BpSetFieldNumber);
         const BPXTYPE types[] = { bp_normal, bp_hardware, bp_memory };
 
+        auto alreadySaved = [&](const SavedBp& cand) -> bool {
+            for (const auto& existing : m_savedBps)
+            {
+                if (existing.type != cand.type)
+                    continue;
+                if (cand.hasMod && existing.hasMod)
+                {
+                    if (existing.rva == cand.rva && ToLowerAscii(existing.mod) == ToLowerAscii(cand.mod))
+                        return true;
+                }
+                else if (!cand.hasMod && !existing.hasMod && existing.fallbackAddr == cand.fallbackAddr)
+                {
+                    return true;
+                }
+            }
+            return false;
+        };
+
+        size_t disabledNow = 0;
         for (BPXTYPE t : types)
         {
             BPMAP bpmap{};
@@ -322,34 +347,82 @@ namespace tvbridge
             {
                 for (int i = 0; i < bpmap.count; ++i)
                 {
-                    if (!bpmap.bp[i].enabled)
+                    const BRIDGEBP& bp = bpmap.bp[i];
+                    if (!bp.enabled)
                         continue;
 
                     SavedBp sb{};
                     sb.type = t;
-                    sb.fallbackAddr = bpmap.bp[i].addr;
-                    if (const CachedModule* mod = FindModInList(mods, bpmap.bp[i].addr))
+                    sb.singleShot = bp.singleshoot;
+                    sb.fallbackAddr = bp.addr;
+                    if (const CachedModule* mod = FindModInList(mods, bp.addr))
                     {
                         sb.hasMod = true;
                         sb.mod = mod->name;
-                        sb.rva = static_cast<uint32_t>(bpmap.bp[i].addr - mod->base);
+                        sb.rva = static_cast<uint32_t>(bp.addr - mod->base);
                     }
-                    m_savedBps.push_back(sb);
+                    else if (bp.mod[0] != '\0')
+                    {
+                        // When a DLL is not yet loaded (!bp.active), x64dbg stores the RVA in bp.addr and module name in bp.mod.
+                        duint modBase = ResolveModRva(bp.mod, 0);
+                        if (modBase != 0 && bp.addr >= modBase)
+                        {
+                            sb.hasMod = true;
+                            sb.mod = bp.mod;
+                            sb.rva = static_cast<uint32_t>(bp.addr - modBase);
+                        }
+                        else if (!bp.active || bp.addr < 0x100000000ULL)
+                        {
+                            sb.hasMod = true;
+                            sb.mod = bp.mod;
+                            sb.rva = static_cast<uint32_t>(bp.addr);
+                            sb.fallbackAddr = 0;
+                        }
+                    }
 
-                    char cmd[64]{};
-                    if (t == bp_normal)
-                        std::snprintf(cmd, sizeof(cmd), "bd 0x%llX", static_cast<unsigned long long>(bpmap.bp[i].addr));
-                    else if (t == bp_hardware)
-                        std::snprintf(cmd, sizeof(cmd), "bphd 0x%llX", static_cast<unsigned long long>(bpmap.bp[i].addr));
-                    else
-                        std::snprintf(cmd, sizeof(cmd), "bpmd 0x%llX", static_cast<unsigned long long>(bpmap.bp[i].addr));
-                    DbgCmdExecDirect(cmd);
+                    if (!alreadySaved(sb))
+                        m_savedBps.push_back(sb);
+
+                    bool disabled = false;
+                    duint liveAddr = sb.hasMod ? ResolveModRva(sb.mod, sb.rva) : (bp.active ? bp.addr : 0);
+                    if (liveAddr != 0 && hasBpRefVa)
+                    {
+                        BP_REF ref{};
+                        if (funcs->BpRefVa(&ref, t, liveAddr) && funcs->BpSetFieldNumber(&ref, bpf_enabled, 0))
+                            disabled = true;
+                    }
+                    if (!disabled && sb.hasMod && hasBpRefRva)
+                    {
+                        BP_REF ref{};
+                        if (funcs->BpRefRva(&ref, t, sb.mod.c_str(), sb.rva) && funcs->BpSetFieldNumber(&ref, bpf_enabled, 0))
+                            disabled = true;
+                    }
+                    if (!disabled && liveAddr != 0 && DbgMemIsValidReadPtr(liveAddr))
+                    {
+                        char cmd[64]{};
+                        if (t == bp_normal)
+                            std::snprintf(cmd, sizeof(cmd), "bd 0x%llX", static_cast<unsigned long long>(liveAddr));
+                        else if (t == bp_hardware)
+                            std::snprintf(cmd, sizeof(cmd), "bphd 0x%llX", static_cast<unsigned long long>(liveAddr));
+                        else
+                            std::snprintf(cmd, sizeof(cmd), "bpmd 0x%llX", static_cast<unsigned long long>(liveAddr));
+                        disabled = DbgCmdExecDirect(cmd);
+                    }
+                    if (disabled)
+                        ++disabledNow;
                 }
                 BridgeFree(bpmap.bp);
             }
         }
 
-        _plugin_logprintf("[FSSET] Temporarily disabled %zu existing breakpoint(s).\n", m_savedBps.size());
+        if (disabledNow > 0)
+            GuiUpdateBreakpointsView();
+
+        if (!append || disabledNow > 0)
+        {
+            _plugin_logprintf("[FSSET] Temporarily disabled %zu existing breakpoint(s) (tracked=%zu).\n",
+                disabledNow, m_savedBps.size());
+        }
     }
 
     void PtSetRecorder::RestoreSavedBreakpointsLocked()
@@ -358,35 +431,63 @@ namespace tvbridge
             return;
 
         m_moduleCache.Refresh();
+        const auto* funcs = DbgFunctions();
+        const bool hasBpRefVa = (funcs && funcs->BpRefVa && funcs->BpSetFieldNumber);
+        const bool hasBpRefRva = (funcs && funcs->BpRefRva && funcs->BpSetFieldNumber);
+
         size_t restored = 0;
         for (const auto& sb : m_savedBps)
         {
             duint addr = sb.hasMod ? ResolveModRva(sb.mod, sb.rva) : sb.fallbackAddr;
-            if (addr == 0)
-                continue;
-
-            char cmd[64]{};
-            if (sb.type == bp_normal)
+            if (addr != 0 && DbgMemIsValidReadPtr(addr))
             {
-                if ((DbgGetBpxTypeAt(addr) & bp_normal) == 0)
-                    std::snprintf(cmd, sizeof(cmd), "bp 0x%llX", static_cast<unsigned long long>(addr));
-                else
-                    std::snprintf(cmd, sizeof(cmd), "be 0x%llX", static_cast<unsigned long long>(addr));
+                bool ok = false;
+                if ((DbgGetBpxTypeAt(addr) & sb.type) != 0 && hasBpRefVa)
+                {
+                    BP_REF ref{};
+                    if (funcs->BpRefVa(&ref, sb.type, addr) && funcs->BpSetFieldNumber(&ref, bpf_enabled, 1))
+                        ok = true;
+                }
+                if (!ok)
+                {
+                    char cmd[64]{};
+                    if (sb.type == bp_normal)
+                    {
+                        if ((DbgGetBpxTypeAt(addr) & bp_normal) == 0)
+                            std::snprintf(cmd, sizeof(cmd), sb.singleShot ? "bp 0x%llX, , ss" : "bp 0x%llX", static_cast<unsigned long long>(addr));
+                        else
+                            std::snprintf(cmd, sizeof(cmd), "be 0x%llX", static_cast<unsigned long long>(addr));
+                    }
+                    else if (sb.type == bp_hardware)
+                    {
+                        if ((DbgGetBpxTypeAt(addr) & bp_hardware) == 0)
+                            std::snprintf(cmd, sizeof(cmd), "bph 0x%llX, x", static_cast<unsigned long long>(addr));
+                        else
+                            std::snprintf(cmd, sizeof(cmd), "bphe 0x%llX", static_cast<unsigned long long>(addr));
+                    }
+                    else
+                    {
+                        std::snprintf(cmd, sizeof(cmd), "bpme 0x%llX", static_cast<unsigned long long>(addr));
+                    }
+                    ok = DbgCmdExecDirect(cmd);
+                }
+                if (ok)
+                    ++restored;
             }
-            else if (sb.type == bp_hardware)
+            else if (sb.hasMod && hasBpRefRva)
             {
-                if ((DbgGetBpxTypeAt(addr) & bp_hardware) == 0)
-                    std::snprintf(cmd, sizeof(cmd), "bph 0x%llX, x", static_cast<unsigned long long>(addr));
-                else
-                    std::snprintf(cmd, sizeof(cmd), "bphe 0x%llX", static_cast<unsigned long long>(addr));
+                // Module currently unloaded: re-enable directly in x64dbg's breakpoint DB without failing on memread.
+                BP_REF ref{};
+                if (funcs->BpRefRva(&ref, sb.type, sb.mod.c_str(), sb.rva) &&
+                    funcs->BpSetFieldNumber(&ref, bpf_enabled, 1))
+                {
+                    ++restored;
+                }
             }
-            else
-            {
-                std::snprintf(cmd, sizeof(cmd), "bpme 0x%llX", static_cast<unsigned long long>(addr));
-            }
-            if (DbgCmdExecDirect(cmd))
-                ++restored;
         }
+
+        if (restored > 0)
+            GuiUpdateBreakpointsView();
 
         _plugin_logprintf("[FSSET] Restored %zu/%zu original breakpoint(s).\n", restored, m_savedBps.size());
         m_savedBps.clear();
@@ -486,6 +587,13 @@ namespace tvbridge
 
     void PtSetRecorder::LaunchSampleOnCurrentPause(duint stopAddr)
     {
+        // Re-sweep right before Frida Stalker snapshots code bytes and attaches so no newly loaded DLL
+        // breakpoint (or BP re-armed on restart) leaves an INT3 (0xCC) in target memory.
+        {
+            std::lock_guard lock(m_mutex);
+            SaveAndDisableAllBreakpointsLocked(true);
+        }
+
         FridaStalkerConfig scfg{};
         scfg.stopAddress = static_cast<uint64_t>(stopAddr);
         scfg.skipSystemDlls = m_skipSystemDlls;

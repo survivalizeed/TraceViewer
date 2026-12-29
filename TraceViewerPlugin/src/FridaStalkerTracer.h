@@ -85,6 +85,7 @@ namespace tvbridge
             std::string mod;
             uint32_t rva = 0;
             bool hasMod = false;
+            bool singleShot = false;
             duint fallbackAddr = 0;
         };
 

@@ -311,6 +311,23 @@ namespace tvbridge
             return (addr >= it->base && addr < it->end) ? &(*it) : nullptr;
         };
 
+        const auto* funcs = DbgFunctions();
+        const bool hasBpRefVa = (funcs && funcs->BpRefVa && funcs->BpSetFieldNumber);
+        const bool hasBpRefRva = (funcs && funcs->BpRefRva && funcs->BpSetFieldNumber);
+
+        auto resolveModNameRva = [&](const std::string& name, uint32_t rva) -> duint {
+            std::string want = name;
+            for (char& c : want) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+            for (const auto& m : mods)
+            {
+                std::string have = m.name;
+                for (char& c : have) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+                if (have == want)
+                    return m.base + rva;
+            }
+            return 0;
+        };
+
         const BPXTYPE types[] = { bp_normal, bp_hardware, bp_memory };
         for (BPXTYPE t : types)
         {
@@ -319,12 +336,14 @@ namespace tvbridge
             {
                 for (int i = 0; i < bpmap.count; ++i)
                 {
-                    if (!bpmap.bp[i].enabled)
+                    const BRIDGEBP& bp = bpmap.bp[i];
+                    if (!bp.enabled)
                         continue;
 
-                    duint bpAddr = bpmap.bp[i].addr;
+                    duint bpAddr = bp.addr;
                     SavedBp sb{};
                     sb.type = t;
+                    sb.singleShot = bp.singleshoot;
                     sb.fallbackAddr = bpAddr;
                     if (const CachedModule* mod = findMod(bpAddr))
                     {
@@ -332,21 +351,56 @@ namespace tvbridge
                         sb.mod = mod->name;
                         sb.rva = static_cast<uint32_t>(bpAddr - mod->base);
                     }
+                    else if (bp.mod[0] != '\0')
+                    {
+                        duint modBase = resolveModNameRva(bp.mod, 0);
+                        if (modBase != 0 && bpAddr >= modBase)
+                        {
+                            sb.hasMod = true;
+                            sb.mod = bp.mod;
+                            sb.rva = static_cast<uint32_t>(bpAddr - modBase);
+                        }
+                        else if (!bp.active || bpAddr < 0x100000000ULL)
+                        {
+                            sb.hasMod = true;
+                            sb.mod = bp.mod;
+                            sb.rva = static_cast<uint32_t>(bpAddr);
+                            sb.fallbackAddr = 0;
+                        }
+                    }
                     st.savedBps.push_back(sb);
+
+                    duint liveAddr = sb.hasMod ? resolveModNameRva(sb.mod, sb.rva) : (bp.active ? bpAddr : 0);
 
                     // Convert non-start execution breakpoints into Stalker transform stop triggers
                     // so Frida never copies INT3 (0xCC) into its JIT cache or triggers x64dbg trap-flag conflicts.
-                    if ((t == bp_normal || t == bp_hardware) && bpAddr != static_cast<duint>(startRip))
-                        addStopAddr(static_cast<uint64_t>(bpAddr));
+                    if (liveAddr != 0 && (t == bp_normal || t == bp_hardware) && liveAddr != static_cast<duint>(startRip))
+                        addStopAddr(static_cast<uint64_t>(liveAddr));
 
-                    char cmd[64]{};
-                    if (t == bp_normal)
-                        std::snprintf(cmd, sizeof(cmd), "bd 0x%llX", static_cast<unsigned long long>(bpAddr));
-                    else if (t == bp_hardware)
-                        std::snprintf(cmd, sizeof(cmd), "bphd 0x%llX", static_cast<unsigned long long>(bpAddr));
-                    else
-                        std::snprintf(cmd, sizeof(cmd), "bpmd 0x%llX", static_cast<unsigned long long>(bpAddr));
-                    DbgCmdExecDirect(cmd);
+                    bool disabled = false;
+                    if (liveAddr != 0 && hasBpRefVa)
+                    {
+                        BP_REF ref{};
+                        if (funcs->BpRefVa(&ref, t, liveAddr) && funcs->BpSetFieldNumber(&ref, bpf_enabled, 0))
+                            disabled = true;
+                    }
+                    if (!disabled && sb.hasMod && hasBpRefRva)
+                    {
+                        BP_REF ref{};
+                        if (funcs->BpRefRva(&ref, t, sb.mod.c_str(), sb.rva) && funcs->BpSetFieldNumber(&ref, bpf_enabled, 0))
+                            disabled = true;
+                    }
+                    if (!disabled && liveAddr != 0 && DbgMemIsValidReadPtr(liveAddr))
+                    {
+                        char cmd[64]{};
+                        if (t == bp_normal)
+                            std::snprintf(cmd, sizeof(cmd), "bd 0x%llX", static_cast<unsigned long long>(liveAddr));
+                        else if (t == bp_hardware)
+                            std::snprintf(cmd, sizeof(cmd), "bphd 0x%llX", static_cast<unsigned long long>(liveAddr));
+                        else
+                            std::snprintf(cmd, sizeof(cmd), "bpmd 0x%llX", static_cast<unsigned long long>(liveAddr));
+                        DbgCmdExecDirect(cmd);
+                    }
                 }
                 BridgeFree(bpmap.bp);
             }
@@ -354,6 +408,7 @@ namespace tvbridge
 
         if (!st.savedBps.empty())
         {
+            GuiUpdateBreakpointsView();
             _plugin_logprintf("[TraceViewerPlugin] Frida Stalker: temporarily disabled %zu x64dbg breakpoint(s) (%zu stop trigger(s) moved to Stalker).\n",
                 st.savedBps.size(), st.stopAddresses.size());
         }
@@ -366,6 +421,9 @@ namespace tvbridge
 
         m_moduleCache.Refresh();
         auto mods = m_moduleCache.GetAllModules();
+        const auto* funcs = DbgFunctions();
+        const bool hasBpRefVa = (funcs && funcs->BpRefVa && funcs->BpSetFieldNumber);
+        const bool hasBpRefRva = (funcs && funcs->BpRefRva && funcs->BpSetFieldNumber);
         auto resolveModRva = [&](const std::string& name, uint32_t rva) -> duint {
             std::string want = name;
             for (char& c : want) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
@@ -383,31 +441,54 @@ namespace tvbridge
         for (const auto& sb : st.savedBps)
         {
             duint addr = sb.hasMod ? resolveModRva(sb.mod, sb.rva) : sb.fallbackAddr;
-            if (addr == 0)
-                continue;
-
-            char cmd[64]{};
-            if (sb.type == bp_normal)
+            if (addr != 0 && DbgMemIsValidReadPtr(addr))
             {
-                if ((DbgGetBpxTypeAt(addr) & bp_normal) == 0)
-                    std::snprintf(cmd, sizeof(cmd), "bp 0x%llX", static_cast<unsigned long long>(addr));
-                else
-                    std::snprintf(cmd, sizeof(cmd), "be 0x%llX", static_cast<unsigned long long>(addr));
+                bool ok = false;
+                if ((DbgGetBpxTypeAt(addr) & sb.type) != 0 && hasBpRefVa)
+                {
+                    BP_REF ref{};
+                    if (funcs->BpRefVa(&ref, sb.type, addr) && funcs->BpSetFieldNumber(&ref, bpf_enabled, 1))
+                        ok = true;
+                }
+                if (!ok)
+                {
+                    char cmd[64]{};
+                    if (sb.type == bp_normal)
+                    {
+                        if ((DbgGetBpxTypeAt(addr) & bp_normal) == 0)
+                            std::snprintf(cmd, sizeof(cmd), sb.singleShot ? "bp 0x%llX, , ss" : "bp 0x%llX", static_cast<unsigned long long>(addr));
+                        else
+                            std::snprintf(cmd, sizeof(cmd), "be 0x%llX", static_cast<unsigned long long>(addr));
+                    }
+                    else if (sb.type == bp_hardware)
+                    {
+                        if ((DbgGetBpxTypeAt(addr) & bp_hardware) == 0)
+                            std::snprintf(cmd, sizeof(cmd), "bph 0x%llX, x", static_cast<unsigned long long>(addr));
+                        else
+                            std::snprintf(cmd, sizeof(cmd), "bphe 0x%llX", static_cast<unsigned long long>(addr));
+                    }
+                    else
+                    {
+                        std::snprintf(cmd, sizeof(cmd), "bpme 0x%llX", static_cast<unsigned long long>(addr));
+                    }
+                    ok = DbgCmdExecDirect(cmd);
+                }
+                if (ok)
+                    ++restored;
             }
-            else if (sb.type == bp_hardware)
+            else if (sb.hasMod && hasBpRefRva)
             {
-                if ((DbgGetBpxTypeAt(addr) & bp_hardware) == 0)
-                    std::snprintf(cmd, sizeof(cmd), "bph 0x%llX, x", static_cast<unsigned long long>(addr));
-                else
-                    std::snprintf(cmd, sizeof(cmd), "bphe 0x%llX", static_cast<unsigned long long>(addr));
+                BP_REF ref{};
+                if (funcs->BpRefRva(&ref, sb.type, sb.mod.c_str(), sb.rva) &&
+                    funcs->BpSetFieldNumber(&ref, bpf_enabled, 1))
+                {
+                    ++restored;
+                }
             }
-            else
-            {
-                std::snprintf(cmd, sizeof(cmd), "bpme 0x%llX", static_cast<unsigned long long>(addr));
-            }
-            if (DbgCmdExecDirect(cmd))
-                ++restored;
         }
+
+        if (restored > 0)
+            GuiUpdateBreakpointsView();
 
         _plugin_logprintf("[TraceViewerPlugin] Frida Stalker: restored %zu/%zu x64dbg breakpoint(s).\n",
             restored, st.savedBps.size());
