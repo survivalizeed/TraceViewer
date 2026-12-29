@@ -460,6 +460,15 @@ function isSystemPath(p) {
            low.indexOf('\\windows\\winsxs\\') !== -1;
 }
 
+function isEhCriticalModule(name) {
+    if (!name) return false;
+    const low = name.toLowerCase();
+    return low === 'ntdll.dll' ||
+           low === 'kernelbase.dll' ||
+           low === 'kernel32.dll' ||
+           low.indexOf('vcruntime') === 0;
+}
+
 function containsAnyStop(mod) {
     if (!g_hasStop) return false;
     const modEnd = mod.base.add(mod.size);
@@ -620,19 +629,36 @@ function createFastInProcessAggregator() {
     const mainMod = Process.mainModule;
     let excluded = 0;
     let userMods = 0;
+    // System DLLs kept unexcluded so Windows x64 SEH/C++ EH unwinding sees real .pdata return addresses
+    // instead of Stalker slab trampolines (which turn caught 0xE06D7363 throws into last-chance crashes).
+    const skipRecordRanges = [];
 
     for (const m of Process.enumerateModules()) {
         const isMain = m.base.equals(mainMod.base);
         const keepForStop = g_hasStop && containsAnyStop(m);
         if (!isMain && !keepForStop && CFG.skipSys && isSystemPath(m.path)) {
-            try {
-                Stalker.exclude({ base: m.base, size: m.size });
-                excluded++;
-            } catch (e) {
+            if (isEhCriticalModule(m.name)) {
+                skipRecordRanges.push({ base: m.base, end: m.base.add(m.size) });
+                userMods++;
+            } else {
+                try {
+                    Stalker.exclude({ base: m.base, size: m.size });
+                    excluded++;
+                } catch (e) {
+                }
             }
         } else {
             userMods++;
         }
+    }
+
+    function isSkipRecord(addr) {
+        for (let i = 0; i < skipRecordRanges.length; i++) {
+            const r = skipRecordRanges[i];
+            if (addr.compare(r.base) >= 0 && addr.compare(r.end) < 0)
+                return true;
+        }
+        return false;
     }
 
     Stalker.trustThreshold = 0;
@@ -658,6 +684,12 @@ function createFastInProcessAggregator() {
             if (insn === null) return;
 
             const startPtr = insn.address;
+            if (isSkipRecord(startPtr)) {
+                iterator.keep();
+                while ((insn = iterator.next()) !== null)
+                    iterator.keep();
+                return;
+            }
             const startStr = startPtr.toString();
             let id = agg.blockMap.get(startStr);
             if (id === undefined) {

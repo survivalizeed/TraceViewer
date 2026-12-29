@@ -1577,6 +1577,166 @@ namespace
         (void)touch;
     }
 
+    __declspec(noinline) static void ChildStalkerThrowAndCatch(int iter)
+    {
+        try
+        {
+            if ((iter & 1) == 0)
+                throw std::runtime_error("stalker_eh_selftest");
+        }
+        catch (const std::exception&)
+        {
+            volatile int x = iter + 1;
+            (void)x;
+        }
+    }
+
+    __declspec(noinline) static int ChildStalkerSehTest()
+    {
+        int caught = 0;
+        __try
+        {
+            RaiseException(0x12345678u, 0, 0, nullptr);
+        }
+        __except (GetExceptionCode() == 0x12345678u ? EXCEPTION_EXECUTE_HANDLER : EXCEPTION_CONTINUE_SEARCH)
+        {
+            caught = 1;
+        }
+        return caught;
+    }
+
+    int RunChildStalkerEhWorkload()
+    {
+        SetErrorMode(SEM_NOGPFAULTERRORBOX | SEM_FAILCRITICALERRORS);
+        wchar_t evName[128]{};
+        std::swprintf(evName, sizeof(evName) / sizeof(wchar_t),
+            L"Local\\TvStalkerEhReady_%lu", GetCurrentProcessId());
+        if (HANDLE hEv = OpenEventW(EVENT_MODIFY_STATE, FALSE, evName))
+        {
+            SetEvent(hEv);
+            CloseHandle(hEv);
+        }
+        Sleep(250);
+
+        volatile uint64_t sink = 0;
+        for (int i = 0; i < 40; ++i)
+        {
+            ChildStalkerThrowAndCatch(i);
+            sink += static_cast<uint64_t>(ChildStalkerSehTest());
+        }
+        return (sink == 40) ? 0 : 2;
+    }
+
+    bool TestFridaStalkerExceptionSafetyE2E(bool aggregate)
+    {
+        std::wstring hostExe = GetExeDirW() + L"TraceStalkerHost.exe";
+        if (GetFileAttributesW(hostExe.c_str()) == INVALID_FILE_ATTRIBUTES)
+        {
+            std::printf("  [SKIP] TraceStalkerHost.exe not found next to AgentSelfTest.exe.\n");
+            return true;
+        }
+
+        wchar_t selfExe[MAX_PATH]{};
+        GetModuleFileNameW(nullptr, selfExe, MAX_PATH);
+        std::wstring childCmd = std::wstring(L"\"") + selfExe + L"\" --child-stalker-eh";
+
+        STARTUPINFOW csi{};
+        csi.cb = sizeof(csi);
+        PROCESS_INFORMATION cpi{};
+        if (!CreateProcessW(selfExe, childCmd.data(), nullptr, nullptr, FALSE,
+                CREATE_SUSPENDED | CREATE_NO_WINDOW, nullptr, nullptr, &csi, &cpi))
+        {
+            std::printf("  [FAIL] Failed to spawn --child-stalker-eh (err=%lu).\n", GetLastError());
+            return false;
+        }
+
+        wchar_t evName[128]{};
+        std::swprintf(evName, sizeof(evName) / sizeof(wchar_t),
+            L"Local\\TvStalkerEhReady_%lu", cpi.dwProcessId);
+        HANDLE hReadyEv = CreateEventW(nullptr, TRUE, FALSE, evName);
+        ResumeThread(cpi.hThread);
+        if (hReadyEv)
+        {
+            WaitForSingleObject(hReadyEv, 5000);
+            CloseHandle(hReadyEv);
+        }
+        SuspendThread(cpi.hThread);
+
+        wchar_t pipeName[128]{};
+        wchar_t ctlPipeName[144]{};
+        std::swprintf(pipeName, sizeof(pipeName) / sizeof(wchar_t),
+            L"\\\\.\\pipe\\TraceViewerStalkerEh_%lu_%d", GetCurrentProcessId(), aggregate ? 1 : 0);
+        std::swprintf(ctlPipeName, sizeof(ctlPipeName) / sizeof(wchar_t), L"%s_ctl", pipeName);
+        HANDLE hDataPipe = CreateNamedPipeW(pipeName, PIPE_ACCESS_INBOUND,
+            PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT, 1, 0, 256 * 1024, 10000, nullptr);
+        HANDLE hCtlPipe = CreateNamedPipeW(ctlPipeName, PIPE_ACCESS_OUTBOUND,
+            PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT, 1, 16 * 1024, 0, 10000, nullptr);
+
+        wchar_t hostCmd[1024]{};
+        std::swprintf(hostCmd, sizeof(hostCmd) / sizeof(wchar_t),
+            L"\"%s\" --pipe \"%s\" --pid %lu --tid %lu --skip-sys 1 --aggregate %d",
+            hostExe.c_str(), pipeName, cpi.dwProcessId, cpi.dwThreadId, aggregate ? 1 : 0);
+
+        STARTUPINFOW hsi{};
+        hsi.cb = sizeof(hsi);
+        PROCESS_INFORMATION hpi{};
+        CreateProcessW(hostExe.c_str(), hostCmd, nullptr, nullptr, FALSE,
+            CREATE_NO_WINDOW, nullptr, nullptr, &hsi, &hpi);
+        CloseHandle(hpi.hThread);
+
+        bool dataConn = ConnectNamedPipe(hDataPipe, nullptr) || (GetLastError() == ERROR_PIPE_CONNECTED);
+        bool ctlConn = dataConn && (ConnectNamedPipe(hCtlPipe, nullptr) || (GetLastError() == ERROR_PIPE_CONNECTED));
+        bool gotReady = false;
+        std::vector<uint8_t> payload;
+        auto readExact = [&](void* dst, size_t len) -> bool {
+            auto* p = static_cast<uint8_t*>(dst);
+            size_t total = 0;
+            while (total < len)
+            {
+                DWORD got = 0;
+                if (!ReadFile(hDataPipe, p + total, static_cast<DWORD>(len - total), &got, nullptr) || got == 0)
+                    return false;
+                total += got;
+            }
+            return true;
+        };
+
+        while (ctlConn)
+        {
+            tvbridge::StalkerFrameHeader hdr{};
+            if (!readExact(&hdr, sizeof(hdr))) break;
+            payload.resize(hdr.payloadLen);
+            if (hdr.payloadLen > 0 && !readExact(payload.data(), hdr.payloadLen)) break;
+            auto type = static_cast<tvbridge::StalkerMsgType>(hdr.type);
+            if (type == tvbridge::StalkerMsgType::Ready)
+            {
+                gotReady = true;
+                ResumeThread(cpi.hThread);
+            }
+            else if (type == tvbridge::StalkerMsgType::Stopped)
+            {
+                break;
+            }
+        }
+        if (!gotReady) ResumeThread(cpi.hThread);
+
+        WaitForSingleObject(hpi.hProcess, 5000);
+        CloseHandle(hpi.hProcess);
+        CloseHandle(hCtlPipe);
+        CloseHandle(hDataPipe);
+
+        WaitForSingleObject(cpi.hProcess, 5000);
+        DWORD childExit = 999;
+        GetExitCodeProcess(cpi.hProcess, &childExit);
+        CloseHandle(cpi.hThread);
+        CloseHandle(cpi.hProcess);
+
+        bool ok = gotReady && childExit == 0;
+        std::printf("  [%s] TraceStalkerHost.exe C++ EH + SEH survival (skipSys=1, agg=%d): ready=%d, childExit=0x%lX\n",
+            ok ? "PASS" : "FAIL", aggregate ? 1 : 0, gotReady ? 1 : 0, childExit);
+        return ok;
+    }
+
     int RunChildStalkerWorkload()
     {
         // Signal readiness after Windows loader (ntdll/kernel32) is fully initialized
@@ -1881,6 +2041,8 @@ int main(int argc, char** argv)
         return RunChildBlockingWaitWorkload();
     if (argc >= 2 && std::strcmp(argv[1], "--child-stalker") == 0)
         return RunChildStalkerWorkload();
+    if (argc >= 2 && std::strcmp(argv[1], "--child-stalker-eh") == 0)
+        return RunChildStalkerEhWorkload();
 
     int failures = 0;
 
@@ -1933,6 +2095,10 @@ int main(int argc, char** argv)
 
     std::printf("[SELF-TEST 7] TraceStalkerHost.exe in-process CModule hitcount aggregation E2E...\n");
     if (!TestFridaStalkerHostE2E(true, true))
+        ++failures;
+
+    std::printf("[SELF-TEST 8] TraceStalkerHost.exe C++ EH (0xE06D7363) + SEH survival (skipSys=1)...\n");
+    if (!TestFridaStalkerExceptionSafetyE2E(false) || !TestFridaStalkerExceptionSafetyE2E(true))
         ++failures;
 
     std::printf("\nAGENT SELF-TEST FAILURES: %d\n", failures);
