@@ -722,7 +722,11 @@ namespace
             {
                 char line[GUI_MAX_LINE_SIZE]{};
                 std::snprintf(line, sizeof(line), "10");
-                if (GuiGetLineWindow("Frida Stalker Set Samples per Group (uses <<FSSTART>> / <<FSEND>> comments)", line))
+                char prompt[160]{};
+                std::snprintf(prompt, sizeof(prompt),
+                    "Frida Stalker Set Samples/Group (mode: %s, <<FSSTART>>/<<FSEND>>)",
+                    tvbridge::FridaStalkerModeCli(g_cfgFsMode));
+                if (GuiGetLineWindow(prompt, line))
                 {
                     uint32_t count = static_cast<uint32_t>(std::strtoul(line, nullptr, 0));
                     if (count == 0) count = 10;
@@ -730,7 +734,7 @@ namespace
                     {
                         g_ptSetRecorder->StartStalkerSession(
                             count,
-                            tvbridge::FridaStalkerMode::Block, // In-host hitcount aggregation makes block fast & detects loop-count diffs
+                            g_cfgFsMode,
                             g_cfgSkipSystemDlls);
                     }
                 }
@@ -956,7 +960,7 @@ namespace
     bool cmdTvFsSet(int argc, char** argv)
     {
         uint32_t count = 10;
-        tvbridge::FridaStalkerMode mode = tvbridge::FridaStalkerMode::Block; // In-host hitcount aggregation detects early loop exits too
+        tvbridge::FridaStalkerMode mode = g_cfgFsMode;
         if (argc >= 2)
             count = static_cast<uint32_t>(std::strtoul(argv[1], nullptr, 0));
         if (count == 0) count = 10;
