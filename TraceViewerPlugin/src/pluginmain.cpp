@@ -3,6 +3,7 @@
 #include "AgentHost.h"
 #include "BridgeProtocol.h"
 #include "FastTracer.h"
+#include "FlipRunController.h"
 #include "FridaStalkerTracer.h"
 #include "ModuleCache.h"
 #include "PipeClient.h"
@@ -59,6 +60,7 @@ namespace
     std::unique_ptr<tvbridge::FastTracer> g_fastTracer;
     std::unique_ptr<tvbridge::FridaStalkerTracer> g_stalkerTracer;
     std::unique_ptr<tvbridge::PtSetRecorder> g_ptSetRecorder;
+    std::unique_ptr<tvbridge::FlipRunController> g_flipRun;
     std::unique_ptr<tvbridge::AgentHost> g_agentHost;
 
     std::atomic<bool> g_cmdStop{ false };
@@ -170,6 +172,95 @@ namespace
         FlushFileBuffers(hPipe);
     }
 
+    void SendStartFlipRunResponse(HANDLE hPipe, bool accepted,
+                                  uint32_t armedCount, uint32_t skippedCount, uint32_t failedCount)
+    {
+        uint32_t payload[4] = { armedCount, skippedCount, failedCount, 0u };
+        tvbridge::FrameHeader resp{};
+        resp.magic = tvbridge::kBridgeMagic;
+        resp.type = static_cast<uint16_t>(tvbridge::MsgType::StartFlipRun);
+        resp.flags = accepted ? 1u : 0u;
+        resp.payloadLen = sizeof(payload);
+
+        DWORD written = 0;
+        WriteFile(hPipe, &resp, sizeof(resp), &written, nullptr);
+        WriteFile(hPipe, payload, sizeof(payload), &written, nullptr);
+        FlushFileBuffers(hPipe);
+    }
+
+    void HandleStartFlipRunCommand(HANDLE hPipe, uint16_t flags, const uint8_t* payload, uint32_t len)
+    {
+        if (!hPipe || hPipe == INVALID_HANDLE_VALUE)
+            return;
+
+        if (!g_flipRun || !payload || len < 4)
+        {
+            SendStartFlipRunResponse(hPipe, false, 0, 0, 0);
+            return;
+        }
+
+        uint32_t count = 0;
+        std::memcpy(&count, payload, 4);
+        if (count > tvbridge::kMaxFlipEntries)
+            count = tvbridge::kMaxFlipEntries;
+
+        std::vector<tvbridge::FlipEntry> entries;
+        entries.reserve(count);
+        uint32_t off = 4;
+        for (uint32_t i = 0; i < count; ++i)
+        {
+            if (off + 2u > len) { SendStartFlipRunResponse(hPipe, false, 0, 0, 0); return; }
+            uint16_t sLen = 0;
+            std::memcpy(&sLen, payload + off, 2);
+            off += 2;
+            if (off + sLen + 4u > len) { SendStartFlipRunResponse(hPipe, false, 0, 0, 0); return; }
+            std::string sMod(reinterpret_cast<const char*>(payload + off), sLen);
+            off += sLen;
+            uint32_t sRva = 0;
+            std::memcpy(&sRva, payload + off, 4);
+            off += 4;
+
+            if (off + 2u > len) { SendStartFlipRunResponse(hPipe, false, 0, 0, 0); return; }
+            uint16_t dLen = 0;
+            std::memcpy(&dLen, payload + off, 2);
+            off += 2;
+            if (off + dLen + 4u > len) { SendStartFlipRunResponse(hPipe, false, 0, 0, 0); return; }
+            std::string dMod(reinterpret_cast<const char*>(payload + off), dLen);
+            off += dLen;
+            uint32_t dRva = 0;
+            std::memcpy(&dRva, payload + off, 4);
+            off += 4;
+
+            tvbridge::FlipEntry e{};
+            e.srcMod = std::move(sMod);
+            e.srcRva = sRva;
+            e.dstMod = std::move(dMod);
+            e.dstRva = dRva;
+            entries.push_back(std::move(e));
+        }
+
+        const bool sweep = (flags & tvbridge::kFlipFlagSweep) != 0;
+        const bool forceTargetA = (flags & tvbridge::kFlipFlagTargetA) != 0;
+        auto res = g_flipRun->Start(std::move(entries), sweep, forceTargetA);
+        SendStartFlipRunResponse(hPipe, res.accepted, res.armedCount, res.skippedCount, res.failedCount);
+    }
+
+    void HandleStopFlipRunCommand(HANDLE hPipe)
+    {
+        if (!hPipe || hPipe == INVALID_HANDLE_VALUE)
+            return;
+
+        bool stopped = g_flipRun && g_flipRun->Stop("Stopped by user");
+        tvbridge::FrameHeader resp{};
+        resp.magic = tvbridge::kBridgeMagic;
+        resp.type = static_cast<uint16_t>(tvbridge::MsgType::StopFlipRun);
+        resp.flags = stopped ? 1u : 0u;
+        resp.payloadLen = 0u;
+        DWORD written = 0;
+        WriteFile(hPipe, &resp, sizeof(resp), &written, nullptr);
+        FlushFileBuffers(hPipe);
+    }
+
     void CmdPipeThreadProc()
     {
         // Allow Medium-IL TraceViewer (non-admin) to connect to elevated (admin) x64dbg
@@ -208,7 +299,7 @@ namespace
                 if (ReadFile(hPipe, &hdr, sizeof(hdr), &read, nullptr) &&
                     read == sizeof(hdr) &&
                     hdr.magic == tvbridge::kBridgeMagic &&
-                    hdr.payloadLen <= 65536)
+                    hdr.payloadLen <= tvbridge::kMaxCmdPayloadLen)
                 {
                     std::vector<uint8_t> payload(hdr.payloadLen);
                     if (hdr.payloadLen == 0 ||
@@ -218,6 +309,10 @@ namespace
                             HandleGotoCommand(payload.data(), hdr.payloadLen);
                         else if (hdr.type == static_cast<uint16_t>(tvbridge::MsgType::ReadMemory))
                             HandleReadMemoryCommand(hPipe, payload.data(), hdr.payloadLen);
+                        else if (hdr.type == static_cast<uint16_t>(tvbridge::MsgType::StartFlipRun))
+                            HandleStartFlipRunCommand(hPipe, hdr.flags, payload.data(), hdr.payloadLen);
+                        else if (hdr.type == static_cast<uint16_t>(tvbridge::MsgType::StopFlipRun))
+                            HandleStopFlipRunCommand(hPipe);
                     }
                 }
             }
@@ -476,6 +571,7 @@ namespace
 
     void StopAllTraces()
     {
+        if (g_flipRun && g_flipRun->IsActive()) g_flipRun->Stop("Stopped by user");
         if (g_ptSetRecorder && g_ptSetRecorder->IsActive()) g_ptSetRecorder->Cancel("Stopped by user");
         if (g_stalkerTracer) g_stalkerTracer->RequestStopFromUser();
         if (g_agentHost) g_agentHost->RequestStopFromUser();
@@ -496,6 +592,8 @@ namespace
 
     void cbStopDebug(CBTYPE, void*)
     {
+        if (g_flipRun && g_flipRun->IsActive())
+            g_flipRun->OnStopDebug();
         if (g_stalkerTracer && g_stalkerTracer->IsTracing())
             g_stalkerTracer->OnExternalPauseOrStop("Debug stopped");
         if (g_agentHost && g_agentHost->IsTracing())
@@ -514,6 +612,8 @@ namespace
         g_moduleCache.Refresh();
         if (g_ptSetRecorder && g_ptSetRecorder->IsActive())
             g_ptSetRecorder->OnSystemBreakpoint();
+        if (g_flipRun && g_flipRun->IsActive())
+            g_flipRun->OnSystemBreakpoint();
         SendDebugStatePacket();
     }
 
@@ -537,6 +637,8 @@ namespace
 
     void cbExitProcess(CBTYPE, void*)
     {
+        if (g_flipRun && g_flipRun->IsActive())
+            g_flipRun->OnExitProcess();
         if (g_stalkerTracer && g_stalkerTracer->IsTracing())
             g_stalkerTracer->OnExternalPauseOrStop("Process exited");
         if (g_agentHost && g_agentHost->IsTracing())
@@ -567,6 +669,8 @@ namespace
         duint addr = (info && info->breakpoint) ? info->breakpoint->addr : 0;
         if (g_ptSetRecorder && g_ptSetRecorder->IsActive() && g_ptSetRecorder->OnBreakpoint(addr))
             return;
+        if (g_flipRun && g_flipRun->IsActive() && g_flipRun->OnBreakpoint(addr))
+            return;
         if (g_stalkerTracer && g_stalkerTracer->IsTracing())
         {
             g_stalkerTracer->OnBreakpoint(addr);
@@ -596,6 +700,8 @@ namespace
         g_moduleCache.Refresh();
         if (g_ptSetRecorder && g_ptSetRecorder->IsActive())
             g_ptSetRecorder->OnLoadDll();
+        if (g_flipRun && g_flipRun->IsActive())
+            g_flipRun->OnLoadDll();
         if (g_fastTracer && g_fastTracer->IsTracing())
             g_fastTracer->OnModulesChanged();
     }
@@ -812,6 +918,14 @@ namespace
         return true;
     }
 
+    bool cmdTvFlipStop(int, char**)
+    {
+        if (g_flipRun && g_flipRun->IsActive())
+            return g_flipRun->Stop("Stopped by user");
+        _plugin_logputs("[FLIP] No active flip run.");
+        return false;
+    }
+
     bool cmdTvStatus(int, char**)
     {
         const char* mode = "Idle";
@@ -876,6 +990,7 @@ extern "C" __declspec(dllexport) bool pluginit(PLUG_INITSTRUCT* initStruct)
     g_fastTracer = std::make_unique<tvbridge::FastTracer>(g_moduleCache, g_pipeClient);
     g_stalkerTracer = std::make_unique<tvbridge::FridaStalkerTracer>(g_moduleCache, g_pipeClient);
     g_ptSetRecorder = std::make_unique<tvbridge::PtSetRecorder>(*g_stalkerTracer, g_moduleCache, g_pipeClient);
+    g_flipRun = std::make_unique<tvbridge::FlipRunController>(g_moduleCache, g_pipeClient);
     g_agentHost = std::make_unique<tvbridge::AgentHost>(g_moduleCache, g_pipeClient);
 
     _plugin_registercallback(g_pluginHandle, CB_TRACEEXECUTE, cbTraceExecute);
@@ -902,6 +1017,7 @@ extern "C" __declspec(dllexport) bool pluginit(PLUG_INITSTRUCT* initStruct)
     _plugin_registercommand(g_pluginHandle, "tvto", cmdTvTo, true);
     _plugin_registercommand(g_pluginHandle, "tvjit", cmdTvJit, true);
     _plugin_registercommand(g_pluginHandle, "tvstop", cmdTvStop, false);
+    _plugin_registercommand(g_pluginHandle, "tvflipstop", cmdTvFlipStop, false);
     _plugin_registercommand(g_pluginHandle, "tvstatus", cmdTvStatus, false);
     _plugin_registercommand(g_pluginHandle, "tvthreads", cmdTvThreads, false);
 
@@ -925,10 +1041,12 @@ extern "C" __declspec(dllexport) bool plugstop()
     _plugin_unregistercommand(g_pluginHandle, "tvto");
     _plugin_unregistercommand(g_pluginHandle, "tvjit");
     _plugin_unregistercommand(g_pluginHandle, "tvstop");
+    _plugin_unregistercommand(g_pluginHandle, "tvflipstop");
     _plugin_unregistercommand(g_pluginHandle, "tvstatus");
     _plugin_unregistercommand(g_pluginHandle, "tvthreads");
 
     StopAllTraces();
+    g_flipRun.reset();
     g_ptSetRecorder.reset();
     g_stalkerTracer.reset();
     g_agentHost.reset();

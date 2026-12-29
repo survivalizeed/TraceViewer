@@ -38,9 +38,15 @@ namespace tvbridge
         // One-way / Req-Resp: TraceViewer -> x64dbg Plugin (on kCmdPipeName)
         GotoAddress = 100,
         ReadMemory = 101,
+        StartFlipRun = 103,
+        StopFlipRun = 104,
     };
 
     constexpr uint32_t kMaxReadMemoryLen = 256u;
+    constexpr uint32_t kMaxFlipEntries = 500u;
+    constexpr uint32_t kMaxCmdPayloadLen = 524288u; // 512 KiB (supports 500-entry FlipRun batch)
+    constexpr uint16_t kFlipFlagSweep = 0x0001u;
+    constexpr uint16_t kFlipFlagTargetA = 0x0002u;
 
 #pragma pack(push, 1)
     struct FrameHeader

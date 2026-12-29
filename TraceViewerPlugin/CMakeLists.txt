@@ -33,6 +33,8 @@ add_library(TraceViewerPlugin SHARED
     src/FridaStalkerTracer.cpp
     src/PtSetRecorder.h
     src/PtSetRecorder.cpp
+    src/FlipRunController.h
+    src/FlipRunController.cpp
     src/AgentHost.h
     src/AgentHost.cpp
     src/pluginmain.cpp
