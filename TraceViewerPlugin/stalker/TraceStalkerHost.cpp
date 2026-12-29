@@ -391,6 +391,24 @@ namespace
         if (!st || !message)
             return;
 
+        if (data != nullptr && std::strstr(message, "\"agg\"") != nullptr)
+        {
+            gsize byteLen = 0;
+            const auto* raw = static_cast<const uint8_t*>(g_bytes_get_data(data, &byteLen));
+            if (raw && byteLen >= sizeof(StalkerAggEdge))
+            {
+                uint32_t count = static_cast<uint32_t>(byteLen / sizeof(StalkerAggEdge));
+                std::vector<uint8_t> pkt(4 + count * sizeof(StalkerAggEdge));
+                std::memcpy(pkt.data(), &count, 4);
+                std::memcpy(pkt.data() + 4, raw, count * sizeof(StalkerAggEdge));
+                uint16_t flags = st->isCompileMode.load(std::memory_order_relaxed) ? kStalkerEventFlagCompile : 0;
+                st->WriteFrame(StalkerMsgType::AggregatedEdges, flags, pkt.data(),
+                    static_cast<uint32_t>(pkt.size()));
+                st->totalEvents.fetch_add(count, std::memory_order_relaxed);
+            }
+            return;
+        }
+
         if (data != nullptr && std::strstr(message, "\"ev\"") != nullptr)
         {
             ProcessBinaryGumEvents(st, data);
@@ -428,7 +446,7 @@ namespace
         }
     }
 
-    std::string BuildAgentScript(uint32_t tid, FridaStalkerMode mode, bool skipSys, const std::vector<uint64_t>& stopAddrs)
+    std::string BuildAgentScript(uint32_t tid, FridaStalkerMode mode, bool skipSys, bool aggregate, const std::vector<uint64_t>& stopAddrs)
     {
         std::string stopListJs = "[";
         for (size_t i = 0; i < stopAddrs.size(); ++i)
@@ -443,12 +461,13 @@ namespace
         }
         stopListJs += "]";
 
-        char hdr[128]{};
+        char hdr[160]{};
         std::snprintf(hdr, sizeof(hdr),
-            "const CFG = { tid: %u, compile: %s, skipSys: %s, stopAddrs: ",
+            "const CFG = { tid: %u, compile: %s, skipSys: %s, aggregate: %s, stopAddrs: ",
             tid,
             (mode == FridaStalkerMode::Compile) ? "true" : "false",
-            skipSys ? "true" : "false");
+            skipSys ? "true" : "false",
+            aggregate ? "true" : "false");
 
         std::string prefix = std::string(hdr) + stopListJs + " };\n";
 
@@ -456,6 +475,7 @@ namespace
 'use strict';
 
 let g_stopped = false;
+let g_fastAgg = null;
 const g_stopPtrs = CFG.stopAddrs.map(a => ptr(a)).filter(p => !p.isNull());
 const g_stopSet = new Set(g_stopPtrs.map(p => p.toString()));
 const g_hasStop = g_stopSet.size > 0;
@@ -478,6 +498,56 @@ function containsAnyStop(mod) {
     return false;
 }
 
+function flushFastAgg() {
+    if (!g_fastAgg) return;
+    const agg = g_fastAgg;
+    g_fastAgg = null;
+
+    const usedCount = agg.state.add(24).readU32();
+    const overflow = agg.state.add(16).readU64().toNumber();
+    if (overflow > 0) {
+        send({ t: 'log', msg: '[WARN] In-process edge table overflowed (' + overflow + ' hits dropped past 524k unique edges).' });
+    }
+
+    const CHUNK = 4096;
+    let buf = new ArrayBuffer(CHUNK * 32);
+    let dv = new DataView(buf);
+    let outIdx = 0;
+
+    function flushChunk() {
+        if (outIdx === 0) return;
+        send({ t: 'agg' }, outIdx === CHUNK ? buf : buf.slice(0, outIdx * 32));
+        outIdx = 0;
+    }
+
+    for (let i = 0; i < usedCount; i++) {
+        const slot = agg.used.add(i * 4).readU32();
+        const entryPtr = agg.table.add(slot * 16);
+        const keyU64 = entryPtr.readU64();
+        if (keyU64.equals(0)) continue;
+
+        const prevId = keyU64.shr(32).toNumber() >>> 0;
+        const curId = keyU64.and(0xFFFFFFFF).toNumber() >>> 0;
+        const prevBlk = agg.blocks[prevId];
+        const curBlk = agg.blocks[curId];
+        if (!prevBlk || !curBlk) continue;
+
+        let cnt = entryPtr.add(8).readU64().toNumber();
+        if (cnt > 0xFFFFFFFF) cnt = 0xFFFFFFFF;
+
+        const off = outIdx * 32;
+        dv.setBigUint64(off + 0, BigInt(prevBlk.start), true);
+        dv.setBigUint64(off + 8, BigInt(prevBlk.end), true);
+        dv.setBigUint64(off + 16, BigInt(curBlk.start), true);
+        dv.setUint32(off + 24, cnt >>> 0, true);
+        dv.setUint32(off + 28, 0, true);
+        outIdx++;
+        if (outIdx >= CHUNK)
+            flushChunk();
+    }
+    flushChunk();
+}
+
 function finishTrace(reason) {
     if (g_stopped) return;
     g_stopped = true;
@@ -487,6 +557,11 @@ function finishTrace(reason) {
     } catch (e) {
         send({ t: 'log', msg: '[WARN] Stalker cleanup error: ' + e.message });
     }
+    try {
+        flushFastAgg();
+    } catch (e) {
+        send({ t: 'log', msg: '[WARN] Fast aggregator flush error: ' + e.message });
+    }
     send({ t: 'stopped', reason: reason || 'Stopped' });
 }
 
@@ -494,6 +569,79 @@ function waitStopMessage() {
     recv('stop', () => {
         finishTrace('Stopped by user');
     });
+}
+
+function createFastInProcessAggregator() {
+    const TABLE_CAP = 524288; // 16 bytes/entry = 8 MB
+    const table = Memory.alloc(TABLE_CAP * 16);
+    const used = Memory.alloc(TABLE_CAP * 4);
+    const state = Memory.alloc(48);
+    // [0]=prev_id(u32), [4]=has_prev(u32), [8]=table(ptr), [16]=overflow(u64),
+    // [24]=used_count(u32), [28]=pad(u32), [32]=used(ptr), [40]=total(u64)
+    state.writeU32(0);
+    state.add(4).writeU32(0);
+    state.add(8).writePointer(table);
+    state.add(16).writeU64(0);
+    state.add(24).writeU32(0);
+    state.add(28).writeU32(0);
+    state.add(32).writePointer(used);
+    state.add(40).writeU64(0);
+
+    const cm = new CModule(`
+        #include <stdint.h>
+        typedef struct { uint64_t key; uint64_t count; } Entry;
+        typedef struct {
+            uint32_t prev_id;
+            uint32_t has_prev;
+            Entry *table;
+            uint64_t overflow;
+            uint32_t used_count;
+            uint32_t pad;
+            uint32_t *used;
+            uint64_t total;
+        } State;
+
+        void record_block(State *st, uint32_t cur_id) {
+            st->total++;
+            if (!st->has_prev) {
+                st->prev_id = cur_id;
+                st->has_prev = 1;
+                return;
+            }
+            uint32_t prev = st->prev_id;
+            st->prev_id = cur_id;
+            uint64_t key = ((uint64_t)prev << 32) | (uint64_t)cur_id;
+            uint32_t idx = ((prev * 2654435761u) ^ cur_id) & 524287u;
+            Entry *tbl = st->table;
+            for (int i = 0; i < 16; i++) {
+                uint32_t slot = (idx + (uint32_t)i) & 524287u;
+                Entry *e = &tbl[slot];
+                if (e->key == key) {
+                    e->count++;
+                    return;
+                }
+                if (e->key == 0) {
+                    e->key = key;
+                    e->count = 1;
+                    if (st->used_count < 524288u)
+                        st->used[st->used_count++] = slot;
+                    return;
+                }
+            }
+            st->overflow++;
+        }
+    `);
+
+    return {
+        cm: cm,
+        recordFn: cm.record_block,
+        state: state,
+        table: table,
+        used: used,
+        blocks: [null],
+        blockMap: new Map(),
+        nextId: 1
+    };
 }
 
 (function init() {
@@ -516,39 +664,121 @@ function waitStopMessage() {
     }
 
     Stalker.trustThreshold = 0;
-    Stalker.queueCapacity = 262144;
-    Stalker.queueDrainInterval = 33;
 
-    const eventsOpt = CFG.compile
-        ? { call: false, ret: false, exec: false, block: false, compile: true }
-        : { call: false, ret: false, exec: false, block: true, compile: false };
-
-    const followOpts = {
-        events: eventsOpt,
-        onReceive(events) {
-            if (events && events.byteLength > 0) {
-                send({ t: 'ev' }, events);
-            }
+    // Fast path for block + aggregate: CModule in-process hash table (no QuickJS/IPC event flood, ~20x faster).
+    let useFastAgg = false;
+    if (CFG.aggregate && !CFG.compile) {
+        try {
+            g_fastAgg = createFastInProcessAggregator();
+            useFastAgg = true;
+        } catch (e) {
+            g_fastAgg = null;
+            send({ t: 'log', msg: '[WARN] CModule fast aggregator unavailable (' + e.message + '); falling back to onReceive.' });
         }
-    };
+    }
 
-    if (g_hasStop) {
+    const followOpts = {};
+    if (useFastAgg) {
+        const agg = g_fastAgg;
+        followOpts.events = { call: false, ret: false, exec: false, block: false, compile: false };
         followOpts.transform = function (iterator) {
-            let insn;
+            let insn = iterator.next();
+            if (insn === null) return;
+
+            const startPtr = insn.address;
+            const startStr = startPtr.toString();
+            let id = agg.blockMap.get(startStr);
+            if (id === undefined) {
+                id = agg.nextId++;
+                agg.blockMap.set(startStr, id);
+                agg.blocks.push({ start: startStr, end: startPtr.add(insn.size).toString() });
+            }
+
+            // Scalar-only Win64 ABI-safe call into CModule (never touches XMM/YMM/ZMM).
+            iterator.putPushfx();
+            iterator.putPushReg('rax');
+            iterator.putPushReg('rcx');
+            iterator.putPushReg('rdx');
+            iterator.putPushReg('r8');
+            iterator.putPushReg('r9');
+            iterator.putPushReg('r10');
+            iterator.putPushReg('r11');
+            iterator.putPushReg('rbx');
+            iterator.putMovRegReg('rbx', 'rsp');
+            iterator.putBytes([0x48, 0x83, 0xE4, 0xF0]); // and rsp, -16
+            iterator.putSubRegImm('rsp', 32);             // Win64 shadow space
+            iterator.putMovRegAddress('rcx', agg.state);
+            iterator.putMovRegU32('edx', id);
+            iterator.putMovRegAddress('rax', agg.recordFn);
+            iterator.putCallReg('rax');
+            iterator.putMovRegReg('rsp', 'rbx');
+            iterator.putPopReg('rbx');
+            iterator.putPopReg('r11');
+            iterator.putPopReg('r10');
+            iterator.putPopReg('r9');
+            iterator.putPopReg('r8');
+            iterator.putPopReg('rdx');
+            iterator.putPopReg('rcx');
+            iterator.putPopReg('rax');
+            iterator.putPopfx();
+
+            let lastEnd = startPtr.add(insn.size);
+            if (g_hasStop && !g_stopped) {
+                const a0 = insn.address.toString();
+                if (g_stopSet.has(a0)) {
+                    iterator.putCallout(function () {
+                        if (!g_stopped)
+                            finishTrace('Hit stop address ' + a0);
+                    });
+                }
+            }
+            iterator.keep();
+
             while ((insn = iterator.next()) !== null) {
-                if (!g_stopped) {
-                    const addrStr = insn.address.toString();
-                    if (g_stopSet.has(addrStr)) {
+                lastEnd = insn.address.add(insn.size);
+                if (g_hasStop && !g_stopped) {
+                    const ai = insn.address.toString();
+                    if (g_stopSet.has(ai)) {
                         iterator.putCallout(function () {
-                            if (!g_stopped) {
-                                finishTrace('Hit stop address ' + addrStr);
-                            }
+                            if (!g_stopped)
+                                finishTrace('Hit stop address ' + ai);
                         });
                     }
                 }
                 iterator.keep();
             }
+            agg.blocks[id].end = lastEnd.toString();
         };
+    } else {
+        Stalker.queueCapacity = 1048576;
+        Stalker.queueDrainInterval = 66;
+        followOpts.events = CFG.compile
+            ? { call: false, ret: false, exec: false, block: false, compile: true }
+            : { call: false, ret: false, exec: false, block: true, compile: false };
+        followOpts.onReceive = function (events) {
+            if (events && events.byteLength > 0) {
+                send({ t: 'ev' }, events);
+            }
+        };
+
+        if (g_hasStop) {
+            followOpts.transform = function (iterator) {
+                let insn;
+                while ((insn = iterator.next()) !== null) {
+                    if (!g_stopped) {
+                        const addrStr = insn.address.toString();
+                        if (g_stopSet.has(addrStr)) {
+                            iterator.putCallout(function () {
+                                if (!g_stopped) {
+                                    finishTrace('Hit stop address ' + addrStr);
+                                }
+                            });
+                        }
+                    }
+                    iterator.keep();
+                }
+            };
+        }
     }
 
     waitStopMessage();
@@ -751,7 +981,7 @@ int main(int argc, char** argv)
             g_signal_connect(session, "detached", G_CALLBACK(OnDetached), &st);
             if (!frida_session_is_detached(session))
             {
-                std::string scriptSrc = BuildAgentScript(targetTid, mode, skipSys, stopAddrs);
+                std::string scriptSrc = BuildAgentScript(targetTid, mode, skipSys, aggregate, stopAddrs);
                 FridaScriptOptions* opts = frida_script_options_new();
                 frida_script_options_set_name(opts, "tv_stalker");
                 frida_script_options_set_runtime(opts, FRIDA_SCRIPT_RUNTIME_QJS);
