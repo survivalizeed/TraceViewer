@@ -66,6 +66,210 @@ namespace
 
     void SendStatusLog(const std::string& text);
 
+    bool PromptLineDialog(const char* title, const char* prompt, char* outBuf, size_t outBufSize)
+    {
+        if (!outBuf || outBufSize == 0)
+            return false;
+
+        struct DialogState
+        {
+            HWND hEdit = nullptr;
+            bool ok = false;
+            bool done = false;
+            char* buf = nullptr;
+            size_t bufSize = 0;
+        };
+
+        static const wchar_t* kClassName = L"TraceViewerPluginPromptWnd";
+        static bool s_registered = false;
+        HINSTANCE hInst = GetModuleHandleW(nullptr);
+
+        auto wndProc = [](HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) -> LRESULT {
+            auto* st = reinterpret_cast<DialogState*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+            switch (msg)
+            {
+                case WM_CREATE:
+                {
+                    auto* cs = reinterpret_cast<CREATESTRUCTW*>(lParam);
+                    SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(cs->lpCreateParams));
+                    return 0;
+                }
+                case WM_CTLCOLORSTATIC:
+                {
+                    HDC hdc = reinterpret_cast<HDC>(wParam);
+                    SetTextColor(hdc, RGB(235, 235, 235));
+                    SetBkColor(hdc, RGB(24, 24, 24));
+                    static HBRUSH hBg = CreateSolidBrush(RGB(24, 24, 24));
+                    return reinterpret_cast<LRESULT>(hBg);
+                }
+                case WM_CTLCOLOREDIT:
+                {
+                    HDC hdc = reinterpret_cast<HDC>(wParam);
+                    SetTextColor(hdc, RGB(255, 255, 255));
+                    SetBkColor(hdc, RGB(38, 38, 38));
+                    static HBRUSH hEditBg = CreateSolidBrush(RGB(38, 38, 38));
+                    return reinterpret_cast<LRESULT>(hEditBg);
+                }
+                case WM_COMMAND:
+                {
+                    int id = LOWORD(wParam);
+                    if (id == IDOK && st && st->hEdit)
+                    {
+                        GetWindowTextA(st->hEdit, st->buf, static_cast<int>(st->bufSize));
+                        st->ok = true;
+                        st->done = true;
+                        DestroyWindow(hwnd);
+                        return 0;
+                    }
+                    if (id == IDCANCEL && st)
+                    {
+                        st->ok = false;
+                        st->done = true;
+                        DestroyWindow(hwnd);
+                        return 0;
+                    }
+                    break;
+                }
+                case WM_CLOSE:
+                    if (st) { st->ok = false; st->done = true; }
+                    DestroyWindow(hwnd);
+                    return 0;
+            }
+            return DefWindowProcW(hwnd, msg, wParam, lParam);
+        };
+
+        if (!s_registered)
+        {
+            WNDCLASSW wc{};
+            wc.lpfnWndProc = wndProc;
+            wc.hInstance = hInst;
+            wc.lpszClassName = kClassName;
+            wc.hCursor = LoadCursorW(nullptr, reinterpret_cast<LPCWSTR>(MAKEINTRESOURCEW(32512))); // IDC_ARROW
+            wc.hbrBackground = CreateSolidBrush(RGB(24, 24, 24));
+            if (RegisterClassW(&wc) || GetLastError() == ERROR_CLASS_ALREADY_EXISTS)
+                s_registered = true;
+        }
+
+        auto toWide = [](const char* s) -> std::wstring {
+            if (!s || !s[0]) return L"";
+            int n = MultiByteToWideChar(CP_UTF8, 0, s, -1, nullptr, 0);
+            if (n <= 1) return L"";
+            std::wstring w(static_cast<size_t>(n - 1), L'\0');
+            MultiByteToWideChar(CP_UTF8, 0, s, -1, w.data(), n);
+            return w;
+        };
+
+        HWND hOwner = GuiGetWindowHandle();
+        const int w = 440, h = 152;
+        RECT rc{ 0, 0, w, h };
+        DWORD style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU;
+        AdjustWindowRect(&rc, style, FALSE);
+        int winW = rc.right - rc.left;
+        int winH = rc.bottom - rc.top;
+
+        int posX = CW_USEDEFAULT, posY = CW_USEDEFAULT;
+        RECT ownerRc{};
+        if (hOwner && GetWindowRect(hOwner, &ownerRc))
+        {
+            posX = ownerRc.left + ((ownerRc.right - ownerRc.left) - winW) / 2;
+            posY = ownerRc.top + ((ownerRc.bottom - ownerRc.top) - winH) / 2;
+        }
+
+        DialogState state{};
+        state.buf = outBuf;
+        state.bufSize = outBufSize;
+
+        std::wstring wTitle = toWide(title);
+        std::wstring wPrompt = toWide(prompt);
+        std::wstring wInitial = toWide(outBuf);
+
+        HWND hwnd = CreateWindowExW(
+            WS_EX_DLGMODALFRAME | WS_EX_TOPMOST,
+            kClassName,
+            wTitle.c_str(),
+            style,
+            posX, posY, winW, winH,
+            hOwner, nullptr, hInst, &state);
+        if (!hwnd)
+            return GuiGetLineWindow(title, outBuf);
+
+        // Apply dark title bar on Windows 10/11 when available (no extra link dependency).
+        if (HMODULE hDwm = LoadLibraryW(L"dwmapi.dll"))
+        {
+            using DwmSetFn = HRESULT(WINAPI*)(HWND, DWORD, LPCVOID, DWORD);
+            if (auto pFn = reinterpret_cast<DwmSetFn>(GetProcAddress(hDwm, "DwmSetWindowAttribute")))
+            {
+                BOOL dark = TRUE;
+                pFn(hwnd, 20 /* DWMWA_USE_IMMERSIVE_DARK_MODE */, &dark, sizeof(dark));
+            }
+            FreeLibrary(hDwm);
+        }
+
+        HFONT hFont = CreateFontW(
+            -13, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
+            DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
+            CLEARTYPE_QUALITY, FIXED_PITCH | FF_MODERN, L"Consolas");
+
+        HWND hLabel = CreateWindowExW(0, L"STATIC", wPrompt.c_str(),
+            WS_CHILD | WS_VISIBLE | SS_LEFT,
+            16, 14, w - 32, 36, hwnd, nullptr, hInst, nullptr);
+        HWND hEdit = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", wInitial.c_str(),
+            WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_AUTOHSCROLL,
+            16, 56, w - 32, 26, hwnd, reinterpret_cast<HMENU>(1001), hInst, nullptr);
+        HWND hOk = CreateWindowExW(0, L"BUTTON", L"OK",
+            WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_DEFPUSHBUTTON,
+            w - 186, 100, 80, 28, hwnd, reinterpret_cast<HMENU>(IDOK), hInst, nullptr);
+        HWND hCancel = CreateWindowExW(0, L"BUTTON", L"Cancel",
+            WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON,
+            w - 96, 100, 80, 28, hwnd, reinterpret_cast<HMENU>(IDCANCEL), hInst, nullptr);
+
+        state.hEdit = hEdit;
+        if (hFont)
+        {
+            SendMessageW(hLabel, WM_SETFONT, reinterpret_cast<WPARAM>(hFont), TRUE);
+            SendMessageW(hEdit, WM_SETFONT, reinterpret_cast<WPARAM>(hFont), TRUE);
+            SendMessageW(hOk, WM_SETFONT, reinterpret_cast<WPARAM>(hFont), TRUE);
+            SendMessageW(hCancel, WM_SETFONT, reinterpret_cast<WPARAM>(hFont), TRUE);
+        }
+
+        if (hOwner) EnableWindow(hOwner, FALSE);
+        ShowWindow(hwnd, SW_SHOW);
+        UpdateWindow(hwnd);
+        SetFocus(hEdit);
+        SendMessageW(hEdit, EM_SETSEL, 0, -1);
+
+        MSG msg{};
+        while (!state.done && GetMessageW(&msg, nullptr, 0, 0) > 0)
+        {
+            if (msg.message == WM_KEYDOWN)
+            {
+                if (msg.wParam == VK_RETURN)
+                {
+                    SendMessageW(hwnd, WM_COMMAND, IDOK, 0);
+                    continue;
+                }
+                if (msg.wParam == VK_ESCAPE)
+                {
+                    SendMessageW(hwnd, WM_COMMAND, IDCANCEL, 0);
+                    continue;
+                }
+            }
+            if (!IsDialogMessageW(hwnd, &msg))
+            {
+                TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+        }
+
+        if (hOwner)
+        {
+            EnableWindow(hOwner, TRUE);
+            SetForegroundWindow(hOwner);
+        }
+        if (hFont) DeleteObject(hFont);
+        return state.ok;
+    }
+
     void HandleGotoCommand(const uint8_t* payload, uint32_t payloadLen)
     {
         if (payloadLen < 14)
@@ -630,7 +834,10 @@ namespace
             {
                 char line[GUI_MAX_LINE_SIZE]{};
                 std::snprintf(line, sizeof(line), "10");
-                if (GuiGetLineWindow("Frida Stalker Set Samples/Group (uses <<FSSTART>> / <<FSEND>>)", line))
+                if (PromptLineDialog(
+                        "TraceViewer - Frida Stalker Set Diff",
+                        "Samples per group (uses <<FSSTART>> / <<FSEND>>):",
+                        line, sizeof(line)))
                 {
                     uint32_t count = static_cast<uint32_t>(std::strtoul(line, nullptr, 0));
                     if (count == 0) count = 10;
@@ -648,7 +855,10 @@ namespace
             {
                 char line[GUI_MAX_LINE_SIZE]{};
                 std::snprintf(line, sizeof(line), "%u", g_cfgMaxSteps);
-                if (GuiGetLineWindow("TraceViewer Max Steps (0 = Unlimited)", line))
+                if (PromptLineDialog(
+                        "TraceViewer - Max Steps",
+                        "Max steps (0 = Unlimited):",
+                        line, sizeof(line)))
                 {
                     g_cfgMaxSteps = static_cast<uint32_t>(std::strtoul(line, nullptr, 0));
                     SaveSettings();
@@ -661,7 +871,10 @@ namespace
                 char line[GUI_MAX_LINE_SIZE]{};
                 if (g_cfgStopAddr != 0)
                     std::snprintf(line, sizeof(line), "0x%llX", static_cast<unsigned long long>(g_cfgStopAddr));
-                if (GuiGetLineWindow("TraceViewer Stop Address (0 or empty = None, supports expressions)", line))
+                if (PromptLineDialog(
+                        "TraceViewer - Stop Address",
+                        "Stop address (0 or empty = None, supports expressions):",
+                        line, sizeof(line)))
                 {
                     if (line[0] == '\0' || std::strcmp(line, "0") == 0)
                         g_cfgStopAddr = 0;
