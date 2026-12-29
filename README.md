@@ -7,7 +7,7 @@
 
 **Inspect, Live-Stream, Diff, Analyze, and Deobfuscate x64dbg Execution Traces at High Speed.**
 
-Trace Viewer is a modern C# WPF reverse-engineering environment paired with a native C++/MASM **x64dbg In-Process JIT Tracing Plugin** (`TraceViewerPlugin.dp64` + `TraceAgent64.dll`). Whether you are analyzing VMProtect/virtualized binaries, unpacking malware, diffing execution paths and concrete register/memory values, or slicing complex data flows, Trace Viewer gives you a fast, monochrome, analyst-first workflow.
+Trace Viewer is a modern C# WPF reverse-engineering environment paired with a native C++/MASM **x64dbg Tracing Plugin** (`TraceViewerPlugin.dp64`, `TraceStalkerHost.exe`, and `TraceAgent64.dll`). Whether you are analyzing VMProtect/virtualized binaries, unpacking malware, diffing execution paths and concrete register/memory values, or slicing complex data flows, Trace Viewer gives you a fast, monochrome, analyst-first workflow.
 
 ---
 
@@ -15,8 +15,8 @@ Trace Viewer is a modern C# WPF reverse-engineering environment paired with a na
 
 ### 1. Live Tracing from x64dbg (Fast Debugger, Frida Stalker & Legacy JIT)
 - **Fast Debugger Trace (`tvtrace`, Default):** Safe TitanEngine/GleeBug callback stepping with full register & memory deltas, smart system-DLL skipping (logs API calls, string previews, and `RAX` return values), and unlimited streaming over `\\.\pipe\TraceViewerBridge`.
-- **Frida Stalker Single-Thread Trace (`tvfs`, No Admin):** Runs an isolated static native host (`TraceStalkerHost.exe`, built against `frida-core-devkit`) that attaches `Stalker.follow(tid)` to **only the paused target thread** — safe even on 170+ thread processes with zero kernel-driver involvement and zero ring-buffer wrap. Streams compact `(srcRip, dstRip)` block edges and executable snapshots over `\\.\pipe\TraceViewerBridge` (`FS LIVE:` badge, `[LIVE FS]` tab). Respects `Skip System DLLs` via `Stalker.exclude`.
-- **Multi-Sample Frida Stalker Set Diff (`tvfsset`, `.ptset`):** Records two groups of ASLR-normalized samples (`A` vs `B`) with automatic process restarts between `<<FSSTART>>` and `<<FSEND>>` x64dbg comments. Uses an **in-process Frida `CModule` edge+hitcount hash table** (~20× faster than IPC streaming, catching early loop exits like `3×` vs. `10×`). Temporarily disables existing breakpoints during capture and restores them afterward. Saves a compact `.ptset` file (auto-opened in Trace Viewer's `DIFF` tab via `PtSetReady`).
+- **Frida Stalker Single-Thread Trace (`tvfs`, No Admin):** Runs an isolated static native host (`TraceStalkerHost.exe`, built against `frida-core-devkit`) that attaches `Stalker.follow(tid)` to **only the paused target thread** — safe even on 170+ thread processes with zero kernel-driver involvement and zero ring-buffer wrap. Streams compact `(srcRip, dstRip)` block edges and executable snapshots over `\\.\pipe\TraceViewerBridge` (`FS LIVE:` badge, `[LIVE FS]` tab). Respects `Skip System DLLs` via `Stalker.exclude` while keeping EH-critical system DLLs (`ntdll`, `kernelbase`, `kernel32`, `vcruntime*`) unexcluded so caught C++/SEH exceptions (`0xE06D7363`) unwind safely. Includes a temporary `DR0` hardware stop fallback with clean flush-before-teardown.
+- **Multi-Sample Frida Stalker Set Diff (`tvfsset`, `.ptset`):** Records two groups of ASLR-normalized samples (`A` vs `B`) with automatic process restarts between `<<FSSTART>>` and `<<FSEND>>` x64dbg comments. Uses an **in-process Frida `CModule` edge+hitcount hash table** (~20× faster than IPC streaming, catching early loop exits like `3×` vs. `10×`), flushes on `NtTerminateProcess`, and logs `agg stats`. Temporarily disables existing breakpoints (including unloaded-module BPs via `mod + RVA` / `BpRefRva`, with a pre-sample re-sweep so no `0xCC` enters Stalker's JIT cache) and restores them cleanly afterward (preserving `singleshoot`). Saves a compact `.ptset` file (auto-opened in Trace Viewer's `DIFF` tab via `PtSetReady`).
 - **Legacy In-Process JIT Agent (`tvjit`, Experimental):** Retained in the build via `TraceAgent64.dll` for opt-in experimental use.
 - **Standalone Export:** Export any live-streamed trace directly to standard `.trace64` via `FILE → Export Trace (.trace64)...` or save it inside a `.tvproj` archive.
 
@@ -96,7 +96,7 @@ Trace Viewer is a modern C# WPF reverse-engineering environment paired with a na
 3. Launch **TraceViewer.exe** and **x64dbg** (the status badge in TraceViewer will switch from `x64dbg: waiting` to `x64dbg: connected (no target)` and update live on attach, pause, resume, step, and detach).
 4. Pause your target in x64dbg and start tracing via:
    - Menu: `Plugins → TraceViewer Bridge → Start Fast Trace (Safe Debugger)` (default) or `Start Frida Stalker Trace (Single-Thread)`
-   - Multi-sample Set Diff: place `<<FSSTART>>` / `<<FSEND>>` comments and run `Start Frida Stalker Set Diff (A/B Auto-Restart)...` or `tvfsset [count]`
+   - Multi-sample Set Diff: place `<<FSSTART>>` / `<<FSEND>>` comments and run `Start Frida Stalker Set Diff (A/B Auto-Restart)...` or `tvfsset [count]` (x64dbg plugin prompts for samples/group, max steps, and stop address use a high-contrast dark native dialog)
    - Command bar: `tvtrace [maxSteps] [skipSystemDlls] [stopAddress]`, `tvfs [stopAddr]`, `tvfsset [count]`, `tvto <addr>`, `tvsafe`, `tvjit` (legacy), `tvstop`, `tvstatus`.
 
 ---
@@ -123,6 +123,7 @@ cmake -S TraceViewerPlugin -B TraceViewerPlugin/build -A x64 `
 cmake --build TraceViewerPlugin/build --config Release
 ```
 Note: For `TraceStalkerHost.exe`, place the extracted official `frida-core-devkit-<ver>-windows-x86_64` package at `TraceViewerPlugin/build/_deps/frida-core-devkit` (or pass `-DFRIDA_CORE_DEVKIT_DIR=...`). All native targets link statically (`/MT`).
+
 ---
 
 ## Contributing
