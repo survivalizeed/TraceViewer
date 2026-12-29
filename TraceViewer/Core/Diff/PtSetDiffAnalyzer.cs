@@ -58,6 +58,20 @@ namespace TraceViewer.Core.Diff
         public List<PtSetDiffItem> Items { get; init; } = [];
     }
 
+    public readonly record struct FlipBreakpointTarget(
+        ushort SrcModIdx,
+        uint SrcRva,
+        string ModuleName,
+        string Location,
+        string Disasm);
+
+    public sealed record FlipBreakpointSelection(
+        List<FlipBreakpointTarget> Targets,
+        int TotalFlips,
+        int SkippedNonConditional,
+        int SkippedInvalidModule,
+        int TruncatedCount);
+
     /// <summary>
     /// Differential analyzer across two groups of Frida Stalker restart samples (A1..An vs B1..Bm).
     /// Automatically filters out noise (branches/edges that fluctuate inside A or inside B)
@@ -65,6 +79,58 @@ namespace TraceViewer.Core.Diff
     /// </summary>
     public static class PtSetDiffAnalyzer
     {
+        public static FlipBreakpointSelection SelectFlipBreakpointTargets(PtSetDiffReport? report, int maxCount = 500)
+        {
+            if (report?.Document == null || report.Items == null || report.Items.Count == 0 || maxCount <= 0)
+                return new FlipBreakpointSelection([], 0, 0, 0, 0);
+
+            int totalFlips = 0;
+            int skippedNonCond = 0;
+            int skippedInvalidMod = 0;
+            int truncated = 0;
+            var seen = new HashSet<(ushort ModIdx, uint Rva)>();
+            var targets = new List<FlipBreakpointTarget>();
+
+            foreach (var item in report.Items)
+            {
+                if (item.Kind != PtSetDiffKind.Flip)
+                    continue;
+
+                totalFlips++;
+                if (item.SrcModIdx == PtSetDocument.InvalidModIdx || item.SrcModIdx >= report.Document.Modules.Count)
+                {
+                    skippedInvalidMod++;
+                    continue;
+                }
+
+                string modName = report.Document.Modules[item.SrcModIdx];
+                if (string.IsNullOrWhiteSpace(modName))
+                {
+                    skippedInvalidMod++;
+                    continue;
+                }
+
+                string mnemonic = TraceNormalizer.ExtractMnemonic(item.Disasm);
+                if (!string.IsNullOrEmpty(mnemonic) && !TraceNormalizer.IsConditionalBranch(mnemonic))
+                {
+                    skippedNonCond++;
+                    continue;
+                }
+
+                if (!seen.Add((item.SrcModIdx, item.SrcRva)))
+                    continue;
+
+                if (targets.Count >= maxCount)
+                {
+                    truncated++;
+                    continue;
+                }
+
+                targets.Add(new FlipBreakpointTarget(item.SrcModIdx, item.SrcRva, modName, item.Location, item.Disasm));
+            }
+
+            return new FlipBreakpointSelection(targets, totalFlips, skippedNonCond, skippedInvalidMod, truncated);
+        }
         public static PtSetDiffReport Analyze(PtSetDocument doc, double minConsistency = 1.0)
         {
             double minC = Math.Clamp(minConsistency, 0.5, 1.0);

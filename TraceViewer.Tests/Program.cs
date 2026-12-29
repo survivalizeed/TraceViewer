@@ -493,6 +493,10 @@ namespace TraceViewer.Tests
                 Console.WriteLine("[VERIFY 15] StringLiteralResolver & ReadMemory protocol roundtrip...");
                 if (!VerifyStringLiteralResolver())
                     failures++;
+
+                Console.WriteLine("[VERIFY 16] SetBreakpoints TVB1 protocol roundtrip, pipe E2E & FLIPS conditional-jump selection...");
+                if (!VerifySetBreakpointsAndFlipSelection())
+                    failures++;
             }
             finally
             {
@@ -2382,6 +2386,157 @@ namespace TraceViewer.Tests
             }
 
             Console.WriteLine("  [PASS] StringLiteralResolver (ASCII/UTF-16LE, mem/imm/reg/stack/heap/PE, ASCII column, double-deref + future-step Follow, noise filter) and ReadMemory protocol roundtrip verified.");
+            return true;
+        }
+
+        private static bool VerifySetBreakpointsAndFlipSelection()
+        {
+            // 1. Legacy message IDs preserved + new SetBreakpoints ID
+            if (X64DbgCmdClient.MsgGotoAddress != 100 ||
+                X64DbgCmdClient.MsgReadMemory != 101 ||
+                X64DbgCmdClient.MsgSetBreakpoints != 102)
+            {
+                Console.WriteLine("  [FAIL] BridgeMsgType command IDs mismatch");
+                return false;
+            }
+
+            // 2. Request serialize/parse roundtrip (SingleShot=true)
+            var targets = new List<BreakpointTarget>
+            {
+                new(0, "app.exe", 0x1234),
+                new(0x7FF600002000UL, "helper_ü.dll", 0x2000)
+            };
+            byte[] req = X64DbgCmdClient.BuildSetBreakpointsRequest(targets, singleShot: true);
+            if (!X64DbgCmdClient.TryParseSetBreakpointsRequest(req, out bool singleShot, out var parsedTargets) ||
+                !singleShot ||
+                parsedTargets.Count != 2 ||
+                parsedTargets[0] != targets[0] ||
+                parsedTargets[1] != targets[1])
+            {
+                Console.WriteLine("  [FAIL] SetBreakpoints request roundtrip mismatch (singleShot=true)");
+                return false;
+            }
+
+            // 3. SingleShot=false + clamping above MaxSetBreakpointsCount
+            var oversized = new List<BreakpointTarget>(X64DbgCmdClient.MaxSetBreakpointsCount + 25);
+            for (int i = 0; i < X64DbgCmdClient.MaxSetBreakpointsCount + 25; i++)
+                oversized.Add(new BreakpointTarget(0, "app.exe", (uint)(0x1000 + i * 4)));
+            byte[] clampedReq = X64DbgCmdClient.BuildSetBreakpointsRequest(oversized, singleShot: false);
+            if (!X64DbgCmdClient.TryParseSetBreakpointsRequest(clampedReq, out bool clampedSs, out var clampedTargets) ||
+                clampedSs ||
+                clampedTargets.Count != X64DbgCmdClient.MaxSetBreakpointsCount)
+            {
+                Console.WriteLine($"  [FAIL] SetBreakpoints clamping mismatch: ss={clampedSs}, count={clampedTargets.Count}");
+                return false;
+            }
+
+            // 4. Truncated/malformed frames rejected cleanly
+            if (X64DbgCmdClient.TryParseSetBreakpointsRequest(req.AsSpan(0, req.Length - 2), out _, out _) ||
+                X64DbgCmdClient.TryParseSetBreakpointsResponse(new byte[10], out _))
+            {
+                Console.WriteLine("  [FAIL] Truncated SetBreakpoints frames should be rejected");
+                return false;
+            }
+
+            // 5. Response roundtrip
+            byte[] resp = X64DbgCmdClient.BuildSetBreakpointsResponse(accepted: true, setCount: 12, skippedExistingCount: 3, failedCount: 1);
+            if (!X64DbgCmdClient.TryParseSetBreakpointsResponse(resp, out var parsedResp) ||
+                !parsedResp.Accepted || parsedResp.SetCount != 12 || parsedResp.SkippedExistingCount != 3 || parsedResp.FailedCount != 1)
+            {
+                Console.WriteLine("  [FAIL] SetBreakpoints response roundtrip mismatch");
+                return false;
+            }
+
+            // 6. Named Pipe E2E roundtrip (accepted=true and accepted=false)
+            foreach (bool accept in new[] { true, false })
+            {
+                string pipeName = $"TraceViewerCmd_Test_{Guid.NewGuid():N}";
+                bool serverOk = false;
+                var serverTask = Task.Run(() =>
+                {
+                    using var srv = new System.IO.Pipes.NamedPipeServerStream(
+                        pipeName,
+                        System.IO.Pipes.PipeDirection.InOut,
+                        1,
+                        System.IO.Pipes.PipeTransmissionMode.Byte,
+                        System.IO.Pipes.PipeOptions.None);
+                    srv.WaitForConnection();
+                    byte[] hdr = new byte[X64DbgBridgeProtocol.HeaderSize];
+                    if (srv.ReadAtLeast(hdr, hdr.Length, throwOnEndOfStream: false) != hdr.Length)
+                        return;
+                    uint payloadLen = System.Buffers.Binary.BinaryPrimitives.ReadUInt32LittleEndian(hdr.AsSpan(8, 4));
+                    byte[] frame = new byte[hdr.Length + payloadLen];
+                    hdr.CopyTo(frame, 0);
+                    if (payloadLen > 0 && srv.ReadAtLeast(frame.AsSpan(hdr.Length), (int)payloadLen, throwOnEndOfStream: false) != (int)payloadLen)
+                        return;
+
+                    if (X64DbgCmdClient.TryParseSetBreakpointsRequest(frame, out bool ss, out var ts) &&
+                        ss && ts.Count == 2 && ts[0].ModuleName == "app.exe" && ts[0].Rva == 0x1234)
+                    {
+                        serverOk = true;
+                        byte[] outFrame = accept
+                            ? X64DbgCmdClient.BuildSetBreakpointsResponse(true, 2, 0, 0)
+                            : X64DbgCmdClient.BuildSetBreakpointsResponse(false, 0, 0, 0);
+                        srv.Write(outFrame, 0, outFrame.Length);
+                        srv.Flush();
+                    }
+                });
+
+                bool clientOk = X64DbgCmdClient.TrySetBreakpoints(targets, singleShot: true, out var pipeRes, timeoutMs: 2000, pipeName: pipeName);
+                if (!serverTask.Wait(3000) || !serverOk)
+                {
+                    Console.WriteLine($"  [FAIL] SetBreakpoints pipe server verification failed (accept={accept})");
+                    return false;
+                }
+                if (clientOk != accept || (accept && pipeRes.SetCount != 2))
+                {
+                    Console.WriteLine($"  [FAIL] SetBreakpoints pipe client result mismatch (accept={accept}, clientOk={clientOk}, set={pipeRes.SetCount})");
+                    return false;
+                }
+            }
+
+            // 7. FLIPS conditional-jump selector logic
+            var doc = new PtSetDocument
+            {
+                Modules = ["app.exe", ""],
+                GroupNameA = "A",
+                GroupNameB = "B"
+            };
+            var report = new PtSetDiffReport
+            {
+                Document = doc,
+                FlipCount = 6,
+                OnlyACount = 1,
+                OnlyBCount = 1,
+                CountDiffCount = 1,
+                Items =
+                [
+                    new PtSetDiffItem { Kind = PtSetDiffKind.Flip, SrcModIdx = 0, SrcRva = 0x100, Location = "app.exe+0x100", Disasm = "je 0x110" },
+                    new PtSetDiffItem { Kind = PtSetDiffKind.Flip, SrcModIdx = 0, SrcRva = 0x100, Location = "app.exe+0x100", Disasm = "je 0x110" }, // duplicate
+                    new PtSetDiffItem { Kind = PtSetDiffKind.Flip, SrcModIdx = 0, SrcRva = 0x200, Location = "app.exe+0x200", Disasm = "" }, // missing disasm -> kept
+                    new PtSetDiffItem { Kind = PtSetDiffKind.Flip, SrcModIdx = 0, SrcRva = 0x300, Location = "app.exe+0x300", Disasm = "jmp rax" }, // non-conditional -> skipped
+                    new PtSetDiffItem { Kind = PtSetDiffKind.Flip, SrcModIdx = 0, SrcRva = 0x400, Location = "app.exe+0x400", Disasm = "jne 0x420" }, // would exceed cap=2 -> truncated
+                    new PtSetDiffItem { Kind = PtSetDiffKind.Flip, SrcModIdx = 1, SrcRva = 0x500, Location = "mod1+0x500", Disasm = "ja 0x510" }, // empty mod name -> skipped
+                    new PtSetDiffItem { Kind = PtSetDiffKind.OnlyA, SrcModIdx = 0, SrcRva = 0x600, Location = "app.exe+0x600", Disasm = "je 0x610" },
+                    new PtSetDiffItem { Kind = PtSetDiffKind.OnlyB, SrcModIdx = 0, SrcRva = 0x700, Location = "app.exe+0x700", Disasm = "jne 0x710" },
+                    new PtSetDiffItem { Kind = PtSetDiffKind.CountDiff, SrcModIdx = 0, SrcRva = 0x800, Location = "app.exe+0x800", Disasm = "jl 0x810" },
+                ]
+            };
+
+            var sel = PtSetDiffAnalyzer.SelectFlipBreakpointTargets(report, maxCount: 2);
+            if (sel.TotalFlips != 6 ||
+                sel.Targets.Count != 2 ||
+                sel.Targets[0].SrcRva != 0x100 ||
+                sel.Targets[1].SrcRva != 0x200 ||
+                sel.SkippedNonConditional != 1 ||
+                sel.SkippedInvalidModule != 1 ||
+                sel.TruncatedCount != 1)
+            {
+                Console.WriteLine($"  [FAIL] SelectFlipBreakpointTargets mismatch: total={sel.TotalFlips}, count={sel.Targets.Count}, nonCond={sel.SkippedNonConditional}, invalidMod={sel.SkippedInvalidModule}, trunc={sel.TruncatedCount}");
+                return false;
+            }
+
+            Console.WriteLine("  [PASS] SetBreakpoints TVB1 protocol roundtrip, pipe E2E (accept/reject), and FLIPS conditional-jump selector verified.");
             return true;
         }
     }
