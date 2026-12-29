@@ -780,7 +780,11 @@ namespace tvbridge
             ResumeTargetThreadIfSuspended(*st);
         }
 
-        // Wait briefly for Ready while ensuring targetTid resumes even on failure
+        // Flush batches promptly so TraceViewer updates live without waiting for 8192 edges.
+        constexpr size_t kFlushEdgeThreshold = 1024;
+        constexpr uint64_t kFlushIntervalMs = 50;
+        uint64_t lastFlushTick = GetTickCount64();
+
         std::vector<uint8_t> batchBuf;
         uint32_t batchEdges = 0;
 
@@ -845,6 +849,7 @@ namespace tvbridge
             std::memcpy(batchBuf.data() + sizeof(FrameHeader), &st->sessionId, 4);
             std::memcpy(batchBuf.data() + sizeof(FrameHeader) + 4, &batchEdges, 4);
             m_pipeClient.EnqueueRawFrame(std::move(batchBuf), true);
+            lastFlushTick = GetTickCount64();
             beginBatch();
         };
 
@@ -973,6 +978,12 @@ namespace tvbridge
                         st->hasPrevBlock = true;
                     }
                 }
+
+                if (!st->sampleMode && batchEdges > 0 &&
+                    (batchEdges >= kFlushEdgeThreshold || (GetTickCount64() - lastFlushTick) >= kFlushIntervalMs))
+                {
+                    flushBatch();
+                }
             }
             else if (type == StalkerMsgType::Log)
             {
@@ -1044,7 +1055,14 @@ namespace tvbridge
         if (hitStopAddr && hitAddr != 0 && DbgIsDebugging() && !DbgIsRunning() && !st->sampleMode)
         {
             duint cip = DbgValFromString("cip");
+            if (cip != static_cast<duint>(hitAddr))
+            {
+                _plugin_logprintf("[TraceViewerPlugin] [INFO] Stop trigger fired at 0x%llX; async pause landed at cip=0x%llX (Frida Stalker unfollow/JIT exit). Showing trigger address in disassembly.\n",
+                    static_cast<unsigned long long>(hitAddr),
+                    static_cast<unsigned long long>(cip));
+            }
             GuiDisasmAt(static_cast<duint>(hitAddr), cip);
+            GuiFocusView(GUI_DISASSEMBLY);
         }
 
         CleanupSessionHandles(*st);

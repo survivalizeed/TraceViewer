@@ -373,18 +373,29 @@ namespace TraceViewer
         private void LiveUiTimer_Tick(object? sender, EventArgs e)
         {
             if (!_liveBatchDirty) return;
-            _liveBatchDirty = false;
 
             var session = _activeLiveSession;
             if (session == null || ActiveTrace != session.Document)
+            {
+                _liveBatchDirty = false;
                 return;
+            }
 
             if (!session.IsFinished)
-                session.WithSyncLock(() => SyncLiveTraceView(forceScrollTail: true));
+            {
+                // Avoid stalling the WPF UI thread if the pipe reader is actively ingesting a large batch.
+                if (!session.TryWithSyncLock(() => SyncLiveTraceView(forceScrollTail: true)))
+                    return;
+            }
             else
+            {
                 SyncLiveTraceView(forceScrollTail: true);
+            }
+
+            _liveBatchDirty = false;
             double rateK = session.CurrentStepsPerSec / 1000.0;
-            Stats.Content = $"LIVE STREAM: {session.RowCount:N0} rows ({rateK:0.0}k/s, Skipped APIs: {session.SkippedApiCalls:N0})";
+            string label = session.IsFridaStalker ? "FS LIVE" : (session.IsIntelPt ? "PT LIVE" : "LIVE STREAM");
+            Stats.Content = $"{label}: {session.RowCount:N0} rows ({rateK:0.0}k/s, Skipped APIs: {session.SkippedApiCalls:N0})";
             UpdateX64DbgStatusUi();
         }
 

@@ -22,6 +22,8 @@ namespace TraceViewer.Core.Bridge
         private readonly Stopwatch _sw = Stopwatch.StartNew();
         private readonly List<SnapshotRegion> _snapshotRegions = [];
         private readonly Dictionary<(ulong StartIp, ulong EndIp), CachedBlockInstr[]> _blockCache = new();
+        private readonly Dictionary<ulong, string> _branchTargetCommentCache = new();
+        private readonly Dictionary<ulong, string> _unmappedCommentCache = new();
         private readonly StringBuilder _ptDisasmSb = new(64);
         private CapstoneX86Disassembler? _ptDisasm;
         private ulong _currentBlockStartIp;
@@ -356,6 +358,9 @@ namespace TraceViewer.Core.Bridge
             {
                 var trace = Document.TraceData;
                 _ptDisasm ??= TraceLoader.CreateX64Disassembler();
+                string tag = IsFridaStalker ? "FS" : "PT";
+                string unmappedTag = IsFridaStalker ? "[FS: unmapped]" : "[PT: unmapped]";
+                trace.Trace.EnsureCapacity(trace.Trace.Count + Math.Min(count * 4, 262144));
                 int appended = 0;
 
                 for (int i = 0; i < count; i++)
@@ -383,13 +388,28 @@ namespace TraceViewer.Core.Bridge
                         string comment = "";
                         if (ins.IsUnmapped)
                         {
-                            comment = dstRip != 0
-                                ? $"[PT: unmapped -> 0x{dstRip:X}]"
-                                : "[PT: unmapped]";
+                            if (dstRip != 0)
+                            {
+                                if (!_unmappedCommentCache.TryGetValue(dstRip, out comment!))
+                                {
+                                    comment = $"[{tag}: unmapped -> 0x{dstRip:X}]";
+                                    if (_unmappedCommentCache.Count < 65536)
+                                        _unmappedCommentCache[dstRip] = comment;
+                                }
+                            }
+                            else
+                            {
+                                comment = unmappedTag;
+                            }
                         }
                         else if (isLast && dstRip != 0)
                         {
-                            comment = $"[PT -> 0x{dstRip:X}]";
+                            if (!_branchTargetCommentCache.TryGetValue(dstRip, out comment!))
+                            {
+                                comment = $"[{tag} -> 0x{dstRip:X}]";
+                                if (_branchTargetCommentCache.Count < 65536)
+                                    _branchTargetCommentCache[dstRip] = comment;
+                            }
                         }
 
                         var row = new TraceRow
@@ -600,6 +620,21 @@ namespace TraceViewer.Core.Bridge
             lock (_sync)
             {
                 action();
+            }
+        }
+
+        public bool TryWithSyncLock(Action action)
+        {
+            if (!System.Threading.Monitor.TryEnter(_sync))
+                return false;
+            try
+            {
+                action();
+                return true;
+            }
+            finally
+            {
+                System.Threading.Monitor.Exit(_sync);
             }
         }
 
