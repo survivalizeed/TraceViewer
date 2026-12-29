@@ -27,6 +27,7 @@ namespace tvbridge
         bool skipSystemDlls = true;
         FridaStalkerMode mode = FridaStalkerMode::Block;
         bool sampleMode = false; // If true, skips TraceStart/BranchBatch streaming and invokes onSampleDone
+        bool aggregateEdges = false; // In-host C++ (src, dst) -> hitCount aggregation (auto-enabled in sampleMode)
         bool manageBreakpoints = true; // Temporarily disables x64dbg BPs and converts them to Stalker stop triggers
         std::function<void(IptSampleResult&&)> onSampleDone;
     };
@@ -89,6 +90,7 @@ namespace tvbridge
             uint64_t traceStartTick = 0;
             bool skipSystemDlls = true;
             bool sampleMode = false;
+            bool aggregateEdges = false;
             FridaStalkerMode mode = FridaStalkerMode::Block;
             std::function<void(IptSampleResult&&)> onSampleDone;
             std::vector<SavedBp> savedBps;

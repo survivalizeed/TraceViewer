@@ -579,6 +579,7 @@ namespace tvbridge
             scfg.skipSystemDlls = m_skipSystemDlls;
             scfg.mode = m_stalkerMode;
             scfg.sampleMode = true;
+            scfg.aggregateEdges = true;
             scfg.manageBreakpoints = false; // PtSetRecorder already saves/disables/restores all BPs
             scfg.onSampleDone = [this](IptSampleResult&& res) {
                 WorkerEvent ev{};

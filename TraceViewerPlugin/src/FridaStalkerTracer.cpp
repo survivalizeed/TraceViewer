@@ -572,6 +572,7 @@ namespace tvbridge
         st->traceStartTick = GetTickCount64();
         st->skipSystemDlls = config.skipSystemDlls;
         st->sampleMode = config.sampleMode;
+        st->aggregateEdges = config.aggregateEdges || config.sampleMode;
         st->mode = config.mode;
         st->onSampleDone = config.onSampleDone;
         st->hDataPipe = hDataPipe;
@@ -688,7 +689,8 @@ namespace tvbridge
         std::wstring cmdLine = L"\"" + hostExe + L"\" --pipe \"" + pipeNameW + L"\" --pid " +
             std::to_wstring(pid) + L" --tid " + std::to_wstring(tid) +
             L" --mode " + ((config.mode == FridaStalkerMode::Compile) ? L"compile" : L"block") +
-            L" --skip-sys " + (config.skipSystemDlls ? L"1" : L"0");
+            L" --skip-sys " + (config.skipSystemDlls ? L"1" : L"0") +
+            L" --aggregate " + (st->aggregateEdges ? L"1" : L"0");
         if (!stopAddrsCsv.empty())
             cmdLine += L" --stop-addrs \"" + stopAddrsCsv + L"\"";
 
@@ -983,6 +985,67 @@ namespace tvbridge
                     (batchEdges >= kFlushEdgeThreshold || (GetTickCount64() - lastFlushTick) >= kFlushIntervalMs))
                 {
                     flushBatch();
+                }
+            }
+            else if (type == StalkerMsgType::AggregatedEdges)
+            {
+                if (payload.size() < 4)
+                    continue;
+                uint32_t count = 0;
+                std::memcpy(&count, payload.data(), 4);
+                size_t maxCount = (payload.size() - 4) / sizeof(StalkerAggEdge);
+                if (count > maxCount)
+                    count = static_cast<uint32_t>(maxCount);
+                bool isCompile = (hdr.flags & kStalkerEventFlagCompile) != 0;
+
+                for (uint32_t i = 0; i < count; ++i)
+                {
+                    StalkerAggEdge ae{};
+                    std::memcpy(&ae, payload.data() + 4 + i * sizeof(StalkerAggEdge), sizeof(ae));
+                    if (ae.srcStart == 0 || ae.srcEnd <= ae.srcStart || ae.hitCount == 0)
+                        continue;
+
+                    st->rawBlockEvents += ae.hitCount;
+
+                    if (isCompile || ae.dstStart == 0)
+                    {
+                        if (st->skipSystemDlls && IsSystemAddr(st->modules, ae.srcStart))
+                            continue;
+                        uint64_t lastIp = FindLastInstructionIp(*st, ae.srcStart, ae.srcEnd);
+                        uint64_t modBase = 0, modEnd = 0;
+                        uint64_t dst = ae.srcStart;
+                        if (FindModuleRange(st->modules, lastIp, modBase, modEnd) && ae.srcEnd > lastIp && ae.srcEnd < modEnd)
+                            dst = ae.srcEnd;
+
+                        uint64_t prev = st->sampleEdgeCounts[{ lastIp, dst }];
+                        uint64_t next = prev + ae.hitCount;
+                        st->sampleEdgeCounts[{ lastIp, dst }] = static_cast<uint32_t>((next > 0xFFFFFFFFull) ? 0xFFFFFFFFull : next);
+                        if (st->sampleOpcodes.find(lastIp) == st->sampleOpcodes.end())
+                        {
+                            uint8_t tmp[15]{};
+                            size_t got = ReadMemoryCached(*st, lastIp, tmp, sizeof(tmp));
+                            if (got > 0)
+                                st->sampleOpcodes.emplace(lastIp, std::vector<uint8_t>(tmp, tmp + got));
+                        }
+                    }
+                    else
+                    {
+                        if (st->skipSystemDlls && (IsSystemAddr(st->modules, ae.srcStart) || IsSystemAddr(st->modules, ae.dstStart)))
+                            continue;
+                        uint64_t lastIp = FindLastInstructionIp(*st, ae.srcStart, ae.srcEnd);
+                        uint64_t prev = st->sampleEdgeCounts[{ lastIp, ae.dstStart }];
+                        uint64_t next = prev + ae.hitCount;
+                        st->sampleEdgeCounts[{ lastIp, ae.dstStart }] = static_cast<uint32_t>((next > 0xFFFFFFFFull) ? 0xFFFFFFFFull : next);
+                        if (st->sampleOpcodes.find(lastIp) == st->sampleOpcodes.end())
+                        {
+                            uint8_t tmp[15]{};
+                            size_t got = ReadMemoryCached(*st, lastIp, tmp, sizeof(tmp));
+                            if (got > 0)
+                                st->sampleOpcodes.emplace(lastIp, std::vector<uint8_t>(tmp, tmp + got));
+                        }
+                    }
+                    st->totalEdges = st->sampleEdgeCounts.size();
+                    m_edgeCount.store(st->totalEdges, std::memory_order_release);
                 }
             }
             else if (type == StalkerMsgType::Log)

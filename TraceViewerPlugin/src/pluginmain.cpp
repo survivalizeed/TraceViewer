@@ -730,7 +730,7 @@ namespace
                     {
                         g_ptSetRecorder->StartStalkerSession(
                             count,
-                            tvbridge::FridaStalkerMode::Compile,
+                            tvbridge::FridaStalkerMode::Block, // In-host hitcount aggregation makes block fast & detects loop-count diffs
                             g_cfgSkipSystemDlls);
                     }
                 }
@@ -956,7 +956,7 @@ namespace
     bool cmdTvFsSet(int argc, char** argv)
     {
         uint32_t count = 10;
-        tvbridge::FridaStalkerMode mode = tvbridge::FridaStalkerMode::Compile; // Fast default for A/B diff
+        tvbridge::FridaStalkerMode mode = tvbridge::FridaStalkerMode::Block; // In-host hitcount aggregation detects early loop exits too
         if (argc >= 2)
             count = static_cast<uint32_t>(std::strtoul(argv[1], nullptr, 0));
         if (count == 0) count = 10;
@@ -964,7 +964,7 @@ namespace
         {
             if (!ParseFridaStalkerModeArg(argv[2], mode))
             {
-                _plugin_logputs("[TraceViewerPlugin] Usage: tvfsset [count] [compile|block]");
+                _plugin_logputs("[TraceViewerPlugin] Usage: tvfsset [count] [block|compile]");
                 return false;
             }
         }

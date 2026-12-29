@@ -1609,7 +1609,7 @@ namespace
         return (sink != 0) ? 0 : 1;
     }
 
-    bool TestFridaStalkerHostE2E(bool useStopTrigger = false)
+    bool TestFridaStalkerHostE2E(bool useStopTrigger = false, bool aggregate = false)
     {
         std::wstring exeDir = GetExeDirW();
         std::wstring hostExe = exeDir + L"TraceStalkerHost.exe";
@@ -1656,7 +1656,7 @@ namespace
         wchar_t pipeName[128]{};
         wchar_t ctlPipeName[144]{};
         std::swprintf(pipeName, sizeof(pipeName) / sizeof(wchar_t),
-            L"\\\\.\\pipe\\TraceViewerStalkerSelfTest_%lu_%d", GetCurrentProcessId(), useStopTrigger ? 2 : 1);
+            L"\\\\.\\pipe\\TraceViewerStalkerSelfTest_%lu_%d_%d", GetCurrentProcessId(), useStopTrigger ? 2 : 1, aggregate ? 1 : 0);
         std::swprintf(ctlPipeName, sizeof(ctlPipeName) / sizeof(wchar_t),
             L"%s_ctl", pipeName);
         HANDLE hDataPipe = CreateNamedPipeW(pipeName, PIPE_ACCESS_INBOUND,
@@ -1678,15 +1678,17 @@ namespace
         if (useStopTrigger)
         {
             std::swprintf(hostCmd, sizeof(hostCmd) / sizeof(wchar_t),
-                L"\"%s\" --pipe \"%s\" --pid %lu --tid %lu --mode block --skip-sys 1 --stop-addrs \"0x%llX\"",
+                L"\"%s\" --pipe \"%s\" --pid %lu --tid %lu --mode block --skip-sys 1 --aggregate %d --stop-addrs \"0x%llX\"",
                 hostExe.c_str(), pipeName, cpi.dwProcessId, cpi.dwThreadId,
+                aggregate ? 1 : 0,
                 static_cast<unsigned long long>(expectedStopAddr));
         }
         else
         {
             std::swprintf(hostCmd, sizeof(hostCmd) / sizeof(wchar_t),
-                L"\"%s\" --pipe \"%s\" --pid %lu --tid %lu --mode compile --skip-sys 1 --stop-addr 0x0",
-                hostExe.c_str(), pipeName, cpi.dwProcessId, cpi.dwThreadId);
+                L"\"%s\" --pipe \"%s\" --pid %lu --tid %lu --mode compile --skip-sys 1 --aggregate %d --stop-addr 0x0",
+                hostExe.c_str(), pipeName, cpi.dwProcessId, cpi.dwThreadId,
+                aggregate ? 1 : 0);
         }
 
         STARTUPINFOW hsi{};
@@ -1734,6 +1736,8 @@ namespace
         uint32_t excludedDlls = 0;
         uint64_t eventsSeen = 0;
         uint64_t validUserSpans = 0;
+        uint64_t totalAggHits = 0;
+        uint32_t maxAggHit = 0;
         uint64_t mainBase = 0;
         uint64_t mainSize = 0;
 
@@ -1789,6 +1793,23 @@ namespace
                         ++validUserSpans;
                 }
             }
+            else if (type == tvbridge::StalkerMsgType::AggregatedEdges && payload.size() >= 4)
+            {
+                uint32_t count = 0;
+                std::memcpy(&count, payload.data(), 4);
+                size_t maxCount = (payload.size() - 4) / sizeof(tvbridge::StalkerAggEdge);
+                if (count > maxCount) count = static_cast<uint32_t>(maxCount);
+                eventsSeen += count;
+                for (uint32_t i = 0; i < count; ++i)
+                {
+                    tvbridge::StalkerAggEdge ae{};
+                    std::memcpy(&ae, payload.data() + 4 + i * sizeof(tvbridge::StalkerAggEdge), sizeof(ae));
+                    totalAggHits += ae.hitCount;
+                    if (ae.hitCount > maxAggHit) maxAggHit = ae.hitCount;
+                    if (mainBase != 0 && ae.srcStart >= mainBase && ae.srcStart < mainBase + mainSize && ae.srcEnd > ae.srcStart)
+                        ++validUserSpans;
+                }
+            }
             else if (type == tvbridge::StalkerMsgType::Log && payload.size() >= 2)
             {
                 uint16_t len = 0;
@@ -1831,15 +1852,19 @@ namespace
         CloseHandle(cpi.hProcess);
 
         bool reasonOk = !useStopTrigger || (stopReason.rfind("Hit stop address", 0) == 0);
-        bool ok = connected && gotReady && gotStopped && reasonOk && eventsSeen > 0 && validUserSpans > 0 && excludedDlls > 0 && childExit == 0;
-        std::printf("  [%s] TraceStalkerHost.exe E2E (%s): ready=%d, stopped=%d, reason='%s', events=%llu, userSpans=%llu, excludedSysDlls=%u, childExit=%lu\n",
+        bool aggOk = !aggregate || (eventsSeen < 5000 && maxAggHit >= 10000 && totalAggHits >= 50000);
+        bool ok = connected && gotReady && gotStopped && reasonOk && aggOk && eventsSeen > 0 && validUserSpans > 0 && excludedDlls > 0 && childExit == 0;
+        const char* label = aggregate ? "block + agg + --stop-addrs" : (useStopTrigger ? "block + --stop-addrs" : "compile, FSH1 pipe");
+        std::printf("  [%s] TraceStalkerHost.exe E2E (%s): ready=%d, stopped=%d, reason='%s', events=%llu, userSpans=%llu, aggHits=%llu (max=%u), excludedSysDlls=%u, childExit=%lu\n",
             ok ? "PASS" : "FAIL",
-            useStopTrigger ? "block + --stop-addrs" : "compile, FSH1 pipe",
+            label,
             gotReady ? 1 : 0,
             gotStopped ? 1 : 0,
             stopReason.c_str(),
             static_cast<unsigned long long>(eventsSeen),
             static_cast<unsigned long long>(validUserSpans),
+            static_cast<unsigned long long>(totalAggHits),
+            maxAggHit,
             excludedDlls,
             childExit);
         return ok;
@@ -1907,7 +1932,11 @@ int main(int argc, char** argv)
         ++failures;
 
     std::printf("[SELF-TEST 7] TraceStalkerHost.exe block mode + --stop-addrs trigger E2E...\n");
-    if (!TestFridaStalkerHostE2E(true))
+    if (!TestFridaStalkerHostE2E(true, false))
+        ++failures;
+
+    std::printf("[SELF-TEST 8] TraceStalkerHost.exe in-host C++ hitcount aggregation E2E...\n");
+    if (!TestFridaStalkerHostE2E(true, true))
         ++failures;
 
     std::printf("\nAGENT SELF-TEST FAILURES: %d\n", failures);

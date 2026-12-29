@@ -1744,8 +1744,10 @@ namespace TraceViewer.Tests
             {
                 var edgesA = new List<PtSetEdge>
                 {
-                    new(0, 0x050, 0, 0x060, 1),   // common identical
-                    new(0, 0x100, 0, 0x200, 1),   // license check: 10/10 -> +0x200 in A
+                    new(0, 0x050, 0, 0x060, 1),             // common identical
+                    new(0, 0x100, 0, 0x200, 1),             // license check: 10/10 -> +0x200 in A
+                    new(0, 0x500, 0, 0x4E0, 3),             // early loop exit: consistently 3x in A
+                    new(0, 0x600, 0, 0x5F0, (s & 1) == 0 ? 5u : 7u), // overlapping count noise (5..7 vs 6..8)
                 };
                 if ((s & 1) == 0)
                     edgesA.Add(new(1, 0x900, 1, 0x910, 1)); // noise: 5/10 in A
@@ -1753,9 +1755,11 @@ namespace TraceViewer.Tests
 
                 var edgesB = new List<PtSetEdge>
                 {
-                    new(0, 0x050, 0, 0x060, 1),   // common identical
-                    new(0, 0x100, 0, 0x300, 1),   // license check: 10/10 -> +0x300 in B (FLIP!)
-                    new(0, 0x400, 0, 0x412, 1),   // ONLY B: 10/10 in B, 0/10 in A
+                    new(0, 0x050, 0, 0x060, 1),             // common identical
+                    new(0, 0x100, 0, 0x300, 1),             // license check: 10/10 -> +0x300 in B (FLIP!)
+                    new(0, 0x400, 0, 0x412, 1),             // ONLY B: 10/10 in B, 0/10 in A
+                    new(0, 0x500, 0, 0x4E0, 10),            // full loop: consistently 10x in B (COUNT DIFF!)
+                    new(0, 0x600, 0, 0x5F0, (s & 1) == 0 ? 6u : 8u), // overlapping count noise (5..7 vs 6..8)
                 };
                 if ((s & 1) == 1)
                     edgesB.Add(new(1, 0x900, 1, 0x910, 1)); // noise: 5/10 in B
@@ -1773,20 +1777,23 @@ namespace TraceViewer.Tests
             }
 
             var report = PtSetDiffAnalyzer.Analyze(loaded, minConsistency: 1.0);
-            if (report.FlipCount != 1 || report.OnlyACount != 0 || report.OnlyBCount != 1 || report.NoiseFilteredCount != 1)
+            if (report.FlipCount != 1 || report.OnlyACount != 0 || report.OnlyBCount != 1 || report.CountDiffCount != 1 || report.NoiseFilteredCount != 1)
             {
-                Console.WriteLine($"  [FAIL] PtSetDiff mismatch: flips={report.FlipCount}, onlyA={report.OnlyACount}, onlyB={report.OnlyBCount}, noise={report.NoiseFilteredCount}");
+                Console.WriteLine($"  [FAIL] PtSetDiff mismatch: flips={report.FlipCount}, onlyA={report.OnlyACount}, onlyB={report.OnlyBCount}, count={report.CountDiffCount}, noise={report.NoiseFilteredCount}");
                 return false;
             }
 
             if (report.Items[0].Kind != PtSetDiffKind.Flip || report.Items[0].SrcRva != 0x100 ||
-                report.Items[1].Kind != PtSetDiffKind.OnlyB || report.Items[1].SrcRva != 0x400)
+                report.Items[1].Kind != PtSetDiffKind.OnlyB || report.Items[1].SrcRva != 0x400 ||
+                report.Items[2].Kind != PtSetDiffKind.CountDiff || report.Items[2].SrcRva != 0x500 ||
+                !report.Items[2].SummaryA.StartsWith("3\u00D7", StringComparison.Ordinal) ||
+                !report.Items[2].SummaryB.StartsWith("10\u00D7", StringComparison.Ordinal))
             {
-                Console.WriteLine("  [FAIL] PtSetDiff item ranking mismatch");
+                Console.WriteLine("  [FAIL] PtSetDiff item ranking or COUNT summary mismatch");
                 return false;
             }
 
-            Console.WriteLine($"  [PASS] PtSet round-trip + noise-filtered diff verified (flips={report.FlipCount}, onlyB={report.OnlyBCount}, noiseFiltered={report.NoiseFilteredCount}).");
+            Console.WriteLine($"  [PASS] PtSet round-trip + noise-filtered diff verified (flips={report.FlipCount}, onlyB={report.OnlyBCount}, count={report.CountDiffCount}, noiseFiltered={report.NoiseFilteredCount}).");
             return true;
         }
 

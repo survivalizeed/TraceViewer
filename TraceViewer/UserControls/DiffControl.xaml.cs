@@ -537,6 +537,7 @@ namespace TraceViewer.UserControls
                 1 => _ptSetReport.Items.Where(i => i.Kind == PtSetDiffKind.Flip).ToList(),
                 2 => _ptSetReport.Items.Where(i => i.Kind == PtSetDiffKind.OnlyA).ToList(),
                 3 => _ptSetReport.Items.Where(i => i.Kind == PtSetDiffKind.OnlyB).ToList(),
+                4 => _ptSetReport.Items.Where(i => i.Kind == PtSetDiffKind.CountDiff).ToList(),
                 _ => _ptSetReport.Items
             };
 
@@ -549,7 +550,7 @@ namespace TraceViewer.UserControls
             }
 
             Txt_Summary.Text = $"A:{_ptSetReport.TotalSamplesA}  B:{_ptSetReport.TotalSamplesB}  |  " +
-                               $"{_ptSetReport.FlipCount} flips  {_ptSetReport.OnlyACount} onlyA  {_ptSetReport.OnlyBCount} onlyB  |  " +
+                               $"{_ptSetReport.FlipCount} flips  {_ptSetReport.OnlyACount} onlyA  {_ptSetReport.OnlyBCount} onlyB  {_ptSetReport.CountDiffCount} count  |  " +
                                $"{_ptSetReport.NoiseFilteredCount:N0} noise filtered";
             Txt_DetailBranchTitle.Text = System.IO.Path.GetFileName(_ptSetDoc.FilePath);
             Items_ContextA.ItemsSource = null;

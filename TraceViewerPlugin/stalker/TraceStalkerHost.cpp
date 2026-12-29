@@ -11,12 +11,36 @@
 #include <mutex>
 #include <string>
 #include <thread>
+#include <unordered_map>
 #include <vector>
 
 using namespace tvbridge;
 
 namespace
 {
+    struct AggEdgeKey
+    {
+        uint64_t srcStart = 0;
+        uint64_t srcEnd = 0;
+        uint64_t dstStart = 0;
+
+        bool operator==(const AggEdgeKey& o) const noexcept
+        {
+            return srcStart == o.srcStart && srcEnd == o.srcEnd && dstStart == o.dstStart;
+        }
+    };
+
+    struct AggEdgeKeyHash
+    {
+        size_t operator()(const AggEdgeKey& k) const noexcept
+        {
+            size_t h = std::hash<uint64_t>{}(k.srcStart);
+            h ^= std::hash<uint64_t>{}(k.srcEnd) * 0x9E3779B97F4A7C15ULL;
+            h ^= std::hash<uint64_t>{}(k.dstStart) * 0xBF58476D1CE4E5B9ULL;
+            return h;
+        }
+    };
+
     struct HostState
     {
         HANDLE hDataPipe = INVALID_HANDLE_VALUE; // Host -> Plugin (write-only)
@@ -28,11 +52,18 @@ namespace
         std::atomic<bool> stopRequested{ false };
         std::atomic<bool> stoppedSent{ false };
         std::atomic<bool> isCompileMode{ false };
+        std::atomic<bool> aggregateEdges{ false };
         std::atomic<uint64_t> totalEvents{ 0 };
         std::atomic<uint32_t> eventTypeMask{ 0 };
         uint64_t startTick = 0;
         std::string stopReason = "Stopped";
         std::mutex reasonMutex;
+
+        std::mutex aggMutex;
+        std::unordered_map<AggEdgeKey, uint64_t, AggEdgeKeyHash> aggMap;
+        bool aggHasPrev = false;
+        uint64_t aggPrevStart = 0;
+        uint64_t aggPrevEnd = 0;
 
         void SetStopReason(const std::string& reason)
         {
@@ -192,6 +223,50 @@ namespace
         return std::string(p, end);
     }
 
+    void FlushAggregatedEdges(HostState* st)
+    {
+        if (!st || !st->aggregateEdges.load(std::memory_order_acquire))
+            return;
+
+        std::unordered_map<AggEdgeKey, uint64_t, AggEdgeKeyHash> localMap;
+        {
+            std::lock_guard lock(st->aggMutex);
+            if (st->aggMap.empty())
+                return;
+            localMap.swap(st->aggMap);
+        }
+
+        constexpr size_t kMaxAggBatch = 4096;
+        const uint16_t flags = st->isCompileMode.load(std::memory_order_relaxed) ? kStalkerEventFlagCompile : 0;
+        std::vector<uint8_t> pkt;
+        pkt.resize(4 + std::min(localMap.size(), kMaxAggBatch) * sizeof(StalkerAggEdge));
+        uint32_t outCount = 0;
+
+        auto flush = [&]() {
+            if (outCount == 0)
+                return;
+            std::memcpy(pkt.data(), &outCount, 4);
+            st->WriteFrame(StalkerMsgType::AggregatedEdges, flags, pkt.data(),
+                static_cast<uint32_t>(4 + outCount * sizeof(StalkerAggEdge)));
+            outCount = 0;
+        };
+
+        for (const auto& [k, cnt] : localMap)
+        {
+            StalkerAggEdge ae{};
+            ae.srcStart = k.srcStart;
+            ae.srcEnd = k.srcEnd;
+            ae.dstStart = k.dstStart;
+            ae.hitCount = static_cast<uint32_t>((cnt > 0xFFFFFFFFull) ? 0xFFFFFFFFull : cnt);
+            ae.reserved = 0;
+            std::memcpy(pkt.data() + 4 + outCount * sizeof(StalkerAggEdge), &ae, sizeof(ae));
+            ++outCount;
+            if (outCount >= kMaxAggBatch)
+                flush();
+        }
+        flush();
+    }
+
     void ProcessBinaryGumEvents(HostState* st, GBytes* data)
     {
         gsize byteLen = 0;
@@ -207,10 +282,64 @@ namespace
         //   offset 24: reserved
         constexpr size_t kGumEventSize = 32;
         constexpr size_t kMaxBatchSpans = 8192;
+        constexpr size_t kMaxAggEntries = 500000;
 
         const size_t eventCount = byteLen / kGumEventSize;
         const uint32_t expectedMask = st->eventTypeMask.load(std::memory_order_relaxed);
-        const uint16_t flags = st->isCompileMode.load(std::memory_order_relaxed) ? kStalkerEventFlagCompile : 0;
+        const bool isCompile = st->isCompileMode.load(std::memory_order_relaxed);
+        const bool aggregate = st->aggregateEdges.load(std::memory_order_relaxed);
+        const uint16_t flags = isCompile ? kStalkerEventFlagCompile : 0;
+
+        if (aggregate)
+        {
+            bool needFlush = false;
+            uint64_t addedRaw = 0;
+            {
+                std::lock_guard lock(st->aggMutex);
+                for (size_t i = 0; i < eventCount; ++i)
+                {
+                    const uint8_t* ev = raw + i * kGumEventSize;
+                    uint32_t evType = 0;
+                    uint64_t startIp = 0;
+                    uint64_t endIp = 0;
+                    std::memcpy(&evType, ev, 4);
+                    if (expectedMask != 0)
+                    {
+                        if (evType != expectedMask)
+                            continue;
+                    }
+                    else if (evType != 8u && evType != 16u)
+                    {
+                        continue;
+                    }
+                    std::memcpy(&startIp, ev + 8, 8);
+                    std::memcpy(&endIp, ev + 16, 8);
+                    if (startIp == 0 || endIp <= startIp)
+                        continue;
+
+                    ++addedRaw;
+                    if (isCompile)
+                    {
+                        st->aggMap[AggEdgeKey{ startIp, endIp, 0 }] += 1;
+                    }
+                    else
+                    {
+                        if (st->aggHasPrev)
+                            st->aggMap[AggEdgeKey{ st->aggPrevStart, st->aggPrevEnd, startIp }] += 1;
+                        st->aggPrevStart = startIp;
+                        st->aggPrevEnd = endIp;
+                        st->aggHasPrev = true;
+                    }
+                }
+                if (st->aggMap.size() >= kMaxAggEntries)
+                    needFlush = true;
+            }
+            if (addedRaw > 0)
+                st->totalEvents.fetch_add(addedRaw, std::memory_order_relaxed);
+            if (needFlush)
+                FlushAggregatedEdges(st);
+            return;
+        }
 
         std::vector<uint8_t> pkt;
         pkt.resize(4 + std::min(eventCount, kMaxBatchSpans) * sizeof(StalkerBlockSpan));
@@ -281,6 +410,7 @@ namespace
 
         if (std::strstr(message, "\"stopped\"") != nullptr)
         {
+            FlushAggregatedEdges(st);
             std::string reason = ParseJsonString(message, "reason");
             st->SetStopReason(reason.empty() ? "Completed" : reason);
             st->stopRequested.store(true, std::memory_order_release);
@@ -491,6 +621,7 @@ int main(int argc, char** argv)
     uint32_t targetTid = 0;
     FridaStalkerMode mode = FridaStalkerMode::Block;
     bool skipSys = true;
+    bool aggregate = false;
     std::vector<uint64_t> stopAddrs;
 
     auto addStopAddr = [&](uint64_t addr) {
@@ -523,6 +654,8 @@ int main(int argc, char** argv)
         }
         else if (arg == "--skip-sys" && i + 1 < argc)
             skipSys = std::atoi(argv[++i]) != 0;
+        else if (arg == "--aggregate" && i + 1 < argc)
+            aggregate = std::atoi(argv[++i]) != 0;
         else if (arg == "--stop-addr" && i + 1 < argc)
             addStopAddr(std::strtoull(argv[++i], nullptr, 0));
         else if (arg == "--stop-addrs" && i + 1 < argc)
@@ -585,6 +718,7 @@ int main(int argc, char** argv)
     st.hDataPipe = hDataPipe;
     st.hCtlPipe = hCtlPipe;
     st.isCompileMode.store(mode == FridaStalkerMode::Compile, std::memory_order_relaxed);
+    st.aggregateEdges.store(aggregate, std::memory_order_relaxed);
     st.eventTypeMask.store(mode == FridaStalkerMode::Compile ? 16u : 8u, std::memory_order_relaxed);
     st.loop = g_main_loop_new(nullptr, TRUE);
 
@@ -665,6 +799,7 @@ int main(int argc, char** argv)
         frida_unref(localDevice);
     }
 
+    FlushAggregatedEdges(&st);
     st.SendStoppedOnce(st.GetStopReason());
     st.stopRequested.store(true, std::memory_order_release);
 

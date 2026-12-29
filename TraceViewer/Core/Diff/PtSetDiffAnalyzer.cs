@@ -6,9 +6,10 @@ namespace TraceViewer.Core.Diff
 {
     public enum PtSetDiffKind
     {
-        Flip,   // Same branch site, consistently different target in A vs B
-        OnlyA,  // Edge consistently executed in A, absent (or rare) in B
-        OnlyB,  // Edge consistently executed in B, absent (or rare) in A
+        Flip,      // Same branch site, consistently different target in A vs B
+        OnlyA,     // Edge consistently executed in A, absent (or rare) in B
+        OnlyB,     // Edge consistently executed in B, absent (or rare) in A
+        CountDiff, // Edge present in both A and B, but hit count ranges are cleanly separated (e.g. early loop exit)
     }
 
     public enum PtSetFilterMode
@@ -16,7 +17,8 @@ namespace TraceViewer.Core.Diff
         All,
         Flips,
         OnlyA,
-        OnlyB
+        OnlyB,
+        CountDiffs
     }
 
     public sealed class PtSetDiffItem
@@ -34,6 +36,7 @@ namespace TraceViewer.Core.Diff
             PtSetDiffKind.Flip => $"FLIP ({ConsistencyPercent}%)",
             PtSetDiffKind.OnlyA => $"ONLY A ({ConsistencyPercent}%)",
             PtSetDiffKind.OnlyB => $"ONLY B ({ConsistencyPercent}%)",
+            PtSetDiffKind.CountDiff => $"COUNT ({ConsistencyPercent}%)",
             _ => ""
         };
         public int ConsistencyPercent { get; init; }
@@ -51,6 +54,7 @@ namespace TraceViewer.Core.Diff
         public int FlipCount { get; init; }
         public int OnlyACount { get; init; }
         public int OnlyBCount { get; init; }
+        public int CountDiffCount { get; init; }
         public List<PtSetDiffItem> Items { get; init; } = [];
     }
 
@@ -79,9 +83,11 @@ namespace TraceViewer.Core.Diff
                 };
             }
 
-            // Collect per-edge presence across samples in A and B
+            // Collect per-edge presence and per-sample hit counts across A and B
             var edgePresenceA = new Dictionary<(ushort Sm, uint Sr, ushort Dm, uint Dr), HashSet<int>>();
             var edgePresenceB = new Dictionary<(ushort Sm, uint Sr, ushort Dm, uint Dr), HashSet<int>>();
+            var edgeCountsA = new Dictionary<(ushort Sm, uint Sr, ushort Dm, uint Dr), List<uint>>();
+            var edgeCountsB = new Dictionary<(ushort Sm, uint Sr, ushort Dm, uint Dr), List<uint>>();
             var allEdges = new HashSet<(ushort Sm, uint Sr, ushort Dm, uint Dr)>();
 
             // Track sites -> targets per sample (for branch flip detection)
@@ -100,6 +106,10 @@ namespace TraceViewer.Core.Diff
                     if (!edgePresenceA.TryGetValue(ek, out var set))
                         edgePresenceA[ek] = set = [];
                     set.Add(si);
+
+                    if (!edgeCountsA.TryGetValue(ek, out var clist))
+                        edgeCountsA[ek] = clist = new List<uint>(nA);
+                    clist.Add(e.HitCount);
 
                     var sk = (e.SrcModIdx, e.SrcRva);
                     if (!siteTargetsA.TryGetValue(sk, out var tmap))
@@ -120,6 +130,10 @@ namespace TraceViewer.Core.Diff
                     if (!edgePresenceB.TryGetValue(ek, out var set))
                         edgePresenceB[ek] = set = [];
                     set.Add(si);
+
+                    if (!edgeCountsB.TryGetValue(ek, out var clist))
+                        edgeCountsB[ek] = clist = new List<uint>(nB);
+                    clist.Add(e.HitCount);
 
                     var sk = (e.SrcModIdx, e.SrcRva);
                     if (!siteTargetsB.TryGetValue(sk, out var tmap))
@@ -237,6 +251,37 @@ namespace TraceViewer.Core.Diff
                                   (string.IsNullOrEmpty(dis) ? "" : $"  Disasm: {dis}")
                     });
                 }
+                else if (cntA >= reqA && cntB >= reqB &&
+                         edgeCountsA.TryGetValue(ek, out var cA) &&
+                         edgeCountsB.TryGetValue(ek, out var cB) &&
+                         TryComputeCountSeparation(cA, cB, reqA, reqB, out uint loA, out uint hiA, out uint loB, out uint hiB, out double sepRatio))
+                {
+                    string dstStr = doc.FormatLocation(ek.Dm, ek.Dr);
+                    string dis = doc.DisasmMap.GetValueOrDefault(sk, "");
+                    string rangeA = loA == hiA ? $"{loA}\u00D7" : $"{loA}\u2013{hiA}\u00D7";
+                    string rangeB = loB == hiB ? $"{loB}\u00D7" : $"{loB}\u2013{hiB}\u00D7";
+                    double consistency = ((double)cntA / nA + (double)cntB / nB) * 0.5;
+                    int pct = (int)Math.Round(consistency * 100.0);
+                    // Rank below FLIP (1.0+) and cleanly above pure noise, weighted slightly by magnitude ratio
+                    double score = 0.2 + Math.Min(sepRatio / 100.0, 0.7) * consistency;
+
+                    items.Add(new PtSetDiffItem
+                    {
+                        Kind = PtSetDiffKind.CountDiff,
+                        SrcModIdx = ek.Sm,
+                        SrcRva = ek.Sr,
+                        Location = doc.FormatLocation(ek.Sm, ek.Sr),
+                        Disasm = dis,
+                        SummaryA = $"{rangeA} \u2192 {dstStr}",
+                        SummaryB = $"{rangeB} \u2192 {dstStr}",
+                        ConsistencyPercent = pct,
+                        Score = score,
+                        Details = $"Hit count differs cleanly at {doc.FormatLocation(ek.Sm, ek.Sr)} \u2192 {dstStr}\n" +
+                                  $"  {doc.GroupNameA}: {rangeA} ({cntA}/{nA} runs)\n" +
+                                  $"  {doc.GroupNameB}: {rangeB} ({cntB}/{nB} runs)\n" +
+                                  (string.IsNullOrEmpty(dis) ? "" : $"  Disasm: {dis}")
+                    });
+                }
                 else if (cntA != nA || cntB != nB)
                 {
                     // Fluctuates within A and/or B -> noise!
@@ -253,7 +298,7 @@ namespace TraceViewer.Core.Diff
                 return x.SrcRva.CompareTo(y.SrcRva);
             });
 
-            int flips = 0, onlyA = 0, onlyB = 0;
+            int flips = 0, onlyA = 0, onlyB = 0, countDiffs = 0;
             for (int i = 0; i < items.Count; i++)
             {
                 items[i].Index = i + 1;
@@ -262,6 +307,7 @@ namespace TraceViewer.Core.Diff
                     case PtSetDiffKind.Flip: flips++; break;
                     case PtSetDiffKind.OnlyA: onlyA++; break;
                     case PtSetDiffKind.OnlyB: onlyB++; break;
+                    case PtSetDiffKind.CountDiff: countDiffs++; break;
                 }
             }
 
@@ -275,8 +321,60 @@ namespace TraceViewer.Core.Diff
                 FlipCount = flips,
                 OnlyACount = onlyA,
                 OnlyBCount = onlyB,
+                CountDiffCount = countDiffs,
                 Items = items
             };
+        }
+
+        private static bool TryComputeCountSeparation(
+            List<uint> countsA,
+            List<uint> countsB,
+            int reqA,
+            int reqB,
+            out uint loA,
+            out uint hiA,
+            out uint loB,
+            out uint hiB,
+            out double ratio)
+        {
+            loA = hiA = loB = hiB = 0;
+            ratio = 1.0;
+
+            if (countsA.Count < reqA || countsB.Count < reqB)
+                return false;
+
+            var sA = countsA.OrderBy(v => v).ToList();
+            var sB = countsB.OrderBy(v => v).ToList();
+
+            // Check strict separation using any contiguous core window of size reqA and reqB
+            // (for minConsistency=1.0, reqA==countsA.Count and reqB==countsB.Count).
+            int trimA = sA.Count - reqA;
+            int trimB = sB.Count - reqB;
+
+            for (int startA = 0; startA <= trimA; startA++)
+            {
+                uint curLoA = sA[startA];
+                uint curHiA = sA[startA + reqA - 1];
+                for (int startB = 0; startB <= trimB; startB++)
+                {
+                    uint curLoB = sB[startB];
+                    uint curHiB = sB[startB + reqB - 1];
+                    if (curHiA < curLoB)
+                    {
+                        loA = curLoA; hiA = curHiA; loB = curLoB; hiB = curHiB;
+                        ratio = curHiA > 0 ? (double)curLoB / curHiA : curLoB + 1.0;
+                        return true;
+                    }
+                    if (curHiB < curLoA)
+                    {
+                        loA = curLoA; hiA = curHiA; loB = curLoB; hiB = curHiB;
+                        ratio = curHiB > 0 ? (double)curLoA / curHiB : curLoA + 1.0;
+                        return true;
+                    }
+                }
+            }
+
+            return false;
         }
     }
 }

@@ -81,6 +81,7 @@
                             <ComboBoxItem Content="FLIPS"/>
                             <ComboBoxItem Content="ONLY A"/>
                             <ComboBoxItem Content="ONLY B"/>
+                            <ComboBoxItem Content="COUNT"/>
                         </ComboBox>
                     </StackPanel>
                 </StackPanel>
