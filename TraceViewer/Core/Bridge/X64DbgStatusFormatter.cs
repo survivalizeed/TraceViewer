@@ -22,7 +22,6 @@ namespace TraceViewer.Core.Bridge
         bool IsConnected,
         DebugStateInfo? State,
         bool IsSessionTracing,
-        bool IsIntelPt,
         int LiveRows,
         double LiveStepsPerSec,
         PtSetProgressInfo? PtSetProgress,
@@ -91,9 +90,8 @@ namespace TraceViewer.Core.Bridge
             else if (snap.IsSessionTracing || snap.State?.IsTracing == true)
             {
                 bool isFs = snap.IsFridaStalker || snap.State?.IsFridaStalkerActive == true;
-                bool isPt = !isFs && (snap.IsIntelPt || snap.State?.IsIntelPtActive == true);
-                string prefix = isFs ? "FS LIVE" : (isPt ? "PT LIVE" : "LIVE");
-                string unit = (isFs || isPt) ? "edges" : "rows";
+                string prefix = isFs ? "FS LIVE" : "LIVE";
+                string unit = isFs ? "edges" : "rows";
                 double rateK = snap.LiveStepsPerSec / 1000.0;
                 baseText = rateK > 0.1
                     ? string.Format(CultureInfo.InvariantCulture, "{0}: {1:N0} {2} ({3:0.0}k/s)", prefix, snap.LiveRows, unit, rateK)

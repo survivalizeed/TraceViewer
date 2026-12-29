@@ -59,7 +59,7 @@ namespace TraceViewer.Core.Diff
     }
 
     /// <summary>
-    /// Differential analyzer across two groups of Intel PT restart samples (A1..An vs B1..Bm).
+    /// Differential analyzer across two groups of Frida Stalker restart samples (A1..An vs B1..Bm).
     /// Automatically filters out noise (branches/edges that fluctuate inside A or inside B)
     /// and surfaces only reproducible differences between state A and state B.
     /// </summary>

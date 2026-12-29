@@ -265,9 +265,7 @@ namespace TraceViewer
                         double rateK = end.ElapsedMs > 0 ? (double)displayRows / end.ElapsedMs : 0.0;
                         Stats.Content = session.IsFridaStalker
                             ? $"IDs: {displayRows:N0}  -  Unique Addresses: {graph.UniqueIPAccesses?.Count ?? 0}  (Frida Stalker: {end.ElapsedMs} ms, {end.TotalRows:N0} edges, {end.Reason})"
-                            : session.IsIntelPt
-                                ? $"IDs: {displayRows:N0}  -  Unique Addresses: {graph.UniqueIPAccesses?.Count ?? 0}  (Intel PT: {end.ElapsedMs} ms, {end.TotalRows:N0} edges, Sync errors: {end.SkippedApiCalls}, {end.Reason})"
-                                : $"IDs: {displayRows:N0}  -  Unique Addresses: {graph.UniqueIPAccesses?.Count ?? 0}  (Live: {end.ElapsedMs} ms, {rateK:0.0}k steps/s, Skipped APIs: {end.SkippedApiCalls}, {end.Reason})";
+                            : $"IDs: {displayRows:N0}  -  Unique Addresses: {graph.UniqueIPAccesses?.Count ?? 0}  (Live: {end.ElapsedMs} ms, {rateK:0.0}k steps/s, Skipped APIs: {end.SkippedApiCalls}, {end.Reason})";
                         if (BlocksView.Visibility == Visibility.Visible)
                             BlocksHandler.FillBlocks();
                     }
@@ -394,7 +392,7 @@ namespace TraceViewer
 
             _liveBatchDirty = false;
             double rateK = session.CurrentStepsPerSec / 1000.0;
-            string label = session.IsFridaStalker ? "FS LIVE" : (session.IsIntelPt ? "PT LIVE" : "LIVE STREAM");
+            string label = session.IsFridaStalker ? "FS LIVE" : "LIVE STREAM";
             Stats.Content = $"{label}: {session.RowCount:N0} rows ({rateK:0.0}k/s, Skipped APIs: {session.SkippedApiCalls:N0})";
             UpdateX64DbgStatusUi();
         }
@@ -436,7 +434,6 @@ namespace TraceViewer
                 IsConnected: _bridgeServer?.IsConnected == true,
                 State: _lastX64DbgState,
                 IsSessionTracing: _activeLiveSession != null && !_activeLiveSession.IsFinished,
-                IsIntelPt: _activeLiveSession?.IsIntelPt == true,
                 LiveRows: _activeLiveSession?.RowCount ?? 0,
                 LiveStepsPerSec: _activeLiveSession?.CurrentStepsPerSec ?? 0,
                 PtSetProgress: _lastPtSetProgress,

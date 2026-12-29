@@ -564,8 +564,8 @@ namespace TraceViewer.UserControls
         {
             var ofd = new OpenFileDialog
             {
-                Filter = "Intel PT Set Files (*.ptset)|*.ptset|All files (*.*)|*.*",
-                Title = "Open Multi-Sample Intel PT Set (.ptset)"
+                Filter = "Branch Set Files (*.ptset)|*.ptset|All files (*.*)|*.*",
+                Title = "Open Multi-Sample Branch Set (.ptset)"
             };
             if (ofd.ShowDialog() == true)
             {

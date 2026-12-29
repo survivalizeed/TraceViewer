@@ -51,10 +51,8 @@ namespace
         FridaScript* script = nullptr;
         std::atomic<bool> stopRequested{ false };
         std::atomic<bool> stoppedSent{ false };
-        std::atomic<bool> isCompileMode{ false };
         std::atomic<bool> aggregateEdges{ false };
         std::atomic<uint64_t> totalEvents{ 0 };
-        std::atomic<uint32_t> eventTypeMask{ 0 };
         uint64_t startTick = 0;
         std::string stopReason = "Stopped";
         std::mutex reasonMutex;
@@ -237,7 +235,6 @@ namespace
         }
 
         constexpr size_t kMaxAggBatch = 4096;
-        const uint16_t flags = st->isCompileMode.load(std::memory_order_relaxed) ? kStalkerEventFlagCompile : 0;
         std::vector<uint8_t> pkt;
         pkt.resize(4 + std::min(localMap.size(), kMaxAggBatch) * sizeof(StalkerAggEdge));
         uint32_t outCount = 0;
@@ -246,7 +243,7 @@ namespace
             if (outCount == 0)
                 return;
             std::memcpy(pkt.data(), &outCount, 4);
-            st->WriteFrame(StalkerMsgType::AggregatedEdges, flags, pkt.data(),
+            st->WriteFrame(StalkerMsgType::AggregatedEdges, 0, pkt.data(),
                 static_cast<uint32_t>(4 + outCount * sizeof(StalkerAggEdge)));
             outCount = 0;
         };
@@ -275,20 +272,18 @@ namespace
             return;
 
         // GumEvent x64 union size is 32 bytes:
-        //   offset 0:  uint32 type (GUM_BLOCK = 8, GUM_COMPILE = 16)
+        //   offset 0:  uint32 type (GUM_BLOCK = 8)
         //   offset 4:  padding
         //   offset 8:  uint64 start
         //   offset 16: uint64 end
         //   offset 24: reserved
         constexpr size_t kGumEventSize = 32;
+        constexpr uint32_t kGumBlockEvent = 8u;
         constexpr size_t kMaxBatchSpans = 8192;
         constexpr size_t kMaxAggEntries = 500000;
 
         const size_t eventCount = byteLen / kGumEventSize;
-        const uint32_t expectedMask = st->eventTypeMask.load(std::memory_order_relaxed);
-        const bool isCompile = st->isCompileMode.load(std::memory_order_relaxed);
         const bool aggregate = st->aggregateEdges.load(std::memory_order_relaxed);
-        const uint16_t flags = isCompile ? kStalkerEventFlagCompile : 0;
 
         if (aggregate)
         {
@@ -303,33 +298,19 @@ namespace
                     uint64_t startIp = 0;
                     uint64_t endIp = 0;
                     std::memcpy(&evType, ev, 4);
-                    if (expectedMask != 0)
-                    {
-                        if (evType != expectedMask)
-                            continue;
-                    }
-                    else if (evType != 8u && evType != 16u)
-                    {
+                    if (evType != kGumBlockEvent)
                         continue;
-                    }
                     std::memcpy(&startIp, ev + 8, 8);
                     std::memcpy(&endIp, ev + 16, 8);
                     if (startIp == 0 || endIp <= startIp)
                         continue;
 
                     ++addedRaw;
-                    if (isCompile)
-                    {
-                        st->aggMap[AggEdgeKey{ startIp, endIp, 0 }] += 1;
-                    }
-                    else
-                    {
-                        if (st->aggHasPrev)
-                            st->aggMap[AggEdgeKey{ st->aggPrevStart, st->aggPrevEnd, startIp }] += 1;
-                        st->aggPrevStart = startIp;
-                        st->aggPrevEnd = endIp;
-                        st->aggHasPrev = true;
-                    }
+                    if (st->aggHasPrev)
+                        st->aggMap[AggEdgeKey{ st->aggPrevStart, st->aggPrevEnd, startIp }] += 1;
+                    st->aggPrevStart = startIp;
+                    st->aggPrevEnd = endIp;
+                    st->aggHasPrev = true;
                 }
                 if (st->aggMap.size() >= kMaxAggEntries)
                     needFlush = true;
@@ -349,7 +330,7 @@ namespace
             if (outCount == 0)
                 return;
             std::memcpy(pkt.data(), &outCount, 4);
-            st->WriteFrame(StalkerMsgType::Events, flags, pkt.data(),
+            st->WriteFrame(StalkerMsgType::Events, 0, pkt.data(),
                 static_cast<uint32_t>(4 + outCount * sizeof(StalkerBlockSpan)));
             st->totalEvents.fetch_add(outCount, std::memory_order_relaxed);
             outCount = 0;
@@ -362,15 +343,8 @@ namespace
             uint64_t startIp = 0;
             uint64_t endIp = 0;
             std::memcpy(&evType, ev, 4);
-            if (expectedMask != 0)
-            {
-                if (evType != expectedMask)
-                    continue;
-            }
-            else if (evType != 8u && evType != 16u)
-            {
+            if (evType != kGumBlockEvent)
                 continue;
-            }
             std::memcpy(&startIp, ev + 8, 8);
             std::memcpy(&endIp, ev + 16, 8);
             if (startIp == 0)
@@ -401,8 +375,7 @@ namespace
                 std::vector<uint8_t> pkt(4 + count * sizeof(StalkerAggEdge));
                 std::memcpy(pkt.data(), &count, 4);
                 std::memcpy(pkt.data() + 4, raw, count * sizeof(StalkerAggEdge));
-                uint16_t flags = st->isCompileMode.load(std::memory_order_relaxed) ? kStalkerEventFlagCompile : 0;
-                st->WriteFrame(StalkerMsgType::AggregatedEdges, flags, pkt.data(),
+                st->WriteFrame(StalkerMsgType::AggregatedEdges, 0, pkt.data(),
                     static_cast<uint32_t>(pkt.size()));
                 st->totalEvents.fetch_add(count, std::memory_order_relaxed);
             }
@@ -446,7 +419,7 @@ namespace
         }
     }
 
-    std::string BuildAgentScript(uint32_t tid, FridaStalkerMode mode, bool skipSys, bool aggregate, const std::vector<uint64_t>& stopAddrs)
+    std::string BuildAgentScript(uint32_t tid, bool skipSys, bool aggregate, const std::vector<uint64_t>& stopAddrs)
     {
         std::string stopListJs = "[";
         for (size_t i = 0; i < stopAddrs.size(); ++i)
@@ -463,9 +436,8 @@ namespace
 
         char hdr[160]{};
         std::snprintf(hdr, sizeof(hdr),
-            "const CFG = { tid: %u, compile: %s, skipSys: %s, aggregate: %s, stopAddrs: ",
+            "const CFG = { tid: %u, skipSys: %s, aggregate: %s, stopAddrs: ",
             tid,
-            (mode == FridaStalkerMode::Compile) ? "true" : "false",
             skipSys ? "true" : "false",
             aggregate ? "true" : "false");
 
@@ -667,7 +639,7 @@ function createFastInProcessAggregator() {
 
     // Fast path for block + aggregate: CModule in-process hash table (no QuickJS/IPC event flood, ~20x faster).
     let useFastAgg = false;
-    if (CFG.aggregate && !CFG.compile) {
+    if (CFG.aggregate) {
         try {
             g_fastAgg = createFastInProcessAggregator();
             useFastAgg = true;
@@ -752,9 +724,7 @@ function createFastInProcessAggregator() {
     } else {
         Stalker.queueCapacity = 1048576;
         Stalker.queueDrainInterval = 66;
-        followOpts.events = CFG.compile
-            ? { call: false, ret: false, exec: false, block: false, compile: true }
-            : { call: false, ret: false, exec: false, block: true, compile: false };
+        followOpts.events = { call: false, ret: false, exec: false, block: true, compile: false };
         followOpts.onReceive = function (events) {
             if (events && events.byteLength > 0) {
                 send({ t: 'ev' }, events);
@@ -849,7 +819,6 @@ int main(int argc, char** argv)
     std::string pipeName;
     uint32_t targetPid = 0;
     uint32_t targetTid = 0;
-    FridaStalkerMode mode = FridaStalkerMode::Block;
     bool skipSys = true;
     bool aggregate = false;
     std::vector<uint64_t> stopAddrs;
@@ -874,14 +843,6 @@ int main(int argc, char** argv)
             targetPid = static_cast<uint32_t>(std::strtoul(argv[++i], nullptr, 0));
         else if (arg == "--tid" && i + 1 < argc)
             targetTid = static_cast<uint32_t>(std::strtoul(argv[++i], nullptr, 0));
-        else if (arg == "--mode" && i + 1 < argc)
-        {
-            std::string m = argv[++i];
-            if (m == "compile")
-                mode = FridaStalkerMode::Compile;
-            else
-                mode = FridaStalkerMode::Block;
-        }
         else if (arg == "--skip-sys" && i + 1 < argc)
             skipSys = std::atoi(argv[++i]) != 0;
         else if (arg == "--aggregate" && i + 1 < argc)
@@ -907,7 +868,7 @@ int main(int argc, char** argv)
 
     if (pipeName.empty() || targetPid == 0 || targetTid == 0)
     {
-        std::fprintf(stderr, "Usage: TraceStalkerHost --pipe <name> --pid <pid> --tid <tid> [--mode block|compile] [--skip-sys 0|1] [--stop-addr 0x...]\n");
+        std::fprintf(stderr, "Usage: TraceStalkerHost --pipe <name> --pid <pid> --tid <tid> [--skip-sys 0|1] [--aggregate 0|1] [--stop-addr 0x...]\n");
         return 2;
     }
 
@@ -947,9 +908,7 @@ int main(int argc, char** argv)
     HostState st{};
     st.hDataPipe = hDataPipe;
     st.hCtlPipe = hCtlPipe;
-    st.isCompileMode.store(mode == FridaStalkerMode::Compile, std::memory_order_relaxed);
     st.aggregateEdges.store(aggregate, std::memory_order_relaxed);
-    st.eventTypeMask.store(mode == FridaStalkerMode::Compile ? 16u : 8u, std::memory_order_relaxed);
     st.loop = g_main_loop_new(nullptr, TRUE);
 
     std::thread readerThread(PipeReaderThreadProc, &st);
@@ -981,7 +940,7 @@ int main(int argc, char** argv)
             g_signal_connect(session, "detached", G_CALLBACK(OnDetached), &st);
             if (!frida_session_is_detached(session))
             {
-                std::string scriptSrc = BuildAgentScript(targetTid, mode, skipSys, aggregate, stopAddrs);
+                std::string scriptSrc = BuildAgentScript(targetTid, skipSys, aggregate, stopAddrs);
                 FridaScriptOptions* opts = frida_script_options_new();
                 frida_script_options_set_name(opts, "tv_stalker");
                 frida_script_options_set_runtime(opts, FRIDA_SCRIPT_RUNTIME_QJS);

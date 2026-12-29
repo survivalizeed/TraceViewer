@@ -474,8 +474,8 @@ namespace TraceViewer.Tests
                 if (!VerifyBranchValueDiffToggle())
                     failures++;
 
-                Console.WriteLine("[VERIFY 12] Intel PT BranchBatch + ModuleSnapshot + basic-block reconstruction E2E...");
-                if (!VerifyIntelPtBranchBatchAndReconstruction())
+                Console.WriteLine("[VERIFY 12] Frida Stalker BranchBatch + ModuleSnapshot + basic-block reconstruction E2E...");
+                if (!VerifyBranchBatchAndReconstruction())
                     failures++;
 
                 Console.WriteLine("[VERIFY 13] PtSetFormat round-trip + PtSetDiffAnalyzer noise cancellation...");
@@ -1528,9 +1528,9 @@ namespace TraceViewer.Tests
             return true;
         }
 
-        private static bool VerifyIntelPtBranchBatchAndReconstruction()
+        private static bool VerifyBranchBatchAndReconstruction()
         {
-            // 1. Verify TraceStart flags parsing (legacy Flags=0 and BranchOnly|IntelPt)
+            // 1. Verify TraceStart flags parsing (legacy Flags=0 and BranchOnly|FridaStalker)
             static byte[] BuildStartPayload(uint sessId, ulong startRip, ulong baseAddr, ulong modSize, ushort flags)
             {
                 using var ms = new MemoryStream();
@@ -1544,24 +1544,24 @@ namespace TraceViewer.Tests
                 bw.Write((byte)0); // skipSys
                 bw.Write((byte)1); // skipNonMain
                 bw.Write(flags);
-                byte[] name = "pt_target.exe"u8.ToArray();
+                byte[] name = "fs_target.exe"u8.ToArray();
                 bw.Write((ushort)name.Length);
                 bw.Write(name);
                 return ms.ToArray();
             }
 
             var legacyStart = X64DbgBridgeProtocol.ParseTraceStart(BuildStartPayload(1, 0x140001000UL, 0x140000000UL, 0x2000UL, 0));
-            if (legacyStart.Flags != 0 || legacyStart.IsBranchOnly || legacyStart.IsIntelPt)
+            if (legacyStart.Flags != 0 || legacyStart.IsBranchOnly || legacyStart.IsFridaStalker)
             {
                 Console.WriteLine($"  [FAIL] Legacy TraceStart flags mismatch: {legacyStart.Flags}");
                 return false;
             }
 
-            ushort ptFlags = (ushort)(TraceStartFlags.BranchOnly | TraceStartFlags.IntelPt);
-            var ptStart = X64DbgBridgeProtocol.ParseTraceStart(BuildStartPayload(99, 0x140001000UL, 0x140001000UL, 0x100UL, ptFlags));
-            if (!ptStart.IsBranchOnly || !ptStart.IsIntelPt)
+            ushort fsFlags = (ushort)(TraceStartFlags.BranchOnly | TraceStartFlags.FridaStalker);
+            var fsStart = X64DbgBridgeProtocol.ParseTraceStart(BuildStartPayload(99, 0x140001000UL, 0x140001000UL, 0x100UL, fsFlags));
+            if (!fsStart.IsBranchOnly || !fsStart.IsFridaStalker)
             {
-                Console.WriteLine($"  [FAIL] PT TraceStart flags mismatch: {ptStart.Flags}");
+                Console.WriteLine($"  [FAIL] FS TraceStart flags mismatch: {fsStart.Flags}");
                 return false;
             }
 
@@ -1611,7 +1611,7 @@ namespace TraceViewer.Tests
             // Send TraceStart
             byte[] startFrame = X64DbgBridgeProtocol.BuildFrame(
                 BridgeMsgType.TraceStart,
-                BuildStartPayload(99, codeBase, codeBase, (ulong)code.Length, ptFlags));
+                BuildStartPayload(99, codeBase, codeBase, (ulong)code.Length, fsFlags));
             client.Write(startFrame);
 
             // Send ModuleSnapshot
@@ -1687,7 +1687,7 @@ namespace TraceViewer.Tests
 
             if (!endedTcs.Task.Wait(5000) || session == null)
             {
-                Console.WriteLine("  [FAIL] Intel PT E2E session did not finish in time");
+                Console.WriteLine("  [FAIL] Branch-only E2E session did not finish in time");
                 return false;
             }
 
@@ -1695,7 +1695,7 @@ namespace TraceViewer.Tests
             // Expected: 5 + 3 + 3 + 1 + 1 (unmapped) + 1 (after sync anchor) = 14 rows
             if (rows.Count != 14)
             {
-                Console.WriteLine($"  [FAIL] Expected 14 reconstructed PT rows, got {rows.Count}");
+                Console.WriteLine($"  [FAIL] Expected 14 reconstructed branch rows, got {rows.Count}");
                 return false;
             }
 
@@ -1710,7 +1710,7 @@ namespace TraceViewer.Tests
                 rows[^1].Regchanges.Count != 1 || rows[^1].Regchanges[0] != "UNTRACED" ||
                 rows.Any(r => r.highlights.Count != 0))
             {
-                Console.WriteLine("  [FAIL] Branch-only PT rows must not fabricate register changes");
+                Console.WriteLine("  [FAIL] Branch-only rows must not fabricate register changes");
                 return false;
             }
 
@@ -1718,11 +1718,11 @@ namespace TraceViewer.Tests
             if (graph.GraphBlocks == null || graph.GraphBlocks.Count == 0 ||
                 graph.UniqueIPAccesses == null || graph.UniqueIPAccesses.Count == 0)
             {
-                Console.WriteLine("  [FAIL] GraphState empty after Intel PT reconstruction");
+                Console.WriteLine("  [FAIL] GraphState empty after branch-only reconstruction");
                 return false;
             }
 
-            Console.WriteLine($"  [PASS] Intel PT E2E verified ({rows.Count} reconstructed rows, {graph.GraphBlocks.Count} CFG blocks, unmapped placeholder OK, 0 fake reg diffs).");
+            Console.WriteLine($"  [PASS] Branch-only E2E verified ({rows.Count} reconstructed rows, {graph.GraphBlocks.Count} CFG blocks, unmapped placeholder OK, 0 fake reg diffs).");
             return true;
         }
 
@@ -1799,7 +1799,7 @@ namespace TraceViewer.Tests
 
         private static bool VerifyStatusBadgeAndPtSetProgress()
         {
-            // 1. Protocol compatibility: DebugState legacy (Flags=0) and extended (Flags=IntelPtActive|PtSetActive)
+            // 1. Protocol compatibility: DebugState legacy (Flags=0) and extended (Flags=FridaStalkerActive|PtSetActive)
             static byte[] BuildDebugStatePayload(uint pid, uint tid, bool dbg, bool run, bool trc, byte flags, ulong rip, string mod)
             {
                 using var ms = new MemoryStream();
@@ -1818,15 +1818,15 @@ namespace TraceViewer.Tests
             }
 
             var dsLegacy = X64DbgBridgeProtocol.ParseDebugState(BuildDebugStatePayload(100, 200, true, false, false, 0, 0x140001000UL, "app.exe"));
-            if (dsLegacy.IsIntelPtActive || dsLegacy.IsPtSetActive || dsLegacy.Pid != 100 || dsLegacy.Tid != 200 || dsLegacy.ModuleName != "app.exe")
+            if (dsLegacy.IsFridaStalkerActive || dsLegacy.IsPtSetActive || dsLegacy.Pid != 100 || dsLegacy.Tid != 200 || dsLegacy.ModuleName != "app.exe")
             {
                 Console.WriteLine("  [FAIL] Legacy DebugState parse mismatch");
                 return false;
             }
 
-            byte extFlags = (byte)(DebugStateFlags.IntelPtActive | DebugStateFlags.PtSetActive);
+            byte extFlags = (byte)(DebugStateFlags.FridaStalkerActive | DebugStateFlags.PtSetActive);
             var dsExt = X64DbgBridgeProtocol.ParseDebugState(BuildDebugStatePayload(100, 200, true, false, true, extFlags, 0x140001234UL, "app.exe"));
-            if (!dsExt.IsIntelPtActive || !dsExt.IsPtSetActive || dsExt.IsFridaStalkerActive)
+            if (!dsExt.IsFridaStalkerActive || !dsExt.IsPtSetActive)
             {
                 Console.WriteLine("  [FAIL] Extended DebugState flags parse mismatch");
                 return false;
@@ -1834,13 +1834,13 @@ namespace TraceViewer.Tests
 
             byte fsFlags = (byte)DebugStateFlags.FridaStalkerActive;
             var dsFs = X64DbgBridgeProtocol.ParseDebugState(BuildDebugStatePayload(100, 200, true, false, true, fsFlags, 0x140005678UL, "app.exe"));
-            if (!dsFs.IsFridaStalkerActive || dsFs.IsIntelPtActive || dsFs.IsPtSetActive)
+            if (!dsFs.IsFridaStalkerActive || dsFs.IsPtSetActive)
             {
                 Console.WriteLine("  [FAIL] FridaStalker DebugState flag parse mismatch");
                 return false;
             }
 
-            // TraceStart compatibility: legacy Intel PT vs Frida Stalker flag
+            // TraceStart compatibility: BranchOnly vs Frida Stalker flag
             static byte[] BuildTraceStartPayload(ushort flags, string target)
             {
                 using var ms = new MemoryStream();
@@ -1860,22 +1860,22 @@ namespace TraceViewer.Tests
                 return ms.ToArray();
             }
 
-            var tsPt = X64DbgBridgeProtocol.ParseTraceStart(BuildTraceStartPayload((ushort)(TraceStartFlags.BranchOnly | TraceStartFlags.IntelPt), "app.exe"));
-            if (!tsPt.IsBranchOnly || !tsPt.IsIntelPt || tsPt.IsFridaStalker)
+            var tsBr = X64DbgBridgeProtocol.ParseTraceStart(BuildTraceStartPayload((ushort)TraceStartFlags.BranchOnly, "app.exe"));
+            if (!tsBr.IsBranchOnly || tsBr.IsFridaStalker)
             {
-                Console.WriteLine("  [FAIL] TraceStart IntelPT flag parse mismatch");
+                Console.WriteLine("  [FAIL] TraceStart BranchOnly flag parse mismatch");
                 return false;
             }
 
             var tsFs = X64DbgBridgeProtocol.ParseTraceStart(BuildTraceStartPayload((ushort)(TraceStartFlags.BranchOnly | TraceStartFlags.FridaStalker), "app.exe"));
-            if (!tsFs.IsBranchOnly || !tsFs.IsFridaStalker || tsFs.IsIntelPt)
+            if (!tsFs.IsBranchOnly || !tsFs.IsFridaStalker)
             {
                 Console.WriteLine("  [FAIL] TraceStart FridaStalker flag parse mismatch");
                 return false;
             }
             using (var fsSession = LiveTraceSession.Create(tsFs))
             {
-                if (!fsSession.IsFridaStalker || !fsSession.IsBranchOnly || fsSession.IsIntelPt ||
+                if (!fsSession.IsFridaStalker || !fsSession.IsBranchOnly ||
                     !fsSession.Document.DisplayName.StartsWith("[LIVE FS]", StringComparison.Ordinal))
                 {
                     Console.WriteLine($"  [FAIL] LiveTraceSession FridaStalker metadata mismatch: {fsSession.Document.DisplayName}");
@@ -1916,7 +1916,7 @@ namespace TraceViewer.Tests
             // 3. Badge state formatting
             var now = new DateTimeOffset(2026, 12, 26, 12, 0, 20, TimeSpan.Zero);
             var waiting = X64DbgStatusFormatter.FormatBadge(new X64DbgBadgeSnapshot(
-                false, null, false, false, 0, 0, null, null, null, null, "", null, null, false, null), now);
+                false, null, false, 0, 0, null, null, null, null, "", null, null, false, null), now);
             if (waiting.Text != "x64dbg: waiting" || waiting.Kind != X64DbgBadgeKind.Waiting)
             {
                 Console.WriteLine($"  [FAIL] Waiting badge mismatch: {waiting.Text}");
@@ -1924,7 +1924,7 @@ namespace TraceViewer.Tests
             }
 
             var noTarget = X64DbgStatusFormatter.FormatBadge(new X64DbgBadgeSnapshot(
-                true, null, false, false, 0, 0, null, null, null, null, "", now, null, false, null), now);
+                true, null, false, 0, 0, null, null, null, null, "", now, null, false, null), now);
             if (noTarget.Text != "x64dbg: connected (no target)" || noTarget.Kind != X64DbgBadgeKind.ConnectedNoTarget)
             {
                 Console.WriteLine($"  [FAIL] Connected no-target badge mismatch: {noTarget.Text}");
@@ -1932,7 +1932,7 @@ namespace TraceViewer.Tests
             }
 
             var paused = X64DbgStatusFormatter.FormatBadge(new X64DbgBadgeSnapshot(
-                true, dsLegacy, false, false, 0, 0, null, null, "[WARN] Intel PT ring buffer wrapped", now.AddSeconds(-2), "pipe busy", now.AddSeconds(-18), null, false, null), now);
+                true, dsLegacy, false, 0, 0, null, null, "[WARN] Trace warning sample", now.AddSeconds(-2), "pipe busy", now.AddSeconds(-18), null, false, null), now);
             if (paused.Text != "x64dbg: paused \u00B7 app.exe" ||
                 !paused.Tooltip.Contains("PID: 100") ||
                 !paused.Tooltip.Contains("TID: 200") ||
@@ -1947,7 +1947,7 @@ namespace TraceViewer.Tests
 
             var runningState = new DebugStateInfo(42, 77, true, true, false, 0, "target.exe");
             var running = X64DbgStatusFormatter.FormatBadge(new X64DbgBadgeSnapshot(
-                true, runningState, false, false, 0, 0, null, null, null, null, "", now, null, false, null), now);
+                true, runningState, false, 0, 0, null, null, null, null, "", now, null, false, null), now);
             if (running.Text != "x64dbg: running \u00B7 target.exe (pid 42)" || running.Kind != X64DbgBadgeKind.Running)
             {
                 Console.WriteLine($"  [FAIL] Running badge mismatch: {running.Text}");
@@ -1955,23 +1955,15 @@ namespace TraceViewer.Tests
             }
 
             var liveFast = X64DbgStatusFormatter.FormatBadge(new X64DbgBadgeSnapshot(
-                true, dsLegacy, true, false, 120000, 15200, null, null, null, null, "", now, null, false, null), now);
+                true, dsLegacy, true, 120000, 15200, null, null, null, null, "", now, null, false, null), now);
             if (!liveFast.Text.StartsWith("LIVE:", StringComparison.Ordinal) || !liveFast.Text.Contains("15.2k/s"))
             {
                 Console.WriteLine($"  [FAIL] Live fast badge mismatch: {liveFast.Text}");
                 return false;
             }
 
-            var livePt = X64DbgStatusFormatter.FormatBadge(new X64DbgBadgeSnapshot(
-                true, dsExt, true, true, 45000, 8400, null, null, null, null, "", now, null, false, null), now);
-            if (!livePt.Text.StartsWith("PT LIVE:", StringComparison.Ordinal) || !livePt.Text.Contains("edges"))
-            {
-                Console.WriteLine($"  [FAIL] Live PT badge mismatch: {livePt.Text}");
-                return false;
-            }
-
             var liveFs = X64DbgStatusFormatter.FormatBadge(new X64DbgBadgeSnapshot(
-                true, dsFs, true, false, 88000, 42100, null, null, null, null, "", now, null, false, null, IsFridaStalker: true), now);
+                true, dsFs, true, 88000, 42100, null, null, null, null, "", now, null, false, null, IsFridaStalker: true), now);
             if (!liveFs.Text.StartsWith("FS LIVE:", StringComparison.Ordinal) || !liveFs.Text.Contains("edges") || !liveFs.Text.Contains("42.1k/s"))
             {
                 Console.WriteLine($"  [FAIL] Live Frida Stalker badge mismatch: {liveFs.Text}");
@@ -1979,7 +1971,7 @@ namespace TraceViewer.Tests
             }
 
             var ptSetCap = X64DbgStatusFormatter.FormatBadge(new X64DbgBadgeSnapshot(
-                true, dsExt, true, true, 0, 0, parsedProg, null, null, null, "", now, null, false, null), now);
+                true, dsExt, true, 0, 0, parsedProg, null, null, null, "", now, null, false, null), now);
             if (ptSetCap.Text != "PT-SET: A 3/5" || ptSetCap.Kind != X64DbgBadgeKind.PtSetCapturing)
             {
                 Console.WriteLine($"  [FAIL] PT-SET progress badge mismatch: {ptSetCap.Text}");
@@ -1987,7 +1979,7 @@ namespace TraceViewer.Tests
             }
 
             var ptSetReady = X64DbgStatusFormatter.FormatBadge(new X64DbgBadgeSnapshot(
-                true, dsLegacy, false, false, 0, 0, null, @"C:\tmp\test.ptset", null, null, "", now, null, false, null), now);
+                true, dsLegacy, false, 0, 0, null, @"C:\tmp\test.ptset", null, null, "", now, null, false, null), now);
             if (ptSetReady.Text != "PT-SET ready \u2014 click to open" || !ptSetReady.HasPendingPtSet)
             {
                 Console.WriteLine($"  [FAIL] PT-SET ready badge mismatch: {ptSetReady.Text}");
@@ -1996,7 +1988,7 @@ namespace TraceViewer.Tests
 
             // 4. Toast override & revert after expiry
             var toastSnap = new X64DbgBadgeSnapshot(
-                true, dsLegacy, false, false, 0, 0, null, null, null, null, "", now, "copied: app.exe+0x14A20", false, now.AddSeconds(2));
+                true, dsLegacy, false, 0, 0, null, null, null, null, "", now, "copied: app.exe+0x14A20", false, now.AddSeconds(2));
             var duringToast = X64DbgStatusFormatter.FormatBadge(toastSnap, now.AddSeconds(1));
             var afterToast = X64DbgStatusFormatter.FormatBadge(toastSnap, now.AddSeconds(3));
             if (duringToast.Text != "copied: app.exe+0x14A20" || duringToast.Kind != X64DbgBadgeKind.Toast ||

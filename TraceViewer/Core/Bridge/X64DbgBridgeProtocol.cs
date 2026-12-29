@@ -29,7 +29,6 @@ namespace TraceViewer.Core.Bridge
     public enum DebugStateFlags : byte
     {
         None = 0,
-        IntelPtActive = 0x01,
         PtSetActive = 0x02,
         FridaStalkerActive = 0x04,
     }
@@ -39,7 +38,6 @@ namespace TraceViewer.Core.Bridge
     {
         None = 0,
         BranchOnly = 0x0001,
-        IntelPt = 0x0002,
         FridaStalker = 0x0004,
     }
 
@@ -63,7 +61,6 @@ namespace TraceViewer.Core.Bridge
         string ModuleName,
         byte Flags = 0)
     {
-        public bool IsIntelPtActive => (Flags & (byte)DebugStateFlags.IntelPtActive) != 0;
         public bool IsPtSetActive => (Flags & (byte)DebugStateFlags.PtSetActive) != 0;
         public bool IsFridaStalkerActive => (Flags & (byte)DebugStateFlags.FridaStalkerActive) != 0;
     }
@@ -87,7 +84,6 @@ namespace TraceViewer.Core.Bridge
         ushort Flags = 0)
     {
         public bool IsBranchOnly => (Flags & (ushort)TraceStartFlags.BranchOnly) != 0;
-        public bool IsIntelPt => (Flags & (ushort)TraceStartFlags.IntelPt) != 0;
         public bool IsFridaStalker => (Flags & (ushort)TraceStartFlags.FridaStalker) != 0;
     }
 

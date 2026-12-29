@@ -573,7 +573,6 @@ namespace tvbridge
         st->skipSystemDlls = config.skipSystemDlls;
         st->sampleMode = config.sampleMode;
         st->aggregateEdges = config.aggregateEdges || config.sampleMode;
-        st->mode = config.mode;
         st->onSampleDone = config.onSampleDone;
         st->hDataPipe = hDataPipe;
         st->hCtlPipe = hCtlPipe;
@@ -688,7 +687,6 @@ namespace tvbridge
         // Launch TraceStalkerHost.exe hidden
         std::wstring cmdLine = L"\"" + hostExe + L"\" --pipe \"" + pipeNameW + L"\" --pid " +
             std::to_wstring(pid) + L" --tid " + std::to_wstring(tid) +
-            L" --mode " + ((config.mode == FridaStalkerMode::Compile) ? L"compile" : L"block") +
             L" --skip-sys " + (config.skipSystemDlls ? L"1" : L"0") +
             L" --aggregate " + (st->aggregateEdges ? L"1" : L"0");
         if (!stopAddrsCsv.empty())
@@ -752,10 +750,9 @@ namespace tvbridge
 
         m_workerThread = std::thread(&FridaStalkerTracer::WorkerThreadProc, this, st);
 
-        _plugin_logprintf("[TraceViewerPlugin] Frida Stalker starting (pid=%u, tid=%u, mode=%s, skipSys=%d, startRip=0x%llX, stop=0x%llX, snapMods=%zu, snapMB=%.1f, pipe=%s)...\n",
+        _plugin_logprintf("[TraceViewerPlugin] Frida Stalker starting (pid=%u, tid=%u, skipSys=%d, startRip=0x%llX, stop=0x%llX, snapMods=%zu, snapMB=%.1f, pipe=%s)...\n",
             pid,
             tid,
-            FridaStalkerModeCli(config.mode),
             config.skipSystemDlls ? 1 : 0,
             static_cast<unsigned long long>(startRip),
             static_cast<unsigned long long>(config.stopAddress),
@@ -916,8 +913,8 @@ namespace tvbridge
                 }
                 st->hostReady.store(true, std::memory_order_release);
                 ResumeTargetThreadIfSuspended(*st);
-                _plugin_logprintf("[TraceViewerPlugin] Frida Stalker ARMED on tid=%u (mode=%s, excludedSysDlls=%u, activeMods=%u). Tracing...\n",
-                    st->targetTid, FridaStalkerModeCli(st->mode), excluded, userMods);
+                _plugin_logprintf("[TraceViewerPlugin] Frida Stalker ARMED on tid=%u (excludedSysDlls=%u, activeMods=%u). Tracing...\n",
+                    st->targetTid, excluded, userMods);
             }
             else if (type == StalkerMsgType::Events)
             {
@@ -928,7 +925,6 @@ namespace tvbridge
                 size_t maxCount = (payload.size() - 4) / sizeof(StalkerBlockSpan);
                 if (count > maxCount)
                     count = static_cast<uint32_t>(maxCount);
-                bool isCompile = (hdr.flags & kStalkerEventFlagCompile) != 0;
 
                 for (uint32_t i = 0; i < count; ++i)
                 {
@@ -941,7 +937,7 @@ namespace tvbridge
 
                     if (st->skipSystemDlls && IsSystemAddr(st->modules, span.start))
                     {
-                        if (!isCompile && st->hasPrevBlock)
+                        if (st->hasPrevBlock)
                         {
                             emitEdge(st->prevLastIp, 0);
                             st->hasPrevBlock = false;
@@ -951,34 +947,12 @@ namespace tvbridge
 
                     uint64_t lastIp = FindLastInstructionIp(*st, span.start, span.end);
 
-                    if (isCompile)
-                    {
-                        uint64_t modBase = 0, modEnd = 0;
-                        uint64_t dst = span.start;
-                        if (FindModuleRange(st->modules, lastIp, modBase, modEnd))
-                        {
-                            if (span.end > lastIp && span.end < modEnd)
-                                dst = span.end;
-                        }
-                        if (st->sampleMode)
-                        {
-                            emitEdge(lastIp, dst);
-                        }
-                        else
-                        {
-                            emitEdge(0, span.start);
-                            emitEdge(lastIp, 0);
-                        }
-                    }
+                    if (!st->hasPrevBlock)
+                        emitEdge(0, span.start);
                     else
-                    {
-                        if (!st->hasPrevBlock)
-                            emitEdge(0, span.start);
-                        else
-                            emitEdge(st->prevLastIp, span.start);
-                        st->prevLastIp = lastIp;
-                        st->hasPrevBlock = true;
-                    }
+                        emitEdge(st->prevLastIp, span.start);
+                    st->prevLastIp = lastIp;
+                    st->hasPrevBlock = true;
                 }
 
                 if (!st->sampleMode && batchEdges > 0 &&
@@ -996,53 +970,29 @@ namespace tvbridge
                 size_t maxCount = (payload.size() - 4) / sizeof(StalkerAggEdge);
                 if (count > maxCount)
                     count = static_cast<uint32_t>(maxCount);
-                bool isCompile = (hdr.flags & kStalkerEventFlagCompile) != 0;
 
                 for (uint32_t i = 0; i < count; ++i)
                 {
                     StalkerAggEdge ae{};
                     std::memcpy(&ae, payload.data() + 4 + i * sizeof(StalkerAggEdge), sizeof(ae));
-                    if (ae.srcStart == 0 || ae.srcEnd <= ae.srcStart || ae.hitCount == 0)
+                    if (ae.srcStart == 0 || ae.srcEnd <= ae.srcStart || ae.dstStart == 0 || ae.hitCount == 0)
                         continue;
 
                     st->rawBlockEvents += ae.hitCount;
 
-                    if (isCompile || ae.dstStart == 0)
-                    {
-                        if (st->skipSystemDlls && IsSystemAddr(st->modules, ae.srcStart))
-                            continue;
-                        uint64_t lastIp = FindLastInstructionIp(*st, ae.srcStart, ae.srcEnd);
-                        uint64_t modBase = 0, modEnd = 0;
-                        uint64_t dst = ae.srcStart;
-                        if (FindModuleRange(st->modules, lastIp, modBase, modEnd) && ae.srcEnd > lastIp && ae.srcEnd < modEnd)
-                            dst = ae.srcEnd;
+                    if (st->skipSystemDlls && (IsSystemAddr(st->modules, ae.srcStart) || IsSystemAddr(st->modules, ae.dstStart)))
+                        continue;
 
-                        uint64_t prev = st->sampleEdgeCounts[{ lastIp, dst }];
-                        uint64_t next = prev + ae.hitCount;
-                        st->sampleEdgeCounts[{ lastIp, dst }] = static_cast<uint32_t>((next > 0xFFFFFFFFull) ? 0xFFFFFFFFull : next);
-                        if (st->sampleOpcodes.find(lastIp) == st->sampleOpcodes.end())
-                        {
-                            uint8_t tmp[15]{};
-                            size_t got = ReadMemoryCached(*st, lastIp, tmp, sizeof(tmp));
-                            if (got > 0)
-                                st->sampleOpcodes.emplace(lastIp, std::vector<uint8_t>(tmp, tmp + got));
-                        }
-                    }
-                    else
+                    uint64_t lastIp = FindLastInstructionIp(*st, ae.srcStart, ae.srcEnd);
+                    uint64_t prev = st->sampleEdgeCounts[{ lastIp, ae.dstStart }];
+                    uint64_t next = prev + ae.hitCount;
+                    st->sampleEdgeCounts[{ lastIp, ae.dstStart }] = static_cast<uint32_t>((next > 0xFFFFFFFFull) ? 0xFFFFFFFFull : next);
+                    if (st->sampleOpcodes.find(lastIp) == st->sampleOpcodes.end())
                     {
-                        if (st->skipSystemDlls && (IsSystemAddr(st->modules, ae.srcStart) || IsSystemAddr(st->modules, ae.dstStart)))
-                            continue;
-                        uint64_t lastIp = FindLastInstructionIp(*st, ae.srcStart, ae.srcEnd);
-                        uint64_t prev = st->sampleEdgeCounts[{ lastIp, ae.dstStart }];
-                        uint64_t next = prev + ae.hitCount;
-                        st->sampleEdgeCounts[{ lastIp, ae.dstStart }] = static_cast<uint32_t>((next > 0xFFFFFFFFull) ? 0xFFFFFFFFull : next);
-                        if (st->sampleOpcodes.find(lastIp) == st->sampleOpcodes.end())
-                        {
-                            uint8_t tmp[15]{};
-                            size_t got = ReadMemoryCached(*st, lastIp, tmp, sizeof(tmp));
-                            if (got > 0)
-                                st->sampleOpcodes.emplace(lastIp, std::vector<uint8_t>(tmp, tmp + got));
-                        }
+                        uint8_t tmp[15]{};
+                        size_t got = ReadMemoryCached(*st, lastIp, tmp, sizeof(tmp));
+                        if (got > 0)
+                            st->sampleOpcodes.emplace(lastIp, std::vector<uint8_t>(tmp, tmp + got));
                     }
                     st->totalEdges = st->sampleEdgeCounts.size();
                     m_edgeCount.store(st->totalEdges, std::memory_order_release);
@@ -1145,9 +1095,8 @@ namespace tvbridge
 
         char summary[256]{};
         std::snprintf(summary, sizeof(summary),
-            "[TraceViewerPlugin] Frida Stalker finished (%s, mode=%s): %llu edges (%llu blocks), elapsed=%u ms.",
+            "[TraceViewerPlugin] Frida Stalker finished (%s): %llu edges (%llu blocks), elapsed=%u ms.",
             stopReason.c_str(),
-            FridaStalkerModeCli(st->mode),
             static_cast<unsigned long long>(st->totalEdges),
             static_cast<unsigned long long>(st->rawBlockEvents),
             elapsedMs);
@@ -1158,7 +1107,7 @@ namespace tvbridge
 
         if (st->sampleMode && st->onSampleDone)
         {
-            IptSampleResult res{};
+            BranchSampleResult res{};
             res.wrapped = false; // Frida Stalker streams without ring-buffer wrap!
             res.uniqueEdges.reserve(st->sampleEdgeCounts.size());
             res.hitCounts.reserve(st->sampleEdgeCounts.size());

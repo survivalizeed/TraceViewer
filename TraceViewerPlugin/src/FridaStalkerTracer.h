@@ -1,7 +1,6 @@
 #pragma once
 
 #include "BridgeProtocol.h"
-#include "IptTracer.h"
 #include "ModuleCache.h"
 #include "PipeClient.h"
 #include "StalkerProtocol.h"
@@ -21,15 +20,24 @@
 
 namespace tvbridge
 {
+    struct BranchSampleResult
+    {
+        bool wrapped = false;
+        std::vector<std::pair<uint64_t, uint64_t>> uniqueEdges;
+        std::vector<uint32_t> hitCounts;
+        std::unordered_map<uint64_t, std::vector<uint8_t>> branchOpcodes;
+        std::vector<CachedModule> modules;
+        std::string stopReason;
+    };
+
     struct FridaStalkerConfig
     {
         uint64_t stopAddress = 0;
         bool skipSystemDlls = true;
-        FridaStalkerMode mode = FridaStalkerMode::Block;
         bool sampleMode = false; // If true, skips TraceStart/BranchBatch streaming and invokes onSampleDone
-        bool aggregateEdges = false; // In-host C++ (src, dst) -> hitCount aggregation (auto-enabled in sampleMode)
+        bool aggregateEdges = false; // In-process CModule (src, dst) -> hitCount aggregation (auto-enabled in sampleMode)
         bool manageBreakpoints = true; // Temporarily disables x64dbg BPs and converts them to Stalker stop triggers
-        std::function<void(IptSampleResult&&)> onSampleDone;
+        std::function<void(BranchSampleResult&&)> onSampleDone;
     };
 
     class FridaStalkerTracer
@@ -91,8 +99,7 @@ namespace tvbridge
             bool skipSystemDlls = true;
             bool sampleMode = false;
             bool aggregateEdges = false;
-            FridaStalkerMode mode = FridaStalkerMode::Block;
-            std::function<void(IptSampleResult&&)> onSampleDone;
+            std::function<void(BranchSampleResult&&)> onSampleDone;
             std::vector<SavedBp> savedBps;
             std::vector<uint64_t> stopAddresses;
 

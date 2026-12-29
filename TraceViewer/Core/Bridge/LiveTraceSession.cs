@@ -11,7 +11,7 @@ namespace TraceViewer.Core.Bridge
     /// <summary>
     /// Incrementally builds a live TraceDocument (TraceRegisterStore, TraceMemoryState, TraceGraphState)
     /// from streamed x64dbg trace batches without per-row allocations, intermediate disk I/O, or synchronous Capstone overhead.
-    /// Also supports Intel PT branch-only streams with static basic-block reconstruction from module snapshots.
+    /// Also supports branch-only streams (Frida Stalker) with static basic-block reconstruction from module snapshots.
     /// </summary>
     public sealed class LiveTraceSession : IDisposable
     {
@@ -47,7 +47,6 @@ namespace TraceViewer.Core.Bridge
         public uint SessionId { get; }
         public string BaseTargetName { get; }
         public bool IsBranchOnly { get; }
-        public bool IsIntelPt { get; }
         public bool IsFridaStalker { get; }
         public ulong StartRip { get; }
         public TraceDocument Document { get; }
@@ -69,7 +68,6 @@ namespace TraceViewer.Core.Bridge
             uint sessionId,
             string targetName,
             bool isBranchOnly,
-            bool isIntelPt,
             bool isFridaStalker,
             ulong startRip,
             TraceDocument doc,
@@ -78,7 +76,6 @@ namespace TraceViewer.Core.Bridge
             SessionId = sessionId;
             BaseTargetName = string.IsNullOrWhiteSpace(targetName) ? "x64dbg_live" : targetName;
             IsBranchOnly = isBranchOnly;
-            IsIntelPt = isIntelPt;
             IsFridaStalker = isFridaStalker;
             StartRip = startRip;
             _currentBlockStartIp = startRip;
@@ -106,7 +103,7 @@ namespace TraceViewer.Core.Bridge
                 Trace = new List<TraceRow>(8192)
             };
 
-            string prefix = info.IsFridaStalker ? "[LIVE FS]" : (info.IsIntelPt ? "[LIVE PT]" : (info.IsBranchOnly ? "[LIVE BRANCH]" : "[LIVE]"));
+            string prefix = info.IsFridaStalker ? "[LIVE FS]" : (info.IsBranchOnly ? "[LIVE BRANCH]" : "[LIVE]");
             var doc = new TraceDocument
             {
                 DisplayName = $"{prefix} {baseName}",
@@ -121,7 +118,6 @@ namespace TraceViewer.Core.Bridge
                 info.SessionId,
                 baseName,
                 info.IsBranchOnly,
-                info.IsIntelPt,
                 info.IsFridaStalker,
                 info.StartRip,
                 doc,
@@ -358,8 +354,8 @@ namespace TraceViewer.Core.Bridge
             {
                 var trace = Document.TraceData;
                 _ptDisasm ??= TraceLoader.CreateX64Disassembler();
-                string tag = IsFridaStalker ? "FS" : "PT";
-                string unmappedTag = IsFridaStalker ? "[FS: unmapped]" : "[PT: unmapped]";
+                string tag = IsFridaStalker ? "FS" : "BR";
+                string unmappedTag = IsFridaStalker ? "[FS: unmapped]" : "[BR: unmapped]";
                 trace.Trace.EnsureCapacity(trace.Trace.Count + Math.Min(count * 4, 262144));
                 int appended = 0;
 

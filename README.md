@@ -13,20 +13,16 @@ Trace Viewer is a modern C# WPF reverse-engineering environment paired with a na
 
 ## Highlights & Features
 
-### 1. Live Tracing from x64dbg (Fast Debugger, Frida Stalker, Intel PT & Legacy JIT)
+### 1. Live Tracing from x64dbg (Fast Debugger, Frida Stalker & Legacy JIT)
 - **Fast Debugger Trace (`tvtrace`, Default):** Safe TitanEngine/GleeBug callback stepping with full register & memory deltas, smart system-DLL skipping (logs API calls, string previews, and `RAX` return values), and unlimited streaming over `\\.\pipe\TraceViewerBridge`.
-- **Frida Stalker Single-Thread Trace (`tvfs`, No Admin / No BSOD):** Runs an isolated static native host (`TraceStalkerHost.exe`, built against `frida-core-devkit`) that attaches `Stalker.follow(tid)` to **only the paused target thread** — safe even on 170+ thread processes with zero kernel-driver involvement and zero ring-buffer wrap. Streams compact `(srcRip, dstRip)` edges and executable snapshots over `\\.\pipe\TraceViewerBridge` (`FS LIVE:` badge, `[LIVE FS]` tab). Respects `Skip System DLLs` via `Stalker.exclude`.
-  - Modes: **`block`** (default for `tvfs`, full dynamic execution order & hit counts) and **`compile`** (fast unique basic-block coverage, toggled via `Plugins → TraceViewer Bridge → Frida Stalker Mode: ...` or optional CLI arg).
-- **Multi-Sample Frida Stalker Set Diff (`tvfsset`, `.ptset`):** Same A/B auto-restart workflow and `.ptset` output as `tviptset`, using `<<FSSTART>>` and `<<FSEND>>` x64dbg comments. Uses the selected **`Frida Stalker Mode`** (`block` default with **in-host C++ `(src, dst) -> hitCount` aggregation** catching early loop exits, or `compile` for ultra-fast unique block coverage), also overridable via `tvfsset [count] [block|compile]`.
-- **Intel PT Branch-Only Realtime Trace (`tvipt`, Admin):** Hardware-assisted control-flow tracing via Windows `ipt.sys` + statically linked `libipt` across all user modules. Streams compact `(srcRip, dstRip)` edges and executable code snapshots (`BranchBatch` / `ModuleSnapshot`), reconstructing basic blocks lazily in Trace Viewer without fabricating register/memory values.
-  - Per-thread ToPA buffer sizing is configurable (`0` = Auto, `1..16` MB) with safety caps against kernel-pool exhaustion and explicit ring-buffer wrap warnings.
-- **Multi-Sample Intel PT Set Diff (`tviptset`, `.ptset`):** Records two groups of ASLR-normalized samples (`A` vs `B`) with automatic process restarts between `<<PTSTART>>` and `<<PTEND>>` x64dbg comments. Temporarily disables existing breakpoints during capture and restores them afterward. Saves a compact `.ptset` file (auto-opened in Trace Viewer's `DIFF` tab via `PtSetReady`).
+- **Frida Stalker Single-Thread Trace (`tvfs`, No Admin):** Runs an isolated static native host (`TraceStalkerHost.exe`, built against `frida-core-devkit`) that attaches `Stalker.follow(tid)` to **only the paused target thread** — safe even on 170+ thread processes with zero kernel-driver involvement and zero ring-buffer wrap. Streams compact `(srcRip, dstRip)` block edges and executable snapshots over `\\.\pipe\TraceViewerBridge` (`FS LIVE:` badge, `[LIVE FS]` tab). Respects `Skip System DLLs` via `Stalker.exclude`.
+- **Multi-Sample Frida Stalker Set Diff (`tvfsset`, `.ptset`):** Records two groups of ASLR-normalized samples (`A` vs `B`) with automatic process restarts between `<<FSSTART>>` and `<<FSEND>>` x64dbg comments. Uses an **in-process Frida `CModule` edge+hitcount hash table** (~20× faster than IPC streaming, catching early loop exits like `3×` vs. `10×`). Temporarily disables existing breakpoints during capture and restores them afterward. Saves a compact `.ptset` file (auto-opened in Trace Viewer's `DIFF` tab via `PtSetReady`).
 - **Legacy In-Process JIT Agent (`tvjit`, Experimental):** Retained in the build via `TraceAgent64.dll` for opt-in experimental use.
 - **Standalone Export:** Export any live-streamed trace directly to standard `.trace64` via `FILE → Export Trace (.trace64)...` or save it inside a `.tvproj` archive.
 
 ### 2. Trace Diff, PT-Set Noise Filtering & Duo Navigation
 - **Branch Divergence Analysis:** Automatically aligns two traces (with ASLR & stack normalization), highlights every conditional branch divergence, identifies flag/register causes, and tracks reconvergence points.
-- **PT-Set Noise-Filtered Diff (`PT SET...`):** Load any `.ptset` archive (or auto-open after `tviptset` / `tvfsset`) to filter out run-to-run noise across samples and isolate reproducible `FLIPS` (default), `ONLY A`, `ONLY B`, and `COUNT` (cleanly separated hit-count ranges, e.g., early loop exits `3×` vs. `10×`) with a `MIN:` consistency threshold (`100%`–`70%`).
+- **PT-Set Noise-Filtered Diff (`PT SET...`):** Load any `.ptset` archive (or auto-open after `tvfsset`) to filter out run-to-run noise across samples and isolate reproducible `FLIPS` (default), `ONLY A`, `ONLY B`, and `COUNT` (cleanly separated hit-count ranges, e.g., early loop exits `3×` vs. `10×`) with a `MIN:` consistency threshold (`100%`–`70%`).
 - **Go to in x64dbg:** Jump directly from any row in the `DIFF` view (ASLR-safe `module + RVA` in PT-Set mode or resolved `module+RVA` / address in 1:1 mode) or `DISASM` context menu into x64dbg over the `\\.\pipe\TraceViewerCmd` command pipe (accessible from non-elevated Trace Viewer to elevated x64dbg).
 - **Smart Copy (`DISASM` & `DIFF`):** Right-click context menus (grouped with dividers) provide `Copy address`, ASLR-safe `Copy module+RVA`, `Copy register value` (from `RegistersView` or clicked register tokens in `DISASM`), and `Go to in x64dbg` / `Diff Slice (F9)` in both `DIFF` lists. Quick feedback appears briefly in the status badge toast.
 - **Concrete Value Diff Toggle (`VALUE DIFF: OFF/ON`):** Switch on concrete register & memory value diffing to catch exact value differences even when both traces follow the exact same control-flow path — with automatic filtering of pure ASLR/stack-pointer shifts.
@@ -58,7 +54,7 @@ Trace Viewer is a modern C# WPF reverse-engineering environment paired with a na
 - **Trace Renew Engine:** Automatically transfer comments, blocks, bookmarks, and hidden rows from an older trace onto a newly recorded trace across ASLR base shifts and shifted row IDs.
 
 ### 6. High-Performance Inspection UI
-- **Live x64dbg Status Badge:** Displays explicit bridge state (`x64dbg: waiting`, `x64dbg: connected (no target)`, `x64dbg: paused · <module>`, `x64dbg: running · <module> (pid <pid>)`, `LIVE:` / `PT LIVE:` row/edge counts and rates, `PT-SET: A 3/5` progress, and clickable `PT-SET ready — click to open` when a capture completes outside the `DIFF` tab). Includes a rich tooltip/click popover (`PID`, `TID`, `RIP`, module, last plugin `StatusLog` warning such as Intel PT ring-buffer wraps, `TraceViewerCmd` status, and last update age) plus temporary 2–3s action toasts (`jumped → ...`, `copied: ...`, `exported: ...`, errors).
+- **Live x64dbg Status Badge:** Displays explicit bridge state (`x64dbg: waiting`, `x64dbg: connected (no target)`, `x64dbg: paused · <module>`, `x64dbg: running · <module> (pid <pid>)`, `LIVE:` / `FS LIVE:` row/edge counts and rates, `PT-SET: A 3/5` progress, and clickable `PT-SET ready — click to open` when a capture completes outside the `DIFF` tab). Includes a rich tooltip/click popover (`PID`, `TID`, `RIP`, module, last plugin `StatusLog` warning, `TraceViewerCmd` status, and last update age) plus temporary 2–3s action toasts (`jumped → ...`, `copied: ...`, `exported: ...`, errors).
 - **Mini-Timeline Overview Strip:** A narrow vertical overview strip beside `TraceScrollBar` in `DISASM` renders throttled, monochrome/muted ticks for bookmarks, active Backward Slice / Forward Taint hits, and non-empty comments. Click or drag to jump directly to that position in the trace.
 - **Auto String Comments (Virtual Gray Hints):** Automatically resolves likely ASCII & UTF-16LE string literals (min length 4) from trace memory accesses, step-accurate reconstructed **stack & heap** (`TraceMemoryState`, including multi-write stack strings), disassembly immediates, register changes, optional loaded PE/dump files, and live x64dbg memory reads (`ReadMemory` command over `\\.\pipe\TraceViewerCmd`). Displayed as non-intrusive gray overlays in empty `COMMENTS` cells with full tooltips (encoding, source, address) without modifying user comments; enabled by default and toggleable under `EDITOR → Settings`.
 - **Memory-Efficient Storage, ASCII Dump Column & Follow Deref in Stack/Heap:** Checkpoint + copy-on-write delta `TraceRegisterStore` and snapshot-indexed `TraceMemoryState` for instant Stack & Heap inspection at any step, with a muted gray ASCII sidebar (`| Hello...`) rendered in ascending byte order alongside every Stack and Heap line. Right-click any instruction referencing a pointer (supports single & multi-level **double derefs**, skipping the already-auto-scrolled raw slot) or right-click a register token and select **`Follow in Stack/Heap (0x... ← *0x...)`** (plus optional intermediate **`Follow ptr in ...`**) to jump straight to the target data.
@@ -93,15 +89,15 @@ Trace Viewer is a modern C# WPF reverse-engineering environment paired with a na
 1. Download the latest release archives from **GitHub Releases**:
    - `TraceViewer-<version>-win-x64.zip` (requires [.NET 9 Desktop Runtime](https://dotnet.microsoft.com/en-us/download/dotnet/9.0))
    - `TraceViewerPlugin-<version>-x64dbg.zip`
-2. Extract **`TraceViewerPlugin.dp64`** and **`TraceAgent64.dll`** into your x64dbg x64 plugins folder:
+2. Extract **`TraceViewerPlugin.dp64`**, **`TraceStalkerHost.exe`**, and **`TraceAgent64.dll`** into your x64dbg x64 plugins folder:
    ```text
    <x64dbg>\release\x64\plugins\
    ```
 3. Launch **TraceViewer.exe** and **x64dbg** (the status badge in TraceViewer will switch from `x64dbg: waiting` to `x64dbg: connected (no target)` and update live on attach, pause, resume, step, and detach).
 4. Pause your target in x64dbg and start tracing via:
-   - Menu: `Plugins → TraceViewer Bridge → Start Fast Trace (Safe Debugger)` (default), `Start Frida Stalker Trace (Single-Thread)` (no Admin/no BSOD), or `Start Intel PT Trace (Branch-Only, Realtime)` (requires Admin)
-   - Multi-sample Set Diff: place `<<FSSTART>>` / `<<FSEND>>` comments for Frida Stalker (`Start Frida Stalker Set Diff (A/B Auto-Restart)...` or `tvfsset [count] [block|compile]`), or `<<PTSTART>>` / `<<PTEND>>` comments for Intel PT (`Start Intel PT Set Diff (A/B Auto-Restart)...` or `tviptset [count]`)
-   - Command bar: `tvtrace [maxSteps] [skipSystemDlls] [stopAddress]`, `tvfs [stopAddr] [block|compile]`, `tvfsset [count] [block|compile]`, `tvipt [stopAddr] [bufferMb]`, `tviptset [count]`, `tvto <addr>`, `tvsafe`, `tvjit` (legacy), `tvstop`, `tvstatus`.
+   - Menu: `Plugins → TraceViewer Bridge → Start Fast Trace (Safe Debugger)` (default) or `Start Frida Stalker Trace (Single-Thread)`
+   - Multi-sample Set Diff: place `<<FSSTART>>` / `<<FSEND>>` comments and run `Start Frida Stalker Set Diff (A/B Auto-Restart)...` or `tvfsset [count]`
+   - Command bar: `tvtrace [maxSteps] [skipSystemDlls] [stopAddress]`, `tvfs [stopAddr]`, `tvfsset [count]`, `tvto <addr>`, `tvsafe`, `tvjit` (legacy), `tvstop`, `tvstatus`.
 
 ---
 
@@ -118,7 +114,7 @@ Trace Viewer is a modern C# WPF reverse-engineering environment paired with a na
 dotnet build TraceViewer.sln -c Release
 ```
 
-### Build x64dbg Plugin (C++ / MASM, static `libipt`)
+### Build x64dbg Plugin (C++ / MASM)
 ```powershell
 cmake -S TraceViewerPlugin -B TraceViewerPlugin/build -A x64 `
   -DX64DBG_SDK_DIR="C:/path/to/x64dbg/pluginsdk" `
@@ -126,7 +122,7 @@ cmake -S TraceViewerPlugin -B TraceViewerPlugin/build -A x64 `
 
 cmake --build TraceViewerPlugin/build --config Release
 ```
-Note: `libipt` is fetched and linked statically via CMake `FetchContent` (`/MT`). For `TraceStalkerHost.exe`, place the extracted official `frida-core-devkit-<ver>-windows-x86_64` package at `TraceViewerPlugin/build/_deps/frida-core-devkit` (or pass `-DFRIDA_CORE_DEVKIT_DIR=...`).
+Note: For `TraceStalkerHost.exe`, place the extracted official `frida-core-devkit-<ver>-windows-x86_64` package at `TraceViewerPlugin/build/_deps/frida-core-devkit` (or pass `-DFRIDA_CORE_DEVKIT_DIR=...`). All native targets link statically (`/MT`).
 ---
 
 ## Contributing

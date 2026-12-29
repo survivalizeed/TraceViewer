@@ -60,10 +60,9 @@ namespace tvbridge
         }
     }
 
-    PtSetRecorder::PtSetRecorder(IptTracer& iptTracer, FridaStalkerTracer& stalkerTracer,
+    PtSetRecorder::PtSetRecorder(FridaStalkerTracer& stalkerTracer,
                                  ModuleCache& moduleCache, PipeClient& pipeClient)
-        : m_iptTracer(iptTracer)
-        , m_stalkerTracer(stalkerTracer)
+        : m_stalkerTracer(stalkerTracer)
         , m_moduleCache(moduleCache)
         , m_pipeClient(pipeClient)
     {
@@ -156,9 +155,9 @@ namespace tvbridge
                         break;
                     if (!WaitUntilPaused(5000))
                         break;
-                    // Ensure previous sample's decode/finalize worker has fully exited before starting next trace
+                    // Ensure previous sample's finalize worker has fully exited before starting next trace
                     uint64_t decDeadline = GetTickCount64() + 10000;
-                    while ((m_iptTracer.IsDecoding() || m_stalkerTracer.IsFinalizing()) &&
+                    while (m_stalkerTracer.IsFinalizing() &&
                            !m_shutdown.load(std::memory_order_acquire) &&
                            !m_cancelRequested.load(std::memory_order_acquire) &&
                            GetTickCount64() < decDeadline)
@@ -350,7 +349,7 @@ namespace tvbridge
             }
         }
 
-        _plugin_logprintf("[PTSET] Temporarily disabled %zu existing breakpoint(s).\n", m_savedBps.size());
+        _plugin_logprintf("[FSSET] Temporarily disabled %zu existing breakpoint(s).\n", m_savedBps.size());
     }
 
     void PtSetRecorder::RestoreSavedBreakpointsLocked()
@@ -389,94 +388,11 @@ namespace tvbridge
                 ++restored;
         }
 
-        _plugin_logprintf("[PTSET] Restored %zu/%zu original breakpoint(s).\n", restored, m_savedBps.size());
+        _plugin_logprintf("[FSSET] Restored %zu/%zu original breakpoint(s).\n", restored, m_savedBps.size());
         m_savedBps.clear();
     }
 
-    bool PtSetRecorder::StartSession(uint32_t countPerGroup,
-        uint8_t topaPow2, bool autoScale, bool skipSystemDlls)
-    {
-        if (m_active.load(std::memory_order_acquire))
-        {
-            _plugin_logputs("[PTSET] A Set-Diff session is already active.");
-            return false;
-        }
-        if (!DbgIsDebugging() || DbgIsRunning())
-        {
-            _plugin_logputs("[PTSET] Pause the debuggee before running tviptset.");
-            return false;
-        }
-
-        EnsureWorkerStarted();
-        m_moduleCache.Refresh();
-        m_cancelRequested.store(false, std::memory_order_release);
-
-        duint startAddr = 0;
-        duint stopAddr = 0;
-        bool atStartNow = false;
-        {
-            std::lock_guard lock(m_mutex);
-            m_backend = SetBackend::IntelPt;
-            if (!FindCommentMarkersLocked())
-                return false;
-
-            m_phase = Phase::GroupA;
-            m_targetCount = std::clamp<uint32_t>(countPerGroup, 1, 100);
-            m_groupCount = 0;
-            m_topaPow2 = topaPow2;
-            m_autoScale = autoScale;
-            m_skipSystemDlls = skipSystemDlls;
-            m_targetName = m_moduleCache.MainName();
-            if (m_targetName.empty())
-                m_targetName = "target";
-
-            char pathBuf[MAX_PATH]{};
-            if (Script::Module::GetMainModulePath(pathBuf) && pathBuf[0])
-                m_targetPath = pathBuf;
-            else
-                m_targetPath.clear();
-
-            SaveAndDisableAllBreakpointsLocked();
-
-            m_waitingForStartBp = false;
-            m_needArmStartBp = false;
-            m_tempStartBpAddr = 0;
-            m_modules.clear();
-            m_moduleToIdx.clear();
-            m_samples.clear();
-            m_opcodes.clear();
-
-            startAddr = ResolveModRva(m_startMod, m_startRva);
-            stopAddr = ResolveModRva(m_stopMod, m_stopRva);
-            duint curRip = static_cast<duint>(DbgValFromString("cip"));
-            atStartNow = (startAddr != 0 && stopAddr != 0 && curRip == startAddr);
-
-            if (!atStartNow)
-            {
-                m_waitingForStartBp = true;
-                m_needArmStartBp = true;
-            }
-            m_active.store(true, std::memory_order_release);
-        }
-
-        _plugin_logprintf("[PTSET] Starting 2x%u session: <<PTSTART>>=%s+0x%X, <<PTEND>>=%s+0x%X\n",
-            countPerGroup, m_startMod.c_str(), m_startRva, m_stopMod.c_str(), m_stopRva);
-        SendPtSetProgress(true, 0, 0, m_targetCount);
-
-        if (atStartNow)
-        {
-            LaunchSampleOnCurrentPause(stopAddr);
-        }
-        else
-        {
-            TryArmStartBreakpoint();
-            DbgCmdExec("run");
-        }
-        return true;
-    }
-
-    bool PtSetRecorder::StartStalkerSession(uint32_t countPerGroup,
-        FridaStalkerMode mode, bool skipSystemDlls)
+    bool PtSetRecorder::StartStalkerSession(uint32_t countPerGroup, bool skipSystemDlls)
     {
         if (m_active.load(std::memory_order_acquire))
         {
@@ -498,14 +414,12 @@ namespace tvbridge
         bool atStartNow = false;
         {
             std::lock_guard lock(m_mutex);
-            m_backend = SetBackend::FridaStalker;
             if (!FindCommentMarkersLocked())
                 return false;
 
             m_phase = Phase::GroupA;
             m_targetCount = std::clamp<uint32_t>(countPerGroup, 1, 100);
             m_groupCount = 0;
-            m_stalkerMode = mode;
             m_skipSystemDlls = skipSystemDlls;
             m_targetName = m_moduleCache.MainName();
             if (m_targetName.empty())
@@ -540,8 +454,8 @@ namespace tvbridge
             m_active.store(true, std::memory_order_release);
         }
 
-        _plugin_logprintf("[FSSET] Starting 2x%u session (mode=%s): <<FSSTART>>=%s+0x%X, <<FSEND>>=%s+0x%X\n",
-            countPerGroup, FridaStalkerModeCli(mode),
+        _plugin_logprintf("[FSSET] Starting 2x%u session: <<FSSTART>>=%s+0x%X, <<FSEND>>=%s+0x%X\n",
+            countPerGroup,
             m_startMod.c_str(), m_startRva, m_stopMod.c_str(), m_stopRva);
         SendPtSetProgress(true, 0, 0, m_targetCount);
 
@@ -572,47 +486,23 @@ namespace tvbridge
 
     void PtSetRecorder::LaunchSampleOnCurrentPause(duint stopAddr)
     {
-        if (m_backend == SetBackend::FridaStalker)
-        {
-            FridaStalkerConfig scfg{};
-            scfg.stopAddress = static_cast<uint64_t>(stopAddr);
-            scfg.skipSystemDlls = m_skipSystemDlls;
-            scfg.mode = m_stalkerMode;
-            scfg.sampleMode = true;
-            scfg.aggregateEdges = true;
-            scfg.manageBreakpoints = false; // PtSetRecorder already saves/disables/restores all BPs
-            scfg.onSampleDone = [this](IptSampleResult&& res) {
-                WorkerEvent ev{};
-                ev.type = EventType::SampleDone;
-                ev.sample = std::move(res);
-                EnqueueEvent(std::move(ev));
-            };
-
-            if (!m_stalkerTracer.StartTrace(scfg))
-            {
-                std::lock_guard lock(m_mutex);
-                FinishSessionLocked(false, "[FSSET] Failed to start Frida Stalker for sample; session aborted.");
-            }
-            return;
-        }
-
-        IptTraceConfig cfg{};
-        cfg.stopAddress = static_cast<uint64_t>(stopAddr);
-        cfg.skipSystemDlls = m_skipSystemDlls;
-        cfg.topaPagesPow2 = m_topaPow2;
-        cfg.autoScaleBuffer = m_autoScale;
-        cfg.sampleMode = true;
-        cfg.onSampleDone = [this](IptSampleResult&& res) {
+        FridaStalkerConfig scfg{};
+        scfg.stopAddress = static_cast<uint64_t>(stopAddr);
+        scfg.skipSystemDlls = m_skipSystemDlls;
+        scfg.sampleMode = true;
+        scfg.aggregateEdges = true;
+        scfg.manageBreakpoints = false; // PtSetRecorder already saves/disables/restores all BPs
+        scfg.onSampleDone = [this](BranchSampleResult&& res) {
             WorkerEvent ev{};
             ev.type = EventType::SampleDone;
             ev.sample = std::move(res);
             EnqueueEvent(std::move(ev));
         };
 
-        if (!m_iptTracer.StartTrace(cfg))
+        if (!m_stalkerTracer.StartTrace(scfg))
         {
             std::lock_guard lock(m_mutex);
-            FinishSessionLocked(false, "[PTSET] Failed to start Intel PT for sample; session aborted.");
+            FinishSessionLocked(false, "[FSSET] Failed to start Frida Stalker for sample; session aborted.");
         }
     }
 
@@ -630,7 +520,7 @@ namespace tvbridge
         if (Script::Debug::SetBreakpoint(startAddr))
             m_tempStartBpAddr = startAddr;
         m_needArmStartBp = false;
-        _plugin_logprintf("[PTSET] Armed start BP at %s+0x%X (0x%llX).\n",
+        _plugin_logprintf("[FSSET] Armed start BP at %s+0x%X (0x%llX).\n",
             m_startMod.c_str(), m_startRva, static_cast<unsigned long long>(startAddr));
     }
 
@@ -685,7 +575,7 @@ namespace tvbridge
         return true;
     }
 
-    void PtSetRecorder::HandleSampleDone(IptSampleResult&& res)
+    void PtSetRecorder::HandleSampleDone(BranchSampleResult&& res)
     {
         enum class NextAction { None, Restart, PromptB, SaveAndFinish };
         NextAction action = NextAction::None;
@@ -821,10 +711,9 @@ namespace tvbridge
             if (c == ' ' || c == '\\' || c == '/' || c == ':')
                 c = '_';
         }
-        const char* prefix = (m_backend == SetBackend::FridaStalker) ? "fsset" : "ptset";
         char file[MAX_PATH]{};
-        std::snprintf(file, sizeof(file), "%s\\%s_%s_%04u%02u%02u_%02u%02u%02u.ptset",
-            dir.c_str(), prefix, cleanName.c_str(),
+        std::snprintf(file, sizeof(file), "%s\\fsset_%s_%04u%02u%02u_%02u%02u%02u.ptset",
+            dir.c_str(), cleanName.c_str(),
             st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond);
         return file;
     }
@@ -919,7 +808,7 @@ namespace tvbridge
             if (SavePtSetFileLocked(path))
             {
                 size_t sampleCount = m_samples.size();
-                _plugin_logprintf("[PTSET] Saved %zu samples (%zu modules, %zu branch opcodes) to: %s\n",
+                _plugin_logprintf("[FSSET] Saved %zu samples (%zu modules, %zu branch opcodes) to: %s\n",
                     sampleCount, m_modules.size(), m_opcodes.size(), path.c_str());
 
                 if (m_pipeClient.IsConnected())
@@ -947,25 +836,25 @@ namespace tvbridge
 
                     OPENFILENAMEA ofn{};
                     ofn.lStructSize = sizeof(ofn);
-                    ofn.lpstrFilter = "Intel PT Set Files (*.ptset)\0*.ptset\0All Files (*.*)\0*.*\0";
+                    ofn.lpstrFilter = "Set Diff Files (*.ptset)\0*.ptset\0All Files (*.*)\0*.*\0";
                     ofn.lpstrFile = dstFile;
                     ofn.nMaxFile = MAX_PATH;
                     ofn.lpstrDefExt = "ptset";
-                    ofn.lpstrTitle = "Save PT-Set Copy";
+                    ofn.lpstrTitle = "Save Set-Diff Copy";
                     ofn.Flags = OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST;
 
                     if (GetSaveFileNameA(&ofn))
                     {
                         if (CopyFileA(path.c_str(), dstFile, FALSE))
-                            _plugin_logprintf("[PTSET] Extra copy saved to: %s\n", dstFile);
+                            _plugin_logprintf("[FSSET] Extra copy saved to: %s\n", dstFile);
                         else
-                            _plugin_logprintf("[PTSET] [WARN] Failed to copy .ptset to %s (err=%lu).\n", dstFile, GetLastError());
+                            _plugin_logprintf("[FSSET] [WARN] Failed to copy .ptset to %s (err=%lu).\n", dstFile, GetLastError());
                     }
                 }
             }
             else
             {
-                _plugin_logprintf("[PTSET] [ERROR] Failed to write .ptset file: %s\n", path.c_str());
+                _plugin_logprintf("[FSSET] [ERROR] Failed to write .ptset file: %s\n", path.c_str());
             }
         }
     }

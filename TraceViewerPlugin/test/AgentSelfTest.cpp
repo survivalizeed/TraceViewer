@@ -1678,7 +1678,7 @@ namespace
         if (useStopTrigger)
         {
             std::swprintf(hostCmd, sizeof(hostCmd) / sizeof(wchar_t),
-                L"\"%s\" --pipe \"%s\" --pid %lu --tid %lu --mode block --skip-sys 1 --aggregate %d --stop-addrs \"0x%llX\"",
+                L"\"%s\" --pipe \"%s\" --pid %lu --tid %lu --skip-sys 1 --aggregate %d --stop-addrs \"0x%llX\"",
                 hostExe.c_str(), pipeName, cpi.dwProcessId, cpi.dwThreadId,
                 aggregate ? 1 : 0,
                 static_cast<unsigned long long>(expectedStopAddr));
@@ -1686,7 +1686,7 @@ namespace
         else
         {
             std::swprintf(hostCmd, sizeof(hostCmd) / sizeof(wchar_t),
-                L"\"%s\" --pipe \"%s\" --pid %lu --tid %lu --mode compile --skip-sys 1 --aggregate %d --stop-addr 0x0",
+                L"\"%s\" --pipe \"%s\" --pid %lu --tid %lu --skip-sys 1 --aggregate %d --stop-addr 0x0",
                 hostExe.c_str(), pipeName, cpi.dwProcessId, cpi.dwThreadId,
                 aggregate ? 1 : 0);
         }
@@ -1854,7 +1854,7 @@ namespace
         bool reasonOk = !useStopTrigger || (stopReason.rfind("Hit stop address", 0) == 0);
         bool aggOk = !aggregate || (eventsSeen < 5000 && maxAggHit >= 10000 && totalAggHits >= 50000);
         bool ok = connected && gotReady && gotStopped && reasonOk && aggOk && eventsSeen > 0 && validUserSpans > 0 && excludedDlls > 0 && childExit == 0;
-        const char* label = aggregate ? "block + agg + --stop-addrs" : (useStopTrigger ? "block + --stop-addrs" : "compile, FSH1 pipe");
+        const char* label = aggregate ? "block + CModule agg + --stop-addrs" : (useStopTrigger ? "block + --stop-addrs" : "block, FSH1 pipe");
         std::printf("  [%s] TraceStalkerHost.exe E2E (%s): ready=%d, stopped=%d, reason='%s', events=%llu, userSpans=%llu, aggHits=%llu (max=%u), excludedSysDlls=%u, childExit=%lu\n",
             ok ? "PASS" : "FAIL",
             label,
@@ -1927,15 +1927,11 @@ int main(int argc, char** argv)
     if (!TestCrossProcessBlockingWaitHandoff())
         ++failures;
 
-    std::printf("[SELF-TEST 6] TraceStalkerHost.exe live Frida Stalker E2E (FSH1 pipe)...\n");
-    if (!TestFridaStalkerHostE2E(false))
-        ++failures;
-
-    std::printf("[SELF-TEST 7] TraceStalkerHost.exe block mode + --stop-addrs trigger E2E...\n");
+    std::printf("[SELF-TEST 6] TraceStalkerHost.exe block mode + --stop-addrs trigger E2E...\n");
     if (!TestFridaStalkerHostE2E(true, false))
         ++failures;
 
-    std::printf("[SELF-TEST 8] TraceStalkerHost.exe in-host C++ hitcount aggregation E2E...\n");
+    std::printf("[SELF-TEST 7] TraceStalkerHost.exe in-process CModule hitcount aggregation E2E...\n");
     if (!TestFridaStalkerHostE2E(true, true))
         ++failures;
 
