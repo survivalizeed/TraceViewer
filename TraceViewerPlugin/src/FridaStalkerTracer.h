@@ -102,6 +102,7 @@ namespace tvbridge
             std::function<void(BranchSampleResult&&)> onSampleDone;
             std::vector<SavedBp> savedBps;
             std::vector<uint64_t> stopAddresses;
+            uint64_t tempStopHwBpAddr = 0;
 
             HANDLE hDataPipe = INVALID_HANDLE_VALUE; // Host -> Plugin (inbound)
             HANDLE hCtlPipe = INVALID_HANDLE_VALUE;  // Plugin -> Host (outbound)

@@ -593,6 +593,17 @@ namespace tvbridge
             st->stopAddresses.push_back(config.stopAddress);
         }
 
+        // Arm a hardware execute BP on stopAddress as a zero-byte-patch safety net:
+        // if a caught C++/SEH exception (RtlRestoreContext) escapes Stalker (frida-gum #792),
+        // DR0 still catches <<FSEND>> natively so x64dbg pauses and flushes all edges recorded so far.
+        if (config.stopAddress != 0 && config.stopAddress != startRip && (DbgGetBpxTypeAt(static_cast<duint>(config.stopAddress)) & bp_hardware) == 0)
+        {
+            char bphCmd[64]{};
+            std::snprintf(bphCmd, sizeof(bphCmd), "bph 0x%llX, x", static_cast<unsigned long long>(config.stopAddress));
+            if (DbgCmdExecDirect(bphCmd))
+                st->tempStopHwBpAddr = config.stopAddress;
+        }
+
         // Snapshot executable pages of all user modules (clean bytes, zero INT3 patches!)
         MemorySnapshot snap{};
         std::vector<const CachedModule*> snapOrder;
@@ -700,6 +711,13 @@ namespace tvbridge
         {
             DWORD err = GetLastError();
             _plugin_logprintf("[TraceViewerPlugin] Frida Stalker: failed to launch TraceStalkerHost.exe (err=%lu).\n", err);
+            if (st->tempStopHwBpAddr != 0)
+            {
+                char bphcCmd[64]{};
+                std::snprintf(bphcCmd, sizeof(bphcCmd), "bphc 0x%llX", static_cast<unsigned long long>(st->tempStopHwBpAddr));
+                DbgCmdExecDirect(bphcCmd);
+                st->tempStopHwBpAddr = 0;
+            }
             RestoreSavedBreakpoints(*st);
             CloseHandle(hDataPipe);
             CloseHandle(hCtlPipe);
@@ -1060,6 +1078,14 @@ namespace tvbridge
             uint64_t deadline = GetTickCount64() + 1500;
             while (DbgIsDebugging() && DbgIsRunning() && GetTickCount64() < deadline)
                 Sleep(10);
+        }
+
+        if (st->tempStopHwBpAddr != 0 && DbgIsDebugging())
+        {
+            char bphcCmd[64]{};
+            std::snprintf(bphcCmd, sizeof(bphcCmd), "bphc 0x%llX", static_cast<unsigned long long>(st->tempStopHwBpAddr));
+            DbgCmdExecDirect(bphcCmd);
+            st->tempStopHwBpAddr = 0;
         }
 
         if (!st->savedBps.empty())

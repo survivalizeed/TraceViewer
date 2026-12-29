@@ -448,6 +448,7 @@ namespace
 
 let g_stopped = false;
 let g_fastAgg = null;
+let g_compiledBlocks = 0;
 const g_stopPtrs = CFG.stopAddrs.map(a => ptr(a)).filter(p => !p.isNull());
 const g_stopSet = new Set(g_stopPtrs.map(p => p.toString()));
 const g_hasStop = g_stopSet.size > 0;
@@ -485,7 +486,9 @@ function flushFastAgg() {
     g_fastAgg = null;
 
     const usedCount = agg.state.add(24).readU32();
+    const totalHits = agg.state.add(40).readU64().toNumber();
     const overflow = agg.state.add(16).readU64().toNumber();
+    send({ t: 'log', msg: '[INFO] agg stats: compiledBlocks=' + g_compiledBlocks + ', uniqueEdges=' + usedCount + ', totalHits=' + totalHits });
     if (overflow > 0) {
         send({ t: 'log', msg: '[WARN] In-process edge table overflowed (' + overflow + ' hits dropped past 524k unique edges).' });
     }
@@ -694,6 +697,7 @@ function createFastInProcessAggregator() {
             let id = agg.blockMap.get(startStr);
             if (id === undefined) {
                 id = agg.nextId++;
+                g_compiledBlocks++;
                 agg.blockMap.set(startStr, id);
                 agg.blocks.push({ start: startStr, end: startPtr.add(insn.size).toString() });
             }
@@ -781,6 +785,28 @@ function createFastInProcessAggregator() {
                 }
             };
         }
+    }
+
+    // Flush in-process agg table before process exit so we never lose recorded edges on Process exited.
+    try {
+        const ntdll = Process.findModuleByName('ntdll.dll');
+        if (ntdll) {
+            const ntTerm = ntdll.findExportByName('NtTerminateProcess');
+            if (ntTerm) {
+                Interceptor.attach(ntTerm, {
+                    onEnter(args) {
+                        if (g_stopped) return;
+                        const h = args[0];
+                        // Current process handle is NULL (first pass) or -1 (0xFFFFFFFFFFFFFFFF).
+                        if (h.isNull() || h.toString() === '0xffffffffffffffff') {
+                            finishTrace('Process exiting');
+                            Thread.sleep(0.05);
+                        }
+                    }
+                });
+            }
+        }
+    } catch (e) {
     }
 
     waitStopMessage();

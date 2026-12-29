@@ -1687,6 +1687,8 @@ namespace
         bool dataConn = ConnectNamedPipe(hDataPipe, nullptr) || (GetLastError() == ERROR_PIPE_CONNECTED);
         bool ctlConn = dataConn && (ConnectNamedPipe(hCtlPipe, nullptr) || (GetLastError() == ERROR_PIPE_CONNECTED));
         bool gotReady = false;
+        uint64_t aggEdges = 0;
+        std::string stopReason;
         std::vector<uint8_t> payload;
         auto readExact = [&](void* dst, size_t len) -> bool {
             auto* p = static_cast<uint8_t*>(dst);
@@ -1713,8 +1715,31 @@ namespace
                 gotReady = true;
                 ResumeThread(cpi.hThread);
             }
+            else if (type == tvbridge::StalkerMsgType::AggregatedEdges && payload.size() >= 4)
+            {
+                uint32_t count = 0;
+                std::memcpy(&count, payload.data(), 4);
+                aggEdges += count;
+            }
+            else if (type == tvbridge::StalkerMsgType::Log && payload.size() >= 2)
+            {
+                uint16_t len = 0;
+                std::memcpy(&len, payload.data(), 2);
+                if (2u + len <= payload.size())
+                {
+                    std::string msg(reinterpret_cast<const char*>(payload.data() + 2), len);
+                    std::printf("  [FS-EH-LOG] %s\n", msg.c_str());
+                }
+            }
             else if (type == tvbridge::StalkerMsgType::Stopped)
             {
+                if (payload.size() >= 10)
+                {
+                    uint16_t rlen = 0;
+                    std::memcpy(&rlen, payload.data() + 8, 2);
+                    if (10u + rlen <= payload.size() && rlen > 0)
+                        stopReason.assign(reinterpret_cast<const char*>(payload.data() + 10), rlen);
+                }
                 break;
             }
         }
@@ -1731,9 +1756,11 @@ namespace
         CloseHandle(cpi.hThread);
         CloseHandle(cpi.hProcess);
 
-        bool ok = gotReady && childExit == 0;
-        std::printf("  [%s] TraceStalkerHost.exe C++ EH + SEH survival (skipSys=1, agg=%d): ready=%d, childExit=0x%lX\n",
-            ok ? "PASS" : "FAIL", aggregate ? 1 : 0, gotReady ? 1 : 0, childExit);
+        bool exitFlushOk = (stopReason == "Process exiting");
+        bool ok = gotReady && childExit == 0 && exitFlushOk && (!aggregate || aggEdges > 0);
+        std::printf("  [%s] TraceStalkerHost.exe C++ EH + SEH survival (skipSys=1, agg=%d): ready=%d, childExit=0x%lX, reason='%s', aggEdges=%llu\n",
+            ok ? "PASS" : "FAIL", aggregate ? 1 : 0, gotReady ? 1 : 0, childExit, stopReason.c_str(),
+            static_cast<unsigned long long>(aggEdges));
         return ok;
     }
 
