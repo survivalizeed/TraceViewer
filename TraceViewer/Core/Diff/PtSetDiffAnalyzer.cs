@@ -27,12 +27,6 @@ namespace TraceViewer.Core.Diff
         public PtSetDiffKind Kind { get; init; }
         public ushort SrcModIdx { get; init; }
         public uint SrcRva { get; init; }
-        public ushort TargetAModIdx { get; init; } = PtSetDocument.InvalidModIdx;
-        public uint TargetARva { get; init; }
-        public ushort TargetBModIdx { get; init; } = PtSetDocument.InvalidModIdx;
-        public uint TargetBRva { get; init; }
-        public bool IsFlipRow => Kind == PtSetDiffKind.Flip;
-        public bool IsSelectedForFlip { get; set; } = true;
         public string Location { get; init; } = "";
         public string Disasm { get; init; } = "";
         public string SummaryA { get; init; } = "";
@@ -64,23 +58,6 @@ namespace TraceViewer.Core.Diff
         public List<PtSetDiffItem> Items { get; init; } = [];
     }
 
-    public readonly record struct FlipRunSelectionItem(
-        string SrcModule,
-        uint SrcRva,
-        string DstModule,
-        uint DstRva,
-        string SrcLocation,
-        string DstLocation,
-        string Disasm);
-
-    public sealed record FlipRunSelection(
-        List<FlipRunSelectionItem> Entries,
-        int TotalFlips,
-        int SkippedUnchecked,
-        int SkippedNonConditional,
-        int SkippedInvalidModule,
-        int TruncatedCount);
-
     /// <summary>
     /// Differential analyzer across two groups of Frida Stalker restart samples (A1..An vs B1..Bm).
     /// Automatically filters out noise (branches/edges that fluctuate inside A or inside B)
@@ -88,78 +65,6 @@ namespace TraceViewer.Core.Diff
     /// </summary>
     public static class PtSetDiffAnalyzer
     {
-        public static FlipRunSelection SelectFlipRunEntries(PtSetDiffReport? report, bool forceTargetA, int maxCount = 500)
-        {
-            if (report?.Document == null || report.Items == null || report.Items.Count == 0 || maxCount <= 0)
-                return new FlipRunSelection([], 0, 0, 0, 0, 0);
-
-            int totalFlips = 0;
-            int skippedUnchecked = 0;
-            int skippedNonCond = 0;
-            int skippedInvalidMod = 0;
-            int truncated = 0;
-            var seen = new HashSet<(ushort ModIdx, uint Rva)>();
-            var entries = new List<FlipRunSelectionItem>();
-            var mods = report.Document.Modules;
-
-            foreach (var item in report.Items)
-            {
-                if (item.Kind != PtSetDiffKind.Flip)
-                    continue;
-
-                totalFlips++;
-                if (!item.IsSelectedForFlip)
-                {
-                    skippedUnchecked++;
-                    continue;
-                }
-
-                ushort dstModIdx = forceTargetA ? item.TargetAModIdx : item.TargetBModIdx;
-                uint dstRva = forceTargetA ? item.TargetARva : item.TargetBRva;
-
-                if (item.SrcModIdx == PtSetDocument.InvalidModIdx || item.SrcModIdx >= mods.Count ||
-                    dstModIdx == PtSetDocument.InvalidModIdx || dstModIdx >= mods.Count)
-                {
-                    skippedInvalidMod++;
-                    continue;
-                }
-
-                string srcMod = mods[item.SrcModIdx];
-                string dstMod = mods[dstModIdx];
-                if (string.IsNullOrWhiteSpace(srcMod) || string.IsNullOrWhiteSpace(dstMod))
-                {
-                    skippedInvalidMod++;
-                    continue;
-                }
-
-                string mnemonic = TraceNormalizer.ExtractMnemonic(item.Disasm);
-                if (!string.IsNullOrEmpty(mnemonic) && !TraceNormalizer.IsConditionalBranch(mnemonic))
-                {
-                    skippedNonCond++;
-                    continue;
-                }
-
-                if (!seen.Add((item.SrcModIdx, item.SrcRva)))
-                    continue;
-
-                if (entries.Count >= maxCount)
-                {
-                    truncated++;
-                    continue;
-                }
-
-                entries.Add(new FlipRunSelectionItem(
-                    srcMod,
-                    item.SrcRva,
-                    dstMod,
-                    dstRva,
-                    item.Location,
-                    report.Document.FormatLocation(dstModIdx, dstRva),
-                    item.Disasm));
-            }
-
-            return new FlipRunSelection(entries, totalFlips, skippedUnchecked, skippedNonCond, skippedInvalidMod, truncated);
-        }
         public static PtSetDiffReport Analyze(PtSetDocument doc, double minConsistency = 1.0)
         {
             double minC = Math.Clamp(minConsistency, 0.5, 1.0);
@@ -278,10 +183,6 @@ namespace TraceViewer.Core.Diff
                         Kind = PtSetDiffKind.Flip,
                         SrcModIdx = sk.Sm,
                         SrcRva = sk.Sr,
-                        TargetAModIdx = bestA.Key.Dm,
-                        TargetARva = bestA.Key.Dr,
-                        TargetBModIdx = bestB.Key.Dm,
-                        TargetBRva = bestB.Key.Dr,
                         Location = doc.FormatLocation(sk.Sm, sk.Sr),
                         Disasm = dis,
                         SummaryA = $"{bestA.Value}/{nA} → {dstAStr}",

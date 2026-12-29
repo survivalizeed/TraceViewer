@@ -23,16 +23,6 @@ namespace TraceViewer.Core.Bridge
         // One-way / Req-Resp: TraceViewer -> x64dbg Plugin (on TraceViewerCmd pipe)
         GotoAddress = 100,
         ReadMemory = 101,
-        StartFlipRun = 103,
-        StopFlipRun = 104,
-    }
-
-    [Flags]
-    public enum FlipRunFlags : ushort
-    {
-        None = 0,
-        Sweep = 0x0001,
-        TargetA = 0x0002,
     }
 
     [Flags]

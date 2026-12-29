@@ -9,7 +9,6 @@
              Background="{StaticResource PrimaryBackgroundBrush}">
 
     <UserControl.Resources>
-        <BooleanToVisibilityConverter x:Key="BoolToVis"/>
         <Style x:Key="ToolbarButtonStyle" TargetType="Border">
             <Setter Property="CornerRadius" Value="2"/>
             <Setter Property="Background" Value="#202020"/>
@@ -84,12 +83,6 @@
                             <ComboBoxItem Content="ONLY B"/>
                             <ComboBoxItem Content="COUNT"/>
                         </ComboBox>
-                        <Border x:Name="Btn_FlipTest" Style="{StaticResource ToolbarButtonStyle}" Margin="8,0,0,0" MouseDown="Btn_FlipTest_MouseDown" ToolTip="Redirect checked conditional-jump FLIPS in x64dbg (next run or 1-per-run sweep, max 500)">
-                            <TextBlock Text="FLIP TEST..." Foreground="#CCCCCC" FontFamily="Consolas" FontWeight="Bold" FontSize="11" Margin="8,4"/>
-                        </Border>
-                        <Border x:Name="Btn_StopFlip" Style="{StaticResource ToolbarButtonStyle}" Margin="6,0,0,0" Visibility="Collapsed" MouseDown="Btn_StopFlip_MouseDown" ToolTip="Cancel active Flip Test in x64dbg">
-                            <TextBlock Text="STOP FLIP" Foreground="#E09080" FontFamily="Consolas" FontWeight="Bold" FontSize="11" Margin="8,4"/>
-                        </Border>
                     </StackPanel>
                 </StackPanel>
             </DockPanel>
@@ -121,7 +114,6 @@
 
             <Grid x:Name="Header_PtSet" Grid.Row="0" Background="#151515" Height="26" Visibility="Collapsed">
                 <Grid.ColumnDefinitions>
-                    <ColumnDefinition Width="28"/>
                     <ColumnDefinition Width="45"/>
                     <ColumnDefinition Width="185"/>
                     <ColumnDefinition Width="1.1*"/>
@@ -129,13 +121,12 @@
                     <ColumnDefinition Width="1.0*"/>
                     <ColumnDefinition Width="115"/>
                 </Grid.ColumnDefinitions>
-                <Label Grid.Column="0" Style="{StaticResource InstructionsViewTitles}" Content="" FontSize="12" Padding="2,2"/>
-                <Label Grid.Column="1" Style="{StaticResource InstructionsViewTitles}" Content="#" FontSize="12" Padding="4,2"/>
-                <Label Grid.Column="2" Style="{StaticResource InstructionsViewTitles}" Content="MODULE + RVA" FontSize="12" Padding="4,2"/>
-                <Label Grid.Column="3" Style="{StaticResource InstructionsViewTitles}" Content="DISASM" FontSize="12" Padding="4,2"/>
-                <Label Grid.Column="4" Style="{StaticResource InstructionsViewTitles}" Content="GROUP A" FontSize="12" Padding="4,2"/>
-                <Label Grid.Column="5" Style="{StaticResource InstructionsViewTitles}" Content="GROUP B" FontSize="12" Padding="4,2"/>
-                <Label Grid.Column="6" Style="{StaticResource InstructionsViewTitles}" Content="SIGNAL" FontSize="12" Padding="4,2"/>
+                <Label Grid.Column="0" Style="{StaticResource InstructionsViewTitles}" Content="#" FontSize="12" Padding="4,2"/>
+                <Label Grid.Column="1" Style="{StaticResource InstructionsViewTitles}" Content="MODULE + RVA" FontSize="12" Padding="4,2"/>
+                <Label Grid.Column="2" Style="{StaticResource InstructionsViewTitles}" Content="DISASM" FontSize="12" Padding="4,2"/>
+                <Label Grid.Column="3" Style="{StaticResource InstructionsViewTitles}" Content="GROUP A" FontSize="12" Padding="4,2"/>
+                <Label Grid.Column="4" Style="{StaticResource InstructionsViewTitles}" Content="GROUP B" FontSize="12" Padding="4,2"/>
+                <Label Grid.Column="5" Style="{StaticResource InstructionsViewTitles}" Content="SIGNAL" FontSize="12" Padding="4,2"/>
             </Grid>
 
             <ListBox x:Name="List_Branches" Grid.Row="1"
@@ -269,7 +260,6 @@
                     <DataTemplate>
                         <Grid Height="22">
                             <Grid.ColumnDefinitions>
-                                <ColumnDefinition Width="28"/>
                                 <ColumnDefinition Width="45"/>
                                 <ColumnDefinition Width="185"/>
                                 <ColumnDefinition Width="1.1*"/>
@@ -278,27 +268,21 @@
                                 <ColumnDefinition Width="115"/>
                             </Grid.ColumnDefinitions>
                             <Border Grid.Column="0" Style="{StaticResource DisasmTextBlockBorder}">
-                                <CheckBox IsChecked="{Binding IsSelectedForFlip, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}"
-                                          Visibility="{Binding IsFlipRow, Converter={StaticResource BoolToVis}}"
-                                          HorizontalAlignment="Center" VerticalAlignment="Center"
-                                          ToolTip="Include this FLIP in FLIP TEST"/>
-                            </Border>
-                            <Border Grid.Column="1" Style="{StaticResource DisasmTextBlockBorder}">
                                 <TextBlock Style="{StaticResource DisasmTextBlock}" Text="{Binding Index}" Foreground="White" FontSize="11"/>
                             </Border>
-                            <Border Grid.Column="2" Style="{StaticResource DisasmTextBlockBorder}">
+                            <Border Grid.Column="1" Style="{StaticResource DisasmTextBlockBorder}">
                                 <TextBlock Style="{StaticResource DisasmTextBlock}" Text="{Binding Location}" Foreground="DarkGoldenrod" FontSize="11" TextTrimming="CharacterEllipsis"/>
                             </Border>
-                            <Border Grid.Column="3" Style="{StaticResource DisasmTextBlockBorder}">
+                            <Border Grid.Column="2" Style="{StaticResource DisasmTextBlockBorder}">
                                 <TextBlock Style="{StaticResource DisasmTextBlock}" userWindows:DisasmHighlighter.DisasmText="{Binding Disasm}" FontSize="11" TextTrimming="CharacterEllipsis"/>
                             </Border>
-                            <Border Grid.Column="4" Style="{StaticResource DisasmTextBlockBorder}">
+                            <Border Grid.Column="3" Style="{StaticResource DisasmTextBlockBorder}">
                                 <TextBlock Style="{StaticResource DisasmTextBlock}" Text="{Binding SummaryA}" Foreground="#DCDCDC" FontSize="11" TextTrimming="CharacterEllipsis"/>
                             </Border>
-                            <Border Grid.Column="5" Style="{StaticResource DisasmTextBlockBorder}">
+                            <Border Grid.Column="4" Style="{StaticResource DisasmTextBlockBorder}">
                                 <TextBlock Style="{StaticResource DisasmTextBlock}" Text="{Binding SummaryB}" Foreground="#AAAAAA" FontSize="11" TextTrimming="CharacterEllipsis"/>
                             </Border>
-                            <Border Grid.Column="6" Style="{StaticResource DisasmTextBlockBorder}">
+                            <Border Grid.Column="5" Style="{StaticResource DisasmTextBlockBorder}">
                                 <TextBlock Style="{StaticResource DisasmTextBlock}" Text="{Binding KindLabel}" Foreground="#CCCCCC" FontSize="11" TextTrimming="CharacterEllipsis"/>
                             </Border>
                         </Grid>
